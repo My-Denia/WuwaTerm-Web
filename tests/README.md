@@ -2,12 +2,11 @@
 
 From this repository root, install the locked dependencies with `npm ci`.
 
-CI runs every suite below on each pull request (`Web CI`, job `web`); they are
-not run on the maintainer's machine. Locally, run at most one or two tests
-directly related to the change: `node --test tests/<file>.test.mjs`, narrowed to
+CI runs every suite below on each pull request (`Web CI`, job `web`). To
+reproduce one failing test, run `node --test tests/<file>.test.mjs`, narrowed to
 one test with `--test-name-pattern=<name>`. `npm test -- <file>` does not narrow
 the run, because the script already globs `tests/*.test.mjs`. The commands in
-this file are the reference for reproducing a red CI job on your own machine.
+this file are the reference for reproducing a red CI job.
 
 `npm test` runs the fast proxy, manuscript and local D1 tests without requiring
 a production build. The synthetic runtime Worker remains a separate fixture;

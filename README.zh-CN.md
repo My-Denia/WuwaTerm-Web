@@ -12,7 +12,7 @@ WuwaTerm 公共工作台：查词、术语锁定翻译、审校已有译文，�
 会先询问。跨页链接使用整页导航，后退、前进和刷新依靠浏览器离开提示；取消离开会保留
 当前稿件、决定和报告。崩溃或强制结束也可能丢失页面内容。详见[隐私边界](docs/privacy-and-llm.md)。
 
-开发使用 Node 24、npm 11.6.2。测试、构建与浏览器验证由 CI 在每个拉取请求上运行，不在维护者的本机跑；本机只跑与改动直接相关的一两个测试。命令清单见 [README](README.md)。
+开发使用 Node 24、npm 11.6.2。测试、构建与浏览器验证由 CI 在每个拉取请求上运行，命令清单见 [README](README.md)。
 跨仓契约由 `contracts/backend-ref.txt` 固定后端提交，继续验证真实 API 响应和标签一致性。
 严格响应字段校验继续保留，跨仓变更使用关联 PR；项目工作沿用现有 WuwaTerm Project，
 跨仓入口见[统一 GitHub Project](https://github.com/users/My-Denia/projects/1)，不另建权威待办。

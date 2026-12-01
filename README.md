@@ -21,8 +21,7 @@ A crash or forced quit can also discard the page. See the
 
 ## Development and verification
 
-Verification runs on CI, not on the maintainer's machine ([AGENTS.md](AGENTS.md)).
-Push a branch and open a pull request (a draft is enough): `Web CI` starts on
+Verification runs on CI. Push a branch and open a pull request (a draft is enough): `Web CI` starts on
 every pull request and on pushes to `main`, and a push to another branch alone
 starts nothing. Its `web` job runs, with Node 24 and npm 11.6.2:
 
@@ -40,9 +39,9 @@ WUWATERM_BROWSER_BUILT=1 npm run test:browser
 
 and then the self-host bundle build and the `/private` standalone smoke
 (`npm run build:selfhost`, `node tests/helpers/private-standalone-smoke.mjs /private`).
-Locally, run at most one or two tests directly related to the change, for
-example `node --test tests/dictionary-labels.test.mjs`. The commands above
-are the reference for reproducing a red CI job on your own machine.
+To reproduce one failing test, run its file, for example
+`node --test tests/dictionary-labels.test.mjs`. The commands above are the
+reference for reproducing a red CI job.
 
 `npm audit --json` runs in the scheduled, manual, and Dependabot `audit` CI job.
 The `dependency-audit` workflow additionally gates the production tree
