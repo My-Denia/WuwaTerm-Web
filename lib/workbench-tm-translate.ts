@@ -373,7 +373,8 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
       : null;
     const requestId = typeof body.request_id === 'string' && body.request_id ? body.request_id : null;
     const { sourceRevision: nextSourceRevision, targetRevision: nextTargetRevision } = nextDraftRevisions(curState, nextDraft);
-    const segmentRecord: PromptReferenceRecord = {
+    const resolvedReferences = promptRefsOn ? resolvePromptReferences(body.prompt_references, kind) : null;
+    const segmentRecord: PromptReferenceRecord | null = promptRefsOn && resolvedReferences !== null ? {
       scope: 'segment',
       segmentIndex: resolvedSegmentIndex,
       entryKind: 'batch_segment',
@@ -382,9 +383,9 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
       targetText: body.text,
       sourceRevision: nextSourceRevision,
       targetRevision: nextTargetRevision,
-      references: resolvePromptReferences(body.prompt_references, kind),
+      references: resolvedReferences,
       requestId,
-    };
+    } : null;
     host.commit({
       draft: nextDraft,
       ...(splices ? { splices } : {}),
@@ -401,11 +402,15 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
               ]),
             )
           : undefined;
-        const nextSegmentPromptReferences: Record<number, PromptReferenceRecord> = {
-          ...liveState.segmentPromptReferences,
-          ...(stagedRefs ?? {}),
-          [resolvedSegmentIndex]: segmentRecord,
-        };
+        const segmentRefsPatch = (stagedRefs || segmentRecord)
+          ? {
+              segmentPromptReferences: {
+                ...liveState.segmentPromptReferences,
+                ...(stagedRefs ?? {}),
+                ...(segmentRecord ? { [resolvedSegmentIndex]: segmentRecord } : {}),
+              },
+            }
+          : {};
         if ((plan.trackTmModelCalls && activeReceipt) || staged) {
           const baseReceipt = staged ? staged.tmReceipt : liveState.tmReceipt;
           const nextReceipt = plan.trackTmModelCalls && baseReceipt ? {
@@ -421,10 +426,10 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
           return {
             ...(staged ? { structure: staged.structure } : {}),
             tmReceipt: nextReceipt,
-            segmentPromptReferences: nextSegmentPromptReferences,
+            ...segmentRefsPatch,
           };
         }
-        return { segmentPromptReferences: nextSegmentPromptReferences };
+        return segmentRefsPatch;
       },
     });
     host.dispatchRun({ type: 'done', key: item.key });
@@ -1029,8 +1034,9 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
       ? body.kind
       : null;
     const requestId = typeof body.request_id === 'string' && body.request_id ? body.request_id : null;
-    const references = resolvePromptReferences(body.prompt_references, kind);
-    const buildPairRecord = (nextDraft: Draft): PromptReferenceRecord => {
+    const references = promptRefsOn ? resolvePromptReferences(body.prompt_references, kind) : null;
+    const buildPairRecord = (nextDraft: Draft): PromptReferenceRecord | null => {
+      if (!promptRefsOn || references === null) return null;
       const { sourceRevision: nextSourceRevision, targetRevision: nextTargetRevision } = nextDraftRevisions(curState, nextDraft);
       return {
         scope: 'segment',
@@ -1062,12 +1068,14 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
           },
         },
         notice: alignmentNotice(latest.alignments, remap) ?? 'sem:retranslated',
-        extraPatch: () => ({
-          segmentPromptReferences: {
-            ...host.getState().segmentPromptReferences,
-            [view.pair.index]: pairRecord,
-          },
-        }),
+        ...(pairRecord ? {
+          extraPatch: () => ({
+            segmentPromptReferences: {
+              ...host.getState().segmentPromptReferences,
+              [view.pair.index]: pairRecord,
+            },
+          }),
+        } : {}),
       });
       return;
     }
@@ -1105,12 +1113,14 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
         },
       },
       notice: alignmentNotice(latest.alignments, remap) ?? 'sem:translated',
-      extraPatch: () => ({
-        segmentPromptReferences: {
-          ...host.getState().segmentPromptReferences,
-          [view.pair.index]: pairRecord,
-        },
-      }),
+      ...(pairRecord ? {
+        extraPatch: () => ({
+          segmentPromptReferences: {
+            ...host.getState().segmentPromptReferences,
+            [view.pair.index]: pairRecord,
+          },
+        }),
+      } : {}),
     });
   } catch {
     if (!host.rt.disposed && host.rt.documentEpoch === epoch && !abort.signal.aborted) {

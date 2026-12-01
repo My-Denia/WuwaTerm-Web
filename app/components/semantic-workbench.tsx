@@ -621,8 +621,12 @@ export function SemanticWorkbench(props: Props) {
             ? fill(s.tmReceipt.pendingSuffix, { pending: tmReceipt.pendingRetranslate })
             : ''}
         </p>
-        {tmReceipt.modelCalls === 0 && (
-          <p className="tm-receipt-no-model" data-testid="tm-receipt-no-model">{s.tmReceipt.noModelCalled}</p>
+        {tmReceipt.modelCalls === 0 && tmReceipt.pendingRetranslate === 0 && (
+          tmReceipt.reused > 0 && tmReceipt.retranslated === 0 ? (
+            <p className="tm-receipt-no-model" data-testid="tm-receipt-no-model">{s.tmReceipt.noModelCalled}</p>
+          ) : tmReceipt.retranslated > 0 ? (
+            <p className="tm-receipt-no-model" data-testid="tm-receipt-no-model">{s.tmReceipt.noModelCalledGeneral}</p>
+          ) : null
         )}
         <p className="track-note">
           {fill(s.tmReceipt.detail, {

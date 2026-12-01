@@ -73,7 +73,14 @@ export function PromptReferencesPanel({
   const references: PromptReferencesData | null = record.references;
   const calls: PromptReferenceCall[] = references?.calls ?? [];
   const items: PromptReferenceItem[] = references?.items ?? [];
-  const noModelCalled = references === null || calls.length === 0;
+  const explicitNonModel = record.entryKind === 'tm_reuse'
+    || record.translationKind === 'tm'
+    || record.translationKind === 'exact'
+    || record.translationKind === 'fuzzy'
+    || record.translationKind === 'noop';
+  const noModelCalled = (references !== null && calls.length === 0)
+    || (references === null && explicitNonModel);
+  if (references === null && !noModelCalled) return null;
 
   const summaryText = noModelCalled
     ? p.summaryNoModel
@@ -160,7 +167,7 @@ export function PromptReferencesPanel({
           <h4>{p.promptIncludedHeading}</h4>
           <p className="track-note">{p.promptIncludedNote}</p>
 
-          {noModelCalled ? (
+          {noModelCalled || references === null ? (
             <div className="lookup-empty" data-testid="prompt-references-no-model">
               <p><strong>{p.noModelCalledTitle}</strong></p>
               <p>{noModelReason(record.entryKind, record.translationKind, m)}</p>

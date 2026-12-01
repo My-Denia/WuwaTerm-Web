@@ -5,11 +5,14 @@ import { test, expect } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { msg } from '../../lib/messages.ts';
-import { expectEditorValue, fillEditor } from '../helpers/editor.mjs';
+import { semanticMsg } from '../../lib/semantic-messages.ts';
+import { expectEditorValue, fillEditor, setEditorSelection } from '../helpers/editor.mjs';
 import { BASE, openManuscript, poolBody, switchTo } from '../helpers/semantic-routes.mjs';
 
 const M_ZH = msg('zh');
 const M_EN = msg('en');
+const S_ZH = semanticMsg('zh');
+const S_EN = semanticMsg('en');
 const SCREENSHOT_DIR = process.env.WUWATERM_WC_SCREENSHOT_DIR || '';
 
 const KB_REV = 'a'.repeat(64);
@@ -453,6 +456,179 @@ test.describe('WC desktop (1440x900)', () => {
       session: window.sessionStorage.length,
     }));
     expect(storageSizes).toEqual({ local: 0, session: 0 });
+  });
+
+  test('unchecking includePromptReferences on an llm translation never misreports no-model-called', async ({ page }) => {
+    let callCount = 0;
+    const rec = await setupRoutes(page, {
+      onTranslate: (route, body) => {
+        callCount += 1;
+        return route.fulfill({
+          json: {
+            kind: 'llm',
+            text: `Model output ${callCount}.`,
+            direction: 'en',
+            dictionary_miss: false,
+            request_id: `req-llm-toggle-${callCount}`,
+            ...(body.include_prompt_references ? { prompt_references: richPromptReferences() } : {}),
+          },
+        });
+      },
+    });
+
+    await page.goto(BASE + '/');
+    const toggle = page.getByTestId('prompt-references-include-toggle');
+    await expect(toggle).toBeChecked({ timeout: 30_000 });
+
+    // 1. Uncheck before first LLM translation: panel must NOT appear or claim no model called.
+    await toggle.uncheck();
+    await page.locator('#review-source').fill('夜归驻守今州北境。');
+    await page.getByRole('button', { name: M_ZH.translation.submitIdle, exact: true }).click();
+    await expectEditorValue(page, '#review-target', 'Model output 1.');
+    expect(rec.translations[0]).not.toHaveProperty('include_prompt_references');
+    await expect(page.getByTestId('prompt-references-panel')).toHaveCount(0);
+
+    // 2. Re-check to capture a recorded LLM translation, then uncheck and run another LLM translation:
+    //    the earlier record becomes stale rather than being overwritten with "本次没有调用模型".
+    await toggle.check();
+    await page.locator('#review-source').fill('今汐率领夜归。');
+    await page.getByRole('button', { name: M_ZH.translation.submitIdle, exact: true }).click();
+    await expectEditorValue(page, '#review-target', 'Model output 2.');
+    await expect(page.getByTestId('prompt-references-panel')).toBeVisible();
+
+    await toggle.uncheck();
+    await page.locator('#review-source').fill('今汐率领夜归巡逻。');
+    await page.getByRole('button', { name: M_ZH.translation.submitIdle, exact: true }).click();
+    await expectEditorValue(page, '#review-target', 'Model output 3.');
+    expect(rec.translations[2]).not.toHaveProperty('include_prompt_references');
+    await expect(page.getByTestId('prompt-references-panel')).toHaveAttribute('data-stale', 'true');
+    await expect(page.getByTestId('prompt-references-panel')).not.toContainText('未调用模型');
+    await page.getByTestId('prompt-references-toggle').click();
+    await expect(page.getByTestId('prompt-references-no-model')).toHaveCount(0);
+  });
+
+  test('tmReceipt hides no-model banner while pendingRetranslate > 0 and uses neutral wording when dictionary retranslated > 0', async ({ page }) => {
+    const dictRev = 'd9f5e4ae' + '1'.repeat(56);
+    let releaseTranslate = () => {};
+    const translateGate = new Promise(resolve => { releaseTranslate = resolve; });
+    const tmMsg = M_ZH.memory;
+    const s1 = '首段：今汐共鸣效率提高 10%。';
+    const s2 = '今汐';
+
+    await page.route('**/api/**', async route => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/api/pool') return route.fulfill({ json: poolBody() });
+      if (path === '/api/capabilities') {
+        return route.fulfill({
+          json: {
+            capabilities: [...ALL_CAPS, 'dictionary-identity-v1'],
+            request_id: 'cap-tm-receipt',
+          },
+        });
+      }
+      if (path === '/api/dictionary') {
+        return route.fulfill({
+          json: {
+            revision: dictRev,
+            schema_version: '2',
+            source_commit: '9ddee819',
+            game_version: '3.7.0',
+            term_count: 12097,
+            request_id: 'dict-tm-receipt',
+          },
+        });
+      }
+      if (path === '/api/structure-checks') {
+        const body = route.request().postDataJSON();
+        return route.fulfill({
+          json: {
+            request_id: 'sc-tm-receipt',
+            check_version: 'structure-check-v1',
+            checks: ['empty_target', 'numbers', 'placeholders', 'paragraphs'],
+            segments: body.segments.map((seg, index) => ({
+              index,
+              segment_id: seg.segment_id ?? null,
+              findings: [],
+              omitted_findings: 0,
+              layout: { source_paragraphs: 1, target_paragraphs: 1, source_lines: 1, target_lines: 1 },
+            })),
+          },
+        });
+      }
+      if (path === '/api/translations') {
+        await translateGate;
+        const body = route.request().postDataJSON();
+        return route.fulfill({
+          json: {
+            kind: 'exact',
+            text: 'Jinhsi',
+            direction: body.to ?? 'en',
+            dictionary_miss: false,
+            request_id: 'req-tm-dict-exact',
+            ...(body.include_prompt_references
+              ? { prompt_references: { calls: [], items: [], knowledge_revisions: [], truncated: false } }
+              : {}),
+          },
+        });
+      }
+      throw new Error(`Unexpected API request: ${path}`);
+    });
+
+    await page.goto(BASE + '/');
+    await expect(page.locator('.pool-strip')).toContainText('/60', { timeout: 30_000 });
+    await openManuscript(page);
+    await fillEditor(page, '#review-source', `${s1}\n\n${s2}`);
+    await fillEditor(page, '#review-target', 'First: Jinhsi Energy Regen +10%.\n\nJinhsi');
+    await setEditorSelection(page, '#review-source', 0, 0);
+
+    // Confirm ONLY segment 1 into verified TM.
+    await page.locator('[data-inspector-tab="memory"]').click();
+    const memPanel = page.locator('.my-memory');
+    await expect(memPanel.getByTestId('my-memory-dictionary-status')).toHaveAttribute('data-dict-state', 'verified');
+    await memPanel.getByRole('button', { name: tmMsg.confirmSegmentButton, exact: true }).click();
+    await expect(memPanel.getByTestId('my-memory-counts')).toContainText(tmMsg.entryCount.replace('{n}', '1'));
+
+    // Clear target and start incremental TM translation: seg 1 reuses from TM, seg 2 is held in flight.
+    await fillEditor(page, '#review-target', '');
+    await page.locator('[data-inspector-tab="review"]').click();
+    await page.getByRole('button', { name: M_ZH.review.translateIdle, exact: true }).click();
+
+    const receipt = page.getByTestId('tm-run-receipt');
+    await expect(receipt).toBeVisible();
+    await expect(receipt).toHaveAttribute('data-pending-retranslate', '1');
+    await expect(receipt).toHaveAttribute('data-model-calls', '0');
+    // While pendingRetranslate > 0, must NOT show any no-model-called conclusion!
+    await expect(page.getByTestId('tm-receipt-no-model')).toHaveCount(0);
+
+    // Release seg 2 as a server dictionary hit (exact): modelCalls === 0, pendingRetranslate === 0, retranslated === 1.
+    releaseTranslate();
+    await expect(receipt).toHaveAttribute('data-pending-retranslate', '0');
+    await expect(receipt).toHaveAttribute('data-retranslated', '1');
+    await expect(receipt).toHaveAttribute('data-model-calls', '0');
+    // Must show neutral "本次没有调用模型。" without claiming all segments reused from local TM.
+    await expect(page.getByTestId('tm-receipt-no-model')).toHaveText(S_ZH.tmReceipt.noModelCalledGeneral);
+    await expect(page.getByTestId('tm-receipt-no-model')).not.toContainText('全部复用');
+
+    await switchTo(page, 'English');
+    await expect(page.getByTestId('tm-receipt-no-model')).toHaveText(S_EN.tmReceipt.noModelCalledGeneral);
+    await expect(page.getByTestId('tm-receipt-no-model')).not.toContainText('all segments reused');
+
+    // Now confirm seg 2 as well, clear target, and re-run: all 2 reused from TM (retranslated === 0).
+    await switchTo(page, '中文');
+    await page.locator('[data-inspector-tab="memory"]').click();
+    await memPanel.getByRole('button', { name: tmMsg.segmentNext, exact: true }).click();
+    await memPanel.getByRole('button', { name: tmMsg.confirmSegmentButton, exact: true }).click();
+    await expect(memPanel.getByTestId('my-memory-counts')).toContainText(tmMsg.entryCount.replace('{n}', '2'));
+
+    await page.locator('details.alignment-panel > summary').click();
+    await page.getByRole('button', { name: M_ZH.review.alignmentReset, exact: true }).click();
+    await fillEditor(page, '#review-target', '');
+    await page.locator('[data-inspector-tab="review"]').click();
+    await page.getByRole('button', { name: M_ZH.review.translateIdle, exact: true }).click();
+    await expect(receipt).toHaveAttribute('data-reused', '2');
+    await expect(receipt).toHaveAttribute('data-retranslated', '0');
+    await expect(receipt).toHaveAttribute('data-pending-retranslate', '0');
+    await expect(page.getByTestId('tm-receipt-no-model')).toHaveText(S_ZH.tmReceipt.noModelCalled);
   });
 });
 

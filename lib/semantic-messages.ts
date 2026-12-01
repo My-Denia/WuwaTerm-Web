@@ -331,6 +331,7 @@ const zh = {
     provenanceUnknown: '词库版本未实时校验（0 段自动复用）',
     noTextNote: '回执只记录计数与版本依据，不含任何原文或译文内容。',
     noModelCalled: '本次没有调用模型（全部复用已验证的本地翻译记忆）。',
+    noModelCalledGeneral: '本次没有调用模型。',
   },
 };
 
@@ -663,6 +664,7 @@ const en: SemanticMessages = {
     provenanceUnknown: 'Live dictionary identity unavailable (0 segments auto-reused)',
     noTextNote: 'Receipt records counts and provenance only — never segment text.',
     noModelCalled: 'No model was called for this run (all segments reused from verified local translation memory).',
+    noModelCalledGeneral: 'No model was called for this run.',
   },
 };
 

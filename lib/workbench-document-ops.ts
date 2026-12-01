@@ -749,7 +749,8 @@ export async function translateInReviewDocument(host: WorkbenchHost, options: { 
     const kind = reply.kind === 'noop' || reply.kind === 'exact' || reply.kind === 'fuzzy' || reply.kind === 'llm' ? reply.kind : null;
     const requestId = typeof reply.request_id === 'string' && reply.request_id ? reply.request_id : null;
     const { sourceRevision: nextSourceRevision, targetRevision: nextTargetRevision } = nextDraftRevisions(current, translatedDraft);
-    const documentPromptReference: PromptReferenceRecord = {
+    const resolvedReferences = promptRefsOn ? resolvePromptReferences(reply.prompt_references, kind) : null;
+    const documentPromptReference: PromptReferenceRecord | null = promptRefsOn && resolvedReferences !== null ? {
       scope: 'document',
       segmentIndex: null,
       entryKind: current.workspaceMode === 'quick' ? 'quick' : 'single',
@@ -758,9 +759,9 @@ export async function translateInReviewDocument(host: WorkbenchHost, options: { 
       targetText: translated,
       sourceRevision: nextSourceRevision,
       targetRevision: nextTargetRevision,
-      references: resolvePromptReferences(reply.prompt_references, kind),
+      references: resolvedReferences,
       requestId,
-    };
+    } : null;
     host.setState({
       history,
       draft: translatedDraft,
@@ -774,7 +775,7 @@ export async function translateInReviewDocument(host: WorkbenchHost, options: { 
         dictionaryMiss: reply.dictionary_miss === true,
         requestId,
       },
-      documentPromptReference,
+      ...(documentPromptReference ? { documentPromptReference } : {}),
     });
     host.onPoolRefresh();
   } catch (cause) {

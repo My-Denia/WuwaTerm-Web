@@ -155,7 +155,7 @@ test('retrieval_mode and include_prompt_references obey strict capability and to
     doc.editText('source', '今汐');
     await doc.translateInReview();
     assert.deepEqual(bodies, [{ text: '今汐', context: {} }]);
-    assert.equal(doc.getSnapshot().documentPromptReference?.references, null);
+    assert.equal(doc.getSnapshot().documentPromptReference, null);
     doc.dispose();
   }
 
@@ -183,6 +183,8 @@ test('retrieval_mode and include_prompt_references obey strict capability and to
     doc.editText('source', '今汐');
     await doc.translateInReview();
     assert.deepEqual(bodies[0], { text: '今汐', context: { retrieval_mode: 'off' } });
+    // Toggle off on an LLM translation must NOT create a references:null pseudo-record.
+    assert.equal(doc.getSnapshot().documentPromptReference, null);
 
     doc.setIncludePromptReferences(true);
     doc.setRetrievalMode('lexical');
@@ -240,7 +242,7 @@ test('quick and single translation record PromptReferenceRecord, keep lastTransl
     requestId: 'req-exact',
   });
 
-  // Malformed prompt_references on an llm response becomes null (strict validation)
+  // Malformed prompt_references on an llm response does NOT write a references:null record
   const docBad = createWorkbenchController({
     clock: clock(),
     onPoolRefresh: () => {},
@@ -257,11 +259,59 @@ test('quick and single translation record PromptReferenceRecord, keep lastTransl
   docBad.setWorkspaceMode('manuscript');
   docBad.editText('source', '测试');
   await docBad.translateInReview();
-  assert.equal(docBad.getSnapshot().documentPromptReference?.references, null);
-  assert.equal(docBad.getSnapshot().documentPromptReference?.entryKind, 'single');
+  assert.equal(docBad.getSnapshot().documentPromptReference, null);
 
   doc.dispose();
   docBad.dispose();
+});
+
+test('disabling includePromptReferences on llm quick, batch, and pair translations never writes references:null records', async () => {
+  const refs = samplePromptReferences();
+  let calls = 0;
+  const doc = createWorkbenchController({
+    clock: clock(),
+    onPoolRefresh: () => {},
+    initialCapabilities: [CAPABILITY_TRANSLATION_CONTEXT, CAPABILITY_KNOWLEDGE_RETRIEVAL, CAPABILITY_PROMPT_REFERENCES],
+    post: async (_path, body) => {
+      calls += 1;
+      return jsonReply({
+        kind: 'llm',
+        text: `LLM translation ${calls}.`,
+        direction: 'en',
+        dictionary_miss: false,
+        request_id: `req-llm-${calls}`,
+        ...(body.include_prompt_references ? { prompt_references: refs } : {}),
+      });
+    },
+  });
+
+  // 1. Record an initial translation with toggle ON, then turn toggle OFF and translate again:
+  //    the prior record stays intact (now stale against new targetRevision) rather than being replaced by references:null.
+  doc.editText('source', '今汐。');
+  await doc.translateInReview();
+  const firstRecord = doc.getSnapshot().documentPromptReference;
+  assert.ok(firstRecord && firstRecord.references !== null);
+
+  doc.setIncludePromptReferences(false);
+  doc.editText('source', '今汐与夜归。');
+  await doc.translateInReview();
+  const afterToggleOff = doc.getSnapshot();
+  assert.equal(afterToggleOff.documentPromptReference, firstRecord);
+  assert.notEqual(afterToggleOff.documentPromptReference.targetText, afterToggleOff.draft.target);
+  assert.notEqual(afterToggleOff.documentPromptReference.targetRevision, afterToggleOff.targetRevision);
+
+  // 2. Batch translation and pair retranslation with toggle OFF never create references:null segment records.
+  const p1 = '第一段：今汐。' + '甲'.repeat(1100);
+  const p2 = '第二段：夜归。' + '乙'.repeat(1100);
+  doc.replaceWithText(`${p1}\n\n${p2}`);
+  assert.equal(doc.getSnapshot().includePromptReferences, false);
+  await doc.startTranslateRun();
+  await flushMicrotasks();
+  assert.deepEqual(doc.getSnapshot().segmentPromptReferences, {});
+
+  await doc.translatePair(0);
+  assert.deepEqual(doc.getSnapshot().segmentPromptReferences, {});
+  doc.dispose();
 });
 
 test('batch segment translation (blank + partial_tail) and translatePair record segmentPromptReferences with exact retrieval_mode & include_prompt_references', async () => {
