@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { flushCm6Observer } from '../lib/cm6-observer-adapter.ts';
 import {
   applyDomChangesToRaw,
   createCompositionTracker,
@@ -441,6 +442,7 @@ test('split workbench controller submodules and worker libs have zero React impo
     '../lib/workbench-tm-translate.ts',
     '../lib/workbench-workfile-io.ts',
     '../lib/editor-coords.ts',
+    '../lib/cm6-observer-adapter.ts',
     '../lib/canonical.worker.ts',
     '../lib/canonical-worker-client.ts',
   ];
@@ -449,4 +451,119 @@ test('split workbench controller submodules and worker libs have zero React impo
     assert.equal(/\bfrom\s+['"]react['"]/u.test(src), false, `${rel} must not import react`);
     assert.equal(/\brequire\(\s*['"]react['"]\s*\)/u.test(src), false, `${rel} must not require react`);
   }
+});
+
+test('flushCm6Observer centralizes private CM6 observer access, preserves call order, and fails closed on missing/mismatched fields', () => {
+  // Missing view or observer fails closed.
+  assert.equal(flushCm6Observer(null), false);
+  assert.equal(flushCm6Observer(undefined), false);
+  assert.equal(flushCm6Observer({}), false);
+  assert.equal(flushCm6Observer({ observer: null }), false);
+  assert.equal(flushCm6Observer({ observer: 'not-an-object' }), false);
+
+  // Missing or mismatched private fields must return false without invoking flush().
+  let badFlushCalls = 0;
+  const badObservers = [
+    { delayedFlush: -1, delayedAndroidKey: null }, // missing flush
+    { flush: 'not-a-fn', delayedFlush: -1, delayedAndroidKey: null },
+    { flush: () => { badFlushCalls += 1; return true; }, delayedAndroidKey: null }, // missing delayedFlush
+    { flush: () => { badFlushCalls += 1; return true; }, delayedFlush: -1 }, // missing delayedAndroidKey
+    { flush: () => { badFlushCalls += 1; return true; }, delayedFlush: '0', delayedAndroidKey: null },
+    { flush: () => { badFlushCalls += 1; return true; }, delayedFlush: Number.NaN, delayedAndroidKey: null },
+    { flush: () => { badFlushCalls += 1; return true; }, delayedFlush: Number.POSITIVE_INFINITY, delayedAndroidKey: null },
+    { flush: () => { badFlushCalls += 1; return true; }, delayedFlush: -1, delayedAndroidKey: 123 },
+    { flush: () => { badFlushCalls += 1; return true; }, delayedFlush: -1, delayedAndroidKey: true },
+  ];
+  for (const observer of badObservers) {
+    assert.equal(flushCm6Observer({ observer }), false);
+  }
+  assert.equal(badFlushCalls, 0);
+
+  // Active delayedFlush (>= 0, including 0) returns true without calling flush().
+  let deferredFlushCalls = 0;
+  assert.equal(
+    flushCm6Observer({
+      observer: {
+        delayedFlush: 0,
+        delayedAndroidKey: null,
+        flush() { deferredFlushCalls += 1; return false; },
+      },
+    }),
+    true,
+  );
+  assert.equal(
+    flushCm6Observer({
+      observer: {
+        delayedFlush: 42,
+        delayedAndroidKey: null,
+        flush() { deferredFlushCalls += 1; return false; },
+      },
+    }),
+    true,
+  );
+  // Active delayedAndroidKey returns true without calling flush().
+  assert.equal(
+    flushCm6Observer({
+      observer: {
+        delayedFlush: -1,
+        delayedAndroidKey: { key: 'Enter', keyCode: 13, force: true },
+        flush() { deferredFlushCalls += 1; return false; },
+      },
+    }),
+    true,
+  );
+  assert.equal(deferredFlushCalls, 0);
+
+  // Idle observer calls flush() bound to observer; returns false when flushed or still idle.
+  let boundCorrectly = false;
+  let flushCalls = 0;
+  const idleObserver = {
+    delayedFlush: -1,
+    delayedAndroidKey: null,
+    flush() {
+      boundCorrectly = this === idleObserver;
+      flushCalls += 1;
+      return true;
+    },
+  };
+  assert.equal(flushCm6Observer({ observer: idleObserver }), false);
+  assert.equal(boundCorrectly, true);
+  assert.equal(flushCalls, 1);
+
+  // flush() returning false while still idle returns false.
+  const idleFalseObserver = {
+    delayedFlush: -1,
+    delayedAndroidKey: null,
+    flush() { return false; },
+  };
+  assert.equal(flushCm6Observer({ observer: idleFalseObserver }), false);
+
+  // flush() returning false after scheduling delayedFlush or delayedAndroidKey returns true.
+  const schedulesDelayed = {
+    delayedFlush: -1,
+    delayedAndroidKey: null,
+    flush() {
+      this.delayedFlush = 9;
+      return false;
+    },
+  };
+  assert.equal(flushCm6Observer({ observer: schedulesDelayed }), true);
+
+  const schedulesAndroidKey = {
+    delayedFlush: -1,
+    delayedAndroidKey: null,
+    flush() {
+      this.delayedAndroidKey = { key: 'Backspace', keyCode: 8, force: false };
+      return false;
+    },
+  };
+  assert.equal(flushCm6Observer({ observer: schedulesAndroidKey }), true);
+
+  // Verify the locked @codemirror/view release still exposes the expected DOMObserver contract.
+  const cm6Pkg = JSON.parse(readFileSync(fileURLToPath(new URL('../node_modules/@codemirror/view/package.json', import.meta.url)), 'utf8'));
+  const cm6Bundle = readFileSync(fileURLToPath(new URL('../node_modules/@codemirror/view/dist/index.js', import.meta.url)), 'utf8');
+  assert.match(cm6Pkg.version, /^6\./u);
+  assert.match(cm6Bundle, /this\.delayedFlush\s*=\s*-1\b/u);
+  assert.match(cm6Bundle, /this\.delayedAndroidKey\s*=\s*null\b/u);
+  assert.match(cm6Bundle, /flush\(readSelection\s*=\s*true\)\s*\{[\s\S]{0,400}if\s*\(this\.delayedFlush\s*>=\s*0\s*\|\|\s*this\.delayedAndroidKey\)\s*return\s+false;/u);
 });

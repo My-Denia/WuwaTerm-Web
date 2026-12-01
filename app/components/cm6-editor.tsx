@@ -25,6 +25,7 @@ import {
   type DecorationSet,
 } from '@codemirror/view';
 import { defaultKeymap } from '@codemirror/commands';
+import { flushCm6Observer } from '../../lib/cm6-observer-adapter';
 import {
   applyDomChangesToRaw,
   createCompositionTracker,
@@ -288,17 +289,7 @@ export const Cm6Editor = forwardRef<Cm6EditorHandle, Cm6EditorProps>(function Cm
         };
       },
       flushPendingObserver() {
-        const obs = (viewRef.current as (EditorView & {
-          observer?: { flush?: () => boolean; delayedFlush?: number; delayedAndroidKey?: unknown };
-        }) | null)?.observer;
-        if (!obs) return false;
-        // CM6's DOMObserver.flush() returns false without applying mutations whenever
-        // `delayedFlush >= 0 || delayedAndroidKey` (Android next-frame flush). Keep
-        // the composition transaction open for that upcoming flush instead of closing early.
-        const hasDeferredFlush = () => (typeof obs.delayedFlush === 'number' && obs.delayedFlush >= 0) || Boolean(obs.delayedAndroidKey);
-        if (hasDeferredFlush()) return true;
-        const flushed = obs.flush?.();
-        return flushed === false && hasDeferredFlush();
+        return flushCm6Observer(viewRef.current);
       },
       onFinalize(syncFromView) {
         composingActiveRef.current = false;
