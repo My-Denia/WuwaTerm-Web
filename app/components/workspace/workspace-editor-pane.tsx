@@ -1,6 +1,6 @@
 'use client';
 
-import type { FormEvent, RefObject } from 'react';
+import { useState, type FormEvent, type RefObject } from 'react';
 import { fill, msg } from '../../../lib/messages';
 import type { PoolView } from '../../../lib/runtime-store';
 import type { TmActiveSegment } from '../../../lib/tm-segment';
@@ -42,8 +42,8 @@ type Props = {
   onToggleMarkdownPreview: () => void;
   onPromoteSelection: () => void;
   activeTmSegment: TmActiveSegment;
-  sourceHighlights: EditorHighlight[];
-  targetHighlights: EditorHighlight[];
+  sourceHighlights: readonly EditorHighlight[] | null | undefined;
+  targetHighlights: readonly EditorHighlight[] | null | undefined;
   sourceEditor: RefObject<EditorSurfaceHandle | null>;
   targetEditor: RefObject<EditorSurfaceHandle | null>;
   fileBox: RefObject<HTMLInputElement | null>;
@@ -138,6 +138,23 @@ export function WorkspaceEditorPane({
     ? ({ exact: m.translation.kindExact, fuzzy: m.translation.kindFuzzy, noop: m.translation.kindNoop, llm: m.translation.kindLlm })[quickResult.kind]
     : null;
 
+  const [legendState, setLegendState] = useState<{ resetSignal: number; visible: boolean }>({
+    resetSignal: snapshot.resetSignal,
+    visible: false,
+  });
+  const highlightsReady = sourceHighlights !== null && targetHighlights !== null;
+  const resolvedLegendVisible = (sourceHighlights?.length ?? 0) > 0 || (targetHighlights?.length ?? 0) > 0;
+  if (quick) {
+    if (legendState.visible || legendState.resetSignal !== snapshot.resetSignal) {
+      setLegendState({ resetSignal: snapshot.resetSignal, visible: false });
+    }
+  } else if (legendState.resetSignal !== snapshot.resetSignal) {
+    setLegendState({ resetSignal: snapshot.resetSignal, visible: highlightsReady ? resolvedLegendVisible : false });
+  } else if (highlightsReady && legendState.visible !== resolvedLegendVisible) {
+    setLegendState({ resetSignal: snapshot.resetSignal, visible: resolvedLegendVisible });
+  }
+  const showHighlightLegend = !quick && (highlightsReady ? resolvedLegendVisible : legendState.visible);
+
   return <div className="manuscript-editor-pane">
     {!quick && !latest && !source.trim() && !target.trim() && choices.length === 0 && (
       <ol className="guide-steps" aria-label={m.review.guideAria} role="list">
@@ -188,7 +205,7 @@ export function WorkspaceEditorPane({
           </span>
         )}
       </div>
-      {!quick && (sourceHighlights.length > 0 || targetHighlights.length > 0) && (
+      {showHighlightLegend && (
         <div className="highlight-legend" role="note" aria-label={w.highlightLegendAria}>
           <span className="legend-dot legend-term">{w.highlightLegendTerm}</span>
           <span className="legend-dot legend-conflict">{w.highlightLegendConflict}</span>

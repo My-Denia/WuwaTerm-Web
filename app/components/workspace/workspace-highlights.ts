@@ -1,4 +1,4 @@
-import { isAmbiguousMention, termSegments } from '../../../lib/long-review';
+import { isAmbiguousMention, termSegments } from '../../../lib/long-review.ts';
 import { highlightSegments } from '../../../lib/review-report.js';
 import type { judgedReport, StructureView } from '../../../lib/structure-layer';
 import {
@@ -8,7 +8,7 @@ import {
   type Placed,
   type SessionBasis,
   type Snapshot,
-} from '../../../lib/workbench-model';
+} from '../../../lib/workbench-model.ts';
 import type { EditorHighlight } from '../editor-surface';
 
 export type WorkspaceHighlightInput = {
@@ -32,17 +32,25 @@ type HighlightMessages = {
   categories: Record<string, string>;
 };
 
+export type WorkspaceHighlights = {
+  /** `null` while deferred highlight computation lags behind current text; `[]` when genuinely empty. */
+  sourceHighlights: EditorHighlight[] | null;
+  targetHighlights: EditorHighlight[] | null;
+};
+
 export function buildWorkspaceHighlights(
   snap: WorkspaceHighlightInput,
   quick: boolean,
   currentSource: string,
   currentTarget: string,
   labels: HighlightMessages,
-): { sourceHighlights: EditorHighlight[]; targetHighlights: EditorHighlight[] } {
+): WorkspaceHighlights {
   if (quick) return { sourceHighlights: [], targetHighlights: [] };
   // Never paint deferred highlights computed for a previous text onto freshly edited text.
+  // Return `null` (pending) rather than `[]` so CM6 preserves its locally mapped highlights
+  // until the deferred snapshot catches up to the current text.
   if (snap.source !== currentSource || snap.target !== currentTarget) {
-    return { sourceHighlights: [], targetHighlights: [] };
+    return { sourceHighlights: null, targetHighlights: null };
   }
   const CAP = 400;
   const src: EditorHighlight[] = [];

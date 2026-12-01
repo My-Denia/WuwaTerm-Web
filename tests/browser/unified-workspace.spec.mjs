@@ -3,6 +3,7 @@ import { serializeWorkfile } from '../../lib/manuscript.js';
 import { msg } from '../../lib/messages.ts';
 import { fixture, freshApiReport } from '../fixtures/manuscript.mjs';
 import { expectEditorValue, fillEditor } from '../helpers/editor.mjs';
+import { S, fillPair, openWorkbench, rng, semanticResponse } from '../helpers/semantic-routes.mjs';
 
 // One document workspace: quick translation and manuscript review are two layouts of one controller. A long text, an
 // imported manuscript or an explicit switch moves to manuscript mode in place, with no handoff dialog and nothing lost;
@@ -201,4 +202,186 @@ test('the runtime drawer holds the pool explanation and reads dictionary info on
   await expect(drawer).toBeHidden();
   await expect(page.locator('.runtime-status')).toContainText('2.4');
   expect(calls.filter(p => p === '/api/meta')).toHaveLength(1);
+});
+
+test('CM6 incremental highlights keep untouched marks with zero redundant dispatches, drop touched marks immediately, and rebuild across undo/import/mode switch', async ({ page }) => {
+  const source = '今汐与声骸一起巡查。';
+  const target = 'Jinhsi and Echo patrol together.';
+  const rec = await openWorkbench(page, {
+    capabilities: ['semantic-review-v1'],
+    respond: req => semanticResponse(req, [
+      {
+        category: 'meaning_shift',
+        source: rng(req.source, '今汐'),
+        target: rng(req.target, 'Jinhsi'),
+        confidence: 'high',
+        rationale: 'Highlight 1.',
+      },
+      {
+        category: 'omission',
+        source: rng(req.source, '声骸'),
+        target: rng(req.target, 'Echo'),
+        confidence: 'high',
+        rationale: 'Highlight 2.',
+      },
+    ]),
+  });
+
+  await fillPair(page, source, target);
+  await expect(page.locator('#review-source[data-editor-surface="cm6"]')).toBeVisible();
+  await page.getByRole('button', { name: S.start, exact: true }).click();
+  await expect.poll(() => rec.semantic.length).toBe(1);
+
+  const readHighlights = () => page.evaluate(() => {
+    const el = document.querySelector('#review-source');
+    return Array.from(el.querySelectorAll('.cm-wt-hl')).map(node => node.textContent);
+  });
+
+  await expect.poll(readHighlights).toEqual(['今汐', '声骸']);
+  await expect(page.locator('.highlight-legend')).toBeVisible();
+
+  // Spy on CM6 dispatches to count pure highlight-sync dispatches (effects without doc changes).
+  await page.evaluate(() => {
+    const el = document.querySelector('#review-source');
+    const view = el.__cm6View;
+    window.__hlDispatchCount = 0;
+    const origDispatch = view.dispatch.bind(view);
+    view.dispatch = (...args) => {
+      const first = args[0];
+      const hasChanges = Boolean(first && typeof first === 'object' && 'changes' in first && first.changes);
+      const hasEffects = Boolean(first && typeof first === 'object' && 'effects' in first && first.effects);
+      if (!hasChanges && hasEffects) window.__hlDispatchCount += 1;
+      return origDispatch(...args);
+    };
+  });
+
+  // 1) Continuous typing before and after highlighted spans: untouched highlights stay intact with 0 highlight dispatches.
+  for (const edit of [
+    { from: 0, to: 0, insert: '甲' },
+    { from: 1, to: 1, insert: '乙' },
+    { from: -1, to: -1, insert: '！' },
+    { from: -1, to: -1, insert: '？' },
+  ]) {
+    const immediate = await page.evaluate(async spec => {
+      const el = document.querySelector('#review-source');
+      const view = el.__cm6View;
+      const pos = spec.from < 0 ? view.state.doc.length : spec.from;
+      view.dispatch({ changes: { from: pos, to: pos, insert: spec.insert } });
+      const syncMarks = Array.from(el.querySelectorAll('.cm-wt-hl')).map(n => n.textContent);
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const settledMarks = Array.from(el.querySelectorAll('.cm-wt-hl')).map(n => n.textContent);
+      return { syncMarks, settledMarks, hlDispatches: window.__hlDispatchCount };
+    }, edit);
+    expect(immediate.syncMarks).toEqual(['今汐', '声骸']);
+    expect(immediate.settledMarks).toEqual(['今汐', '声骸']);
+    expect(immediate.hlDispatches).toBe(0);
+  }
+  await expect(page.locator('.highlight-legend')).toBeVisible();
+
+  // 2) Insert strictly inside '声骸' -> drops '声骸' immediately (never stretched), keeps '今汐'.
+  const afterInsideInsert = await page.evaluate(async () => {
+    const el = document.querySelector('#review-source');
+    const view = el.__cm6View;
+    const docText = view.state.doc.toString();
+    const pos = docText.indexOf('声骸') + 1;
+    view.dispatch({ changes: { from: pos, to: pos, insert: 'x' } });
+    const syncMarks = Array.from(el.querySelectorAll('.cm-wt-hl')).map(n => n.textContent);
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const settledMarks = Array.from(el.querySelectorAll('.cm-wt-hl')).map(n => n.textContent);
+    return { syncMarks, settledMarks };
+  });
+  expect(afterInsideInsert.syncMarks).toEqual(['今汐']);
+  expect(afterInsideInsert.settledMarks).toEqual(['今汐']);
+
+  // 3) Delete a character inside '今汐' -> drops '今汐' immediately (never shortened to '今'), transitions cleanly to [].
+  const afterInsideDelete = await page.evaluate(async () => {
+    const el = document.querySelector('#review-source');
+    const view = el.__cm6View;
+    const docText = view.state.doc.toString();
+    const pos = docText.indexOf('今汐');
+    view.dispatch({ changes: { from: pos + 1, to: pos + 2, insert: '' } });
+    const syncMarks = Array.from(el.querySelectorAll('.cm-wt-hl')).map(n => n.textContent);
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const settledMarks = Array.from(el.querySelectorAll('.cm-wt-hl')).map(n => n.textContent);
+    return { syncMarks, settledMarks };
+  });
+  expect(afterInsideDelete.syncMarks).toEqual([]);
+  expect(afterInsideDelete.settledMarks).toEqual([]);
+
+  // 4) Undo restores the edits and rebuilds highlights accurately on the restored text.
+  const undo = page.getByRole('button', { name: m.review.undo, exact: true });
+  await undo.click();
+  await expect.poll(readHighlights).toEqual(['今汐', '声骸']);
+
+  // 5) Mode switch (manuscript -> quick -> manuscript) restores highlights cleanly on remount.
+  await page.getByRole('button', { name: w.modeQuick, exact: true }).click();
+  await expect(mode(page)).toHaveAttribute('data-mode', 'quick');
+  await page.getByRole('button', { name: w.modeManuscript, exact: true }).click();
+  await expect(page.locator('#review-source[data-editor-surface="cm6"]')).toBeVisible();
+  await expect.poll(readHighlights).toEqual(['今汐', '声骸']);
+
+  // 6) External replacement via import clears old document highlights (never carries them onto the new document).
+  const replacementFile = serializeWorkfile({
+    source: '另一段完全不同的文本。',
+    target: 'Another completely different text.',
+    direction: 'en',
+    alignments: null,
+    choices: [],
+    history: [],
+  });
+  await page.getByLabel(m.review.importFileAria).setInputFiles({
+    name: 'fresh.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(replacementFile),
+  });
+  await page.getByRole('dialog').getByRole('button', { name: m.review.importReplaceConfirm, exact: true }).click();
+  await expectEditorValue(page, '#review-source', '另一段完全不同的文本。');
+  await expect.poll(readHighlights).toEqual([]);
+  await expect(page.locator('.highlight-legend')).toHaveCount(0);
+});
+
+test('CM6 manuscript mode exposes valid DOMObserver fields and folds desktop IME composition into one undo step', async ({ page, browserName }) => {
+  test.skip(browserName !== 'chromium', 'Input.imeSetComposition is a Chromium DevTools command');
+  await open(page);
+  await page.getByRole('button', { name: w.openManuscript, exact: true }).click();
+  await expect(page.locator('#review-source[data-editor-surface="cm6"]')).toBeVisible();
+  await fillEditor(page, '#review-source', 'Alpha');
+
+  const observerShape = await page.evaluate(() => {
+    const view = document.querySelector('#review-source')?.__cm6View;
+    const obs = view?.observer;
+    return {
+      hasObserver: Boolean(obs && typeof obs === 'object'),
+      hasFlush: typeof obs?.flush === 'function',
+      delayedFlushType: typeof obs?.delayedFlush,
+      delayedFlushValue: obs?.delayedFlush,
+      delayedAndroidKeyIsNullOrObj: obs?.delayedAndroidKey === null || typeof obs?.delayedAndroidKey === 'object',
+    };
+  });
+  expect(observerShape).toEqual({
+    hasObserver: true,
+    hasFlush: true,
+    delayedFlushType: 'number',
+    delayedFlushValue: -1,
+    delayedAndroidKeyIsNullOrObj: true,
+  });
+
+  await page.evaluate(() => {
+    const el = document.querySelector('#review-source');
+    const view = el.__cm6View;
+    view.contentDOM.focus();
+    const end = view.state.doc.length;
+    view.dispatch({ selection: { anchor: end, head: end } });
+  });
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Input.imeSetComposition', { text: 'n', selectionStart: 1, selectionEnd: 1 });
+  await cdp.send('Input.imeSetComposition', { text: 'ni', selectionStart: 2, selectionEnd: 2 });
+  await cdp.send('Input.imeSetComposition', { text: '你', selectionStart: 1, selectionEnd: 1 });
+  await cdp.send('Input.insertText', { text: '你' });
+  await expectEditorValue(page, '#review-source', 'Alpha你');
+
+  await page.getByRole('button', { name: m.review.undo, exact: true }).click();
+  await expectEditorValue(page, '#review-source', 'Alpha');
+  await page.getByRole('button', { name: w.redo, exact: true }).click();
+  await expectEditorValue(page, '#review-source', 'Alpha你');
 });

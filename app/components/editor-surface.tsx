@@ -59,8 +59,8 @@ type Props = {
   labelledBy?: string;
   /** Enable lazy-loaded CodeMirror 6 surface (manuscript mode); false stays native `<textarea>` (quick mode). */
   enhanced?: boolean;
-  /** Inline highlight spans (raw Unicode scalar offsets) rendered in manuscript CM6 mode. */
-  highlights?: readonly EditorHighlight[];
+  /** Inline highlight spans (raw Unicode scalar offsets) rendered in manuscript CM6 mode. `null` preserves mapped highlights while deferred results recompute; `[]` clears. */
+  highlights?: readonly EditorHighlight[] | null;
   preview?: boolean;
   previewEmptyText?: string;
   previewAriaLabel?: string;

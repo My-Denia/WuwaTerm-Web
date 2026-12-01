@@ -4,6 +4,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { flushCm6Observer } from '../lib/cm6-observer-adapter.ts';
+import { buildWorkspaceHighlights } from '../app/components/workspace/workspace-highlights.ts';
 import {
   applyDomChangesToRaw,
   createCompositionTracker,
@@ -566,4 +567,62 @@ test('flushCm6Observer centralizes private CM6 observer access, preserves call o
   assert.match(cm6Bundle, /this\.delayedFlush\s*=\s*-1\b/u);
   assert.match(cm6Bundle, /this\.delayedAndroidKey\s*=\s*null\b/u);
   assert.match(cm6Bundle, /flush\(readSelection\s*=\s*true\)\s*\{[\s\S]{0,400}if\s*\(this\.delayedFlush\s*>=\s*0\s*\|\|\s*this\.delayedAndroidKey\)\s*return\s+false;/u);
+});
+
+test('buildWorkspaceHighlights distinguishes null (deferred stale/out-of-order) from [] (quick mode or genuinely empty)', () => {
+  const baseDraft = { source: '今汐在今州。', target: 'Jinhsi in Jinzhou.', direction: 'en', alignments: null };
+  const baseSnap = {
+    source: baseDraft.source,
+    target: baseDraft.target,
+    draft: baseDraft,
+    basis: null,
+    reviewFeatures: [],
+    current: false,
+    judged: null,
+    latest: null,
+    longDocument: false,
+    long: emptySemantic().long,
+    layer1: [],
+    placed: [
+      {
+        id: 'p1',
+        resultId: 'r1',
+        occurrence: 'occ-1',
+        stale: false,
+        issue: { category: 'meaning_shift' },
+        live: {
+          source_span: { start: 0, end: 2, text: '今汐' },
+          target_span: { start: 0, end: 6, text: 'Jinhsi' },
+          suggestion_span: null,
+        },
+      },
+    ],
+    activeSemanticId: null,
+  };
+  const labels = { rules: {}, categories: { meaning_shift: '语义偏移' } };
+
+  // Matching text returns computed highlights.
+  const matched = buildWorkspaceHighlights(baseSnap, false, baseDraft.source, baseDraft.target, labels);
+  assert.equal(matched.sourceHighlights?.length, 1);
+  assert.equal(matched.targetHighlights?.length, 1);
+  assert.equal(matched.sourceHighlights[0].title, '语义偏移');
+
+  // Deferred snapshot lagging behind currentSource or currentTarget (including out-of-order older text) returns null, never [].
+  const staleSource = buildWorkspaceHighlights(baseSnap, false, '今汐在今州！', baseDraft.target, labels);
+  assert.deepEqual(staleSource, { sourceHighlights: null, targetHighlights: null });
+  const staleTarget = buildWorkspaceHighlights(baseSnap, false, baseDraft.source, 'Jinhsi in Jinzhou!', labels);
+  assert.deepEqual(staleTarget, { sourceHighlights: null, targetHighlights: null });
+
+  // Quick mode always returns [] (even when deferred text lags).
+  assert.deepEqual(buildWorkspaceHighlights(baseSnap, true, 'changed', baseDraft.target, labels), {
+    sourceHighlights: [],
+    targetHighlights: [],
+  });
+
+  // Genuinely empty (matching text, no highlights) returns [], never null.
+  const emptySnap = { ...baseSnap, placed: [] };
+  assert.deepEqual(buildWorkspaceHighlights(emptySnap, false, baseDraft.source, baseDraft.target, labels), {
+    sourceHighlights: [],
+    targetHighlights: [],
+  });
 });
