@@ -1,5 +1,11 @@
 // Shared store types, constants, pure manuscript helpers, and internal host
 // contract for the WuwaTerm workbench controller submodules. Zero React imports.
+import {
+  CAPABILITY_KNOWLEDGE_RETRIEVAL,
+  CAPABILITY_PROMPT_REFERENCES,
+  projectPromptReferences,
+  validPromptReferences,
+} from './knowledge-query.js';
 import { workfileParts } from './long-review.ts';
 import {
   MAX_V4_CHOICES,
@@ -9,6 +15,7 @@ import {
   type InvalidatedAlignment,
 } from './manuscript.js';
 import { msg } from './messages.ts';
+import { CAPABILITY_TRANSLATION_CONTEXT } from './semantic-review.js';
 import { longHoldsWork } from './semantic-state.js';
 import type { StructureState } from './structure-layer.ts';
 import type { TmServiceBasis } from './tm-live-provenance.ts';
@@ -17,8 +24,9 @@ import type { UiLanguage } from './ui-language.ts';
 import { semanticWorkfileParts } from './workbench-persistence.ts';
 import type {
   Choice, DocumentCheckpoint, DocumentPhase, Draft, DraftEditSplices, ErrorState,
-  LongCtx, LongState, NoticeState, Pair, PairView, RunItem, RunKind, RunState,
-  SemanticActionRecord, SemanticState, SessionBasis, Snapshot, Span, TmRunReceipt, Undo,
+  LongCtx, LongState, NoticeState, Pair, PairView, PromptReferenceRecord, PromptReferencesData,
+  RunItem, RunKind, RunState, SemanticActionRecord, SemanticState, SessionBasis, Snapshot, Span,
+  TmRunReceipt, TranslationRetrievalMode, Undo,
 } from './workbench-model.ts';
 
 export const MAX_CHOICES = MAX_V4_CHOICES;
@@ -161,6 +169,14 @@ export type WorkbenchSnapshot = {
   tmReceipt: TmRunReceipt | null;
   /** True while an incremental TM run is resolving dictionary identity or Layer 1 structure checks before batch translation. */
   tmPreparing: boolean;
+  /** Session-only retrieval mode for translation context (`auto` | `off` | `lexical`); never persisted. */
+  retrievalMode: TranslationRetrievalMode;
+  /** Session-only toggle for requesting `prompt_references` on `/api/translations`; never persisted. */
+  includePromptReferences: boolean;
+  /** Session-only prompt-references record for the latest whole-document translation; never persisted. */
+  documentPromptReference: PromptReferenceRecord | null;
+  /** Session-only prompt-references records keyed by 0-based segment index; never persisted. */
+  segmentPromptReferences: Record<number, PromptReferenceRecord>;
 };
 
 export type TranslateRunStep =
@@ -189,6 +205,7 @@ export type TranslateRunPlan = {
     structure: StructureState;
     tmReceipt: TmRunReceipt;
     baseAlignmentsJson: string;
+    segmentPromptReferences?: Record<number, PromptReferenceRecord>;
   };
 };
 
@@ -353,4 +370,43 @@ export function detailOf(cause: unknown): { requestId?: string; retryAfter?: num
   return cause && typeof cause === 'object' && 'gahDetail' in cause
     ? (cause as { gahDetail: { requestId?: string; retryAfter?: number } }).gahDetail
     : {};
+}
+
+export function emptyPromptReferencesData(): PromptReferencesData {
+  return { calls: [], items: [], knowledge_revisions: [], truncated: false };
+}
+
+export function resolvePromptReferences(
+  rawPromptReferences: unknown,
+  kind: PromptReferenceRecord['translationKind'],
+): PromptReferencesData | null {
+  if (validPromptReferences(rawPromptReferences)) {
+    return projectPromptReferences(rawPromptReferences as Record<string, unknown>) as PromptReferencesData;
+  }
+  if (rawPromptReferences === undefined && (kind === 'exact' || kind === 'fuzzy' || kind === 'noop')) {
+    return emptyPromptReferencesData();
+  }
+  return null;
+}
+
+export function translationRequestFlags(
+  capabilities: readonly string[] | null,
+  includePromptReferences: boolean,
+): { contextOn: boolean; retrievalOn: boolean; promptRefsOn: boolean } {
+  const contextOn = Boolean(capabilities?.includes(CAPABILITY_TRANSLATION_CONTEXT));
+  return {
+    contextOn,
+    retrievalOn: contextOn && Boolean(capabilities?.includes(CAPABILITY_KNOWLEDGE_RETRIEVAL)),
+    promptRefsOn: Boolean(capabilities?.includes(CAPABILITY_PROMPT_REFERENCES) && includePromptReferences),
+  };
+}
+
+export function nextDraftRevisions(
+  state: Pick<WorkbenchSnapshot, 'draft' | 'sourceRevision' | 'targetRevision'>,
+  nextDraft: Draft,
+): { sourceRevision: number; targetRevision: number } {
+  return {
+    sourceRevision: nextDraft.source !== state.draft.source ? state.sourceRevision + 1 : state.sourceRevision,
+    targetRevision: nextDraft.target !== state.draft.target ? state.targetRevision + 1 : state.targetRevision,
+  };
 }

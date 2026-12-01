@@ -13,6 +13,8 @@ import { downloadFile } from '../../lib/download-file';
 import { scalarLength } from '../../lib/editor-coords';
 import { isAmbiguousMention, isLong, sessionReviewFeatures } from '../../lib/long-review';
 import { judgedReport, layerTwoCounts, layerTwoRows, structureSummary, structureViews } from '../../lib/structure-layer';
+import { CAPABILITY_KNOWLEDGE_RETRIEVAL, CAPABILITY_PROMPT_REFERENCES } from '../../lib/knowledge-query.js';
+import { CAPABILITY_TRANSLATION_CONTEXT } from '../../lib/semantic-review.js';
 import { CAPABILITY_STRUCTURE_CHECK } from '../../lib/structure-check.js';
 import { useRuntime, useRuntimeStore } from '../../lib/runtime-provider';
 import { numberLocale } from '../../lib/ui-language';
@@ -23,6 +25,7 @@ import { semanticMsg } from '../../lib/semantic-messages';
 import { createWorkbenchController, documentSignature, isRunActive, workPresent } from '../../lib/workbench-controller';
 import type { PairView, PendingWorkfile, Span } from '../../lib/workbench-model';
 import type { EditorEdit, EditorSurfaceHandle } from './editor-surface';
+import { INITIAL_KNOWLEDGE_PERSISTED, type KnowledgeLookupPersisted, type KnowledgeLookupRequestManager } from './knowledge-lookup';
 import { INITIAL_MY_TERMS_PERSISTED, type MyTermsPersisted } from './my-terms';
 import type { QuickTermLookupPersisted, QuickTermLookupRequestManager } from './quick-term-lookup';
 import { RuntimeStatus } from './runtime-status';
@@ -92,7 +95,19 @@ export function DocumentWorkspace() {
     clearIfCurrent(controller) { if (lookupControllerRef.current === controller) lookupControllerRef.current = null; },
   }), []);
   const [myTermsPersisted, setMyTermsPersisted] = useState<MyTermsPersisted>(INITIAL_MY_TERMS_PERSISTED);
-  useEffect(() => () => { lookupControllerRef.current?.abort(); lookupControllerRef.current = null; }, []);
+  const [knowledgePersisted, setKnowledgePersisted] = useState<KnowledgeLookupPersisted>(INITIAL_KNOWLEDGE_PERSISTED);
+  const knowledgeControllerRef = useRef<AbortController | null>(null);
+  const knowledgeRequestManager = useMemo<KnowledgeLookupRequestManager>(() => ({
+    set(next) { knowledgeControllerRef.current?.abort(); knowledgeControllerRef.current = next; },
+    isCurrent(controller) { return knowledgeControllerRef.current === controller; },
+    clearIfCurrent(controller) { if (knowledgeControllerRef.current === controller) knowledgeControllerRef.current = null; },
+  }), []);
+  useEffect(() => () => {
+    lookupControllerRef.current?.abort();
+    lookupControllerRef.current = null;
+    knowledgeControllerRef.current?.abort();
+    knowledgeControllerRef.current = null;
+  }, []);
 
   const syncSuspended = useRef(false);
   const syncSuspendRaf = useRef<number | null>(null);
@@ -254,6 +269,9 @@ export function DocumentWorkspace() {
   const summaryParts = judged ? summarizeReviewParts(judged.report) : null;
   const structureOn = !!capabilities?.includes(CAPABILITY_STRUCTURE_CHECK);
   const semanticOn = !!capabilities?.includes('semantic-review-v1');
+  const knowledgeOn = !!capabilities?.includes(CAPABILITY_KNOWLEDGE_RETRIEVAL);
+  const promptRefsOn = !!capabilities?.includes(CAPABILITY_PROMPT_REFERENCES);
+  const contextOn = !!capabilities?.includes(CAPABILITY_TRANSLATION_CONTEXT);
   const ambiguousTotal = (judged?.ambiguous.length ?? 0)
     + semantic.long.records.reduce((n, r) => n + (r.result?.findings.filter(isAmbiguousMention).length ?? 0), 0);
   const termTotal = (judged?.report.findings.length ?? 0)
@@ -280,6 +298,7 @@ export function DocumentWorkspace() {
     source,
     effectiveTermbaseDirection: termbase.effectiveTermbaseDirection,
     lookupPersisted, onLookupPersistedChange: setLookupPersisted, lookupRequestManager,
+    knowledgeOn, knowledgePersisted, onKnowledgePersistedChange: setKnowledgePersisted, knowledgeRequestManager,
     onInsertTerm: insertTerm, onMoveQueryToSource: moveQueryToSource,
     termbaseEntries: termbase.termbaseEntries, onTermbaseEntriesChange: termbase.setTermbaseEntries,
     termbaseOpen: termbase.termbaseOpen, onTermbaseOpenChange: termbase.setTermbaseOpen,
@@ -335,6 +354,7 @@ export function DocumentWorkspace() {
       <div className="manuscript-workspace">
         <WorkspaceEditorPane
           lang={lang} doc={doc} snapshot={snapshot} pool={pool} quick={quick}
+          knowledgeOn={knowledgeOn} promptRefsOn={promptRefsOn} contextOn={contextOn}
           sourceLength={sourceLength} targetLength={targetLength} charCountText={charCountText}
           validInput={validInput} reviewsClosed={reviewsClosed} translationClosed={translationClosed}
           semanticRunActive={semanticRunActive} holdsWork={holdsWork} basisChanged={basisChanged}

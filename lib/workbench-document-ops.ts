@@ -15,16 +15,17 @@ import {
   validReport,
   validSpan,
 } from './manuscript.js';
+import { CAPABILITY_PROMPT_REFERENCES } from './knowledge-query.js';
 import { highlightSegments, revisionOf } from './review-report.js';
-import { CAPABILITY_TRANSLATION_CONTEXT } from './semantic-review.js';
 import { diffSplice } from './semantic-run.js';
 import { emptySemantic, freshSemantic, mapSemanticEdit } from './semantic-state.js';
 import { spliceOccurrence } from './target-revision.js';
 import { applySegmentSuggestionResult, segmentParagraphs, type TmApplySegmentResult } from './tm-segment.ts';
 import { scalarOffset } from './workbench-model.ts';
 import type {
-  Candidate, Draft, ErrorState, Finding, NoticeState, PendingWorkfile, Report,
-  SemanticState, Snapshot, Span, TargetRevisionCommand, TargetRevisionResult,
+  Candidate, Draft, ErrorState, Finding, NoticeState, PendingWorkfile,
+  PromptReferenceRecord, Report, SemanticState, Snapshot, Span,
+  TargetRevisionCommand, TargetRevisionResult,
 } from './workbench-model.ts';
 import {
   EMPTY_DRAFT,
@@ -36,9 +37,13 @@ import {
   chars,
   detailOf,
   documentSignature,
+  emptyPromptReferencesData,
   failureFields,
   invalidationsOf,
   isRunActive,
+  nextDraftRevisions,
+  resolvePromptReferences,
+  translationRequestFlags,
   workPresent,
   type UndoEntry,
   type WorkbenchHost,
@@ -194,7 +199,8 @@ export function removeAlignment(host: WorkbenchHost, index: number): void {
 }
 
 export function applyMemorySuggestion(host: WorkbenchHost, activeIndex: number, suggestionText: string): TmApplySegmentResult {
-  const { draft, reports } = host.getState();
+  const state = host.getState();
+  const { draft, reports } = state;
   const sourceSegments = segmentParagraphs(draft.source);
   const outcome = applySegmentSuggestionResult(draft.target, sourceSegments, activeIndex, suggestionText, {
     source: draft.source,
@@ -210,13 +216,55 @@ export function applyMemorySuggestion(host: WorkbenchHost, activeIndex: number, 
     emptiedTargets: [],
     fallbackAll: false,
   }) ?? (latest ? 'editedText' : '');
+  const nextDraft: Draft = { ...draft, target: outcome.target, alignments: outcome.alignments };
+  const recordPromptRef = Boolean(
+    state.capabilities?.includes(CAPABILITY_PROMPT_REFERENCES) && state.includePromptReferences,
+  );
+  const { sourceRevision: nextSourceRevision, targetRevision: nextTargetRevision } = nextDraftRevisions(state, nextDraft);
+  const segmentSourceText = sourceSegments[activeIndex]?.text ?? draft.source;
   host.commit({
-    draft: { ...draft, target: outcome.target, alignments: outcome.alignments },
+    draft: nextDraft,
     ...(outcome.splice ? { splices: { target: outcome.splice } } : {}),
     ...(outcome.invalidated.length ? { invalidated: outcome.invalidated } : {}),
     notice: message,
     remember: true,
-    extraPatch: () => ({ tmReceipt: null }),
+    extraPatch: () => {
+      if (!recordPromptRef) return { tmReceipt: null };
+      const segRecord: PromptReferenceRecord = {
+        scope: 'segment',
+        segmentIndex: activeIndex,
+        entryKind: 'tm_reuse',
+        translationKind: 'tm',
+        sourceText: segmentSourceText,
+        targetText: suggestionText,
+        sourceRevision: nextSourceRevision,
+        targetRevision: nextTargetRevision,
+        references: emptyPromptReferencesData(),
+        requestId: null,
+      };
+      const patch: Partial<WorkbenchSnapshot> = {
+        tmReceipt: null,
+        segmentPromptReferences: {
+          ...host.getState().segmentPromptReferences,
+          [activeIndex]: segRecord,
+        },
+      };
+      if (sourceSegments.length === 1) {
+        patch.documentPromptReference = {
+          scope: 'document',
+          segmentIndex: null,
+          entryKind: 'tm_reuse',
+          translationKind: 'tm',
+          sourceText: draft.source,
+          targetText: outcome.target,
+          sourceRevision: nextSourceRevision,
+          targetRevision: nextTargetRevision,
+          references: emptyPromptReferencesData(),
+          requestId: null,
+        };
+      }
+      return patch;
+    },
   });
   return outcome;
 }
@@ -664,8 +712,17 @@ export async function translateInReviewDocument(host: WorkbenchHost, options: { 
   try {
     const known = host.getState().capabilities ?? await (host.rt.capabilitiesPromise ?? Promise.resolve([]));
     if (host.rt.disposed || abort.signal.aborted || host.rt.docGeneration !== mine) return;
-    const context = known.includes(CAPABILITY_TRANSLATION_CONTEXT) ? { context: {} } : {};
-    const body = auto ? { text: source, ...context } : { text: source, to: direction, ...context };
+    const beforePost = host.getState();
+    const { contextOn, retrievalOn, promptRefsOn } = translationRequestFlags(known, beforePost.includePromptReferences);
+    const context = contextOn
+      ? { context: retrievalOn ? { retrieval_mode: beforePost.retrievalMode } : {} }
+      : {};
+    const body = {
+      text: source,
+      ...(auto ? {} : { to: direction }),
+      ...context,
+      ...(promptRefsOn ? { include_prompt_references: true } : {}),
+    };
     const { response, value } = await host.post('/api/translations', body, { signal: abort.signal });
     if (host.rt.disposed || abort.signal.aborted || host.rt.docGeneration !== mine) return;
     if (!response.ok || !value || typeof value !== 'object' || typeof (value as { text?: unknown }).text !== 'string') {
@@ -673,7 +730,14 @@ export async function translateInReviewDocument(host: WorkbenchHost, options: { 
         ? String((value as { reason: string }).reason) : '';
       throw Object.assign(new Error(), { gahReason: reason, gahDetail: failureFields(response, value) });
     }
-    const reply = value as { text: string; kind?: unknown; direction?: unknown; dictionary_miss?: unknown; request_id?: unknown };
+    const reply = value as {
+      text: string;
+      kind?: unknown;
+      direction?: unknown;
+      dictionary_miss?: unknown;
+      request_id?: unknown;
+      prompt_references?: unknown;
+    };
     const translated = reply.text;
     const replied = reply.direction === 'en' || reply.direction === 'zh' ? reply.direction : null;
     const current = host.getState();
@@ -683,6 +747,20 @@ export async function translateInReviewDocument(host: WorkbenchHost, options: { 
     const translatedDraft: Draft = { ...before, target: translated, direction: nextDirection, alignments: alignments === null ? null : [] };
     const nextSemantic = mapSemanticEdit(current.semantic, before, translatedDraft) as SemanticState;
     const kind = reply.kind === 'noop' || reply.kind === 'exact' || reply.kind === 'fuzzy' || reply.kind === 'llm' ? reply.kind : null;
+    const requestId = typeof reply.request_id === 'string' && reply.request_id ? reply.request_id : null;
+    const { sourceRevision: nextSourceRevision, targetRevision: nextTargetRevision } = nextDraftRevisions(current, translatedDraft);
+    const documentPromptReference: PromptReferenceRecord = {
+      scope: 'document',
+      segmentIndex: null,
+      entryKind: current.workspaceMode === 'quick' ? 'quick' : 'single',
+      translationKind: kind,
+      sourceText: source,
+      targetText: translated,
+      sourceRevision: nextSourceRevision,
+      targetRevision: nextTargetRevision,
+      references: resolvePromptReferences(reply.prompt_references, kind),
+      requestId,
+    };
     host.setState({
       history,
       draft: translatedDraft,
@@ -694,8 +772,9 @@ export async function translateInReviewDocument(host: WorkbenchHost, options: { 
       lastTranslation: {
         source, text: translated, kind, direction: nextDirection,
         dictionaryMiss: reply.dictionary_miss === true,
-        requestId: typeof reply.request_id === 'string' && reply.request_id ? reply.request_id : null,
+        requestId,
       },
+      documentPromptReference,
     });
     host.onPoolRefresh();
   } catch (cause) {

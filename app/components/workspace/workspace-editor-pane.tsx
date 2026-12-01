@@ -9,6 +9,7 @@ import type { WorkbenchController, WorkbenchSnapshot } from '../../../lib/workbe
 import type { ScalarOffset } from '../../../lib/workbench-model';
 import { EditorSurfaceAdapter, type EditorEdit, type EditorHighlight, type EditorSurfaceHandle } from '../editor-surface';
 import type { TermbaseExternalFeedback } from '../my-terms';
+import { PromptReferencesPanel, RetrievalModeControl } from '../prompt-references-panel';
 import { RequestId } from '../request-feedback';
 
 type Props = {
@@ -17,6 +18,9 @@ type Props = {
   snapshot: WorkbenchSnapshot;
   pool: PoolView;
   quick: boolean;
+  knowledgeOn: boolean;
+  promptRefsOn: boolean;
+  contextOn: boolean;
   sourceLength: number;
   targetLength: number;
   charCountText: string;
@@ -72,6 +76,9 @@ export function WorkspaceEditorPane({
   snapshot,
   pool,
   quick,
+  knowledgeOn,
+  promptRefsOn,
+  contextOn,
   sourceLength,
   targetLength,
   charCountText,
@@ -296,6 +303,31 @@ export function WorkspaceEditorPane({
           {reviewsClosed && <p>{m.rMsg.reviews_pool_exhausted}</p>}
         </> : <p>{pool.kind === 'error' ? m.pool.unavailable : m.pool.loading}</p>}
       </div>}
+      {(knowledgeOn || promptRefsOn) && (
+        <div className="translation-knowledge-bar" data-testid="translation-knowledge-bar">
+          <RetrievalModeControl
+            knowledgeOn={knowledgeOn}
+            contextOn={contextOn}
+            mode={snapshot.retrievalMode}
+            onChange={mode => doc.setRetrievalMode(mode)}
+            disabled={phase === 'loading' || translating || semanticRunActive}
+            id="editor-retrieval-mode"
+            localOnlyNote={!quick}
+          />
+          {promptRefsOn && (
+            <label className="inline-check prompt-refs-toggle">
+              <input
+                type="checkbox"
+                data-testid="prompt-references-include-toggle"
+                checked={snapshot.includePromptReferences}
+                disabled={phase === 'loading' || translating || semanticRunActive}
+                onChange={e => doc.setIncludePromptReferences(e.target.checked)}
+              />
+              {m.promptRefs.includeToggle}
+            </label>
+          )}
+        </div>
+      )}
       <div className="actions">
         {quick ? <>
           <button type="submit" disabled={!source.trim() || sourceLength > 2000 || phase === 'loading' || translating || translationClosed}>{translating ? m.translation.submitLoading : m.translation.submitIdle}</button>
@@ -326,6 +358,22 @@ export function WorkspaceEditorPane({
       {copied === 'failed' && <p role="status">{m.translation.copyFailed}</p>}
       {quickResult.requestId && <RequestId value={quickResult.requestId} />}
     </div>}
+    {promptRefsOn && snapshot.documentPromptReference && (() => {
+      const docRef = snapshot.documentPromptReference;
+      const docRefStale = docRef.sourceText !== source
+        || docRef.targetText !== target
+        || docRef.sourceRevision !== snapshot.sourceRevision
+        || docRef.targetRevision !== snapshot.targetRevision;
+      return (
+        <PromptReferencesPanel
+          enabled={promptRefsOn}
+          record={docRef}
+          stale={docRefStale}
+          onClear={() => doc.clearPromptReferences()}
+          idPrefix="doc-prompt-refs"
+        />
+      );
+    })()}
     {!quick && <>
       <p className="manuscript-save-state" role="status">{saveStateText}{guard ? ` ${m.review.saveStateLeaveNote}` : ''}</p>
       <div className="actions draft-actions">

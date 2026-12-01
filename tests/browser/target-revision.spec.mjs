@@ -50,10 +50,28 @@ async function start(page, index = 0) {
   await expect(dialog(page).getByRole('button', { name: confirmName })).toBeDisabled();
   return button;
 }
+async function assertOccurrenceRadioGeometry(scope) {
+  const occurrences = scope.locator('.revision-occurrence');
+  const count = await occurrences.count();
+  expect(count).toBeGreaterThan(0);
+  for (let i = 0; i < count; i += 1) {
+    const labelBox = await occurrences.nth(i).boundingBox();
+    expect(labelBox).not.toBeNull();
+    expect(labelBox.height).toBeGreaterThanOrEqual(40);
+    const radioBox = await occurrences.nth(i).getByRole('radio').boundingBox();
+    expect(radioBox).not.toBeNull();
+    expect(radioBox.width).toBeGreaterThan(0);
+    expect(radioBox.width).toBeLessThanOrEqual(24);
+    expect(radioBox.height).toBeGreaterThan(0);
+    expect(radioBox.height).toBeLessThanOrEqual(24);
+    expect(Math.abs(radioBox.width - radioBox.height)).toBeLessThanOrEqual(4);
+  }
+}
 async function select(page, text, index = 0) {
   await dialog(page).getByLabel('要替换的确切译文片段').fill(text);
   const radios = dialog(page).getByRole('radio');
   for (const radio of await radios.all()) await expect(radio).not.toBeChecked();
+  await assertOccurrenceRadioGeometry(dialog(page));
   await radios.nth(index).check();
 }
 
@@ -262,6 +280,7 @@ test.describe('touch input on emitted client', () => {
     expect(await page.evaluate(() => navigator.maxTouchPoints)).toBeGreaterThan(0);
     await page.locator('.review-findings .term-result').nth(1).getByRole('button', { name: openName }).tap();
     await dialog(page).getByLabel('要替换的确切译文片段').fill('sound shell');
+    await assertOccurrenceRadioGeometry(dialog(page));
     await dialog(page).getByRole('radio').nth(1).tap();
     await info.attach('touch-selected', { body: await page.screenshot(), contentType: 'image/png' });
     await dialog(page).getByRole('button', { name: confirmName }).tap();
@@ -270,7 +289,7 @@ test.describe('touch input on emitted client', () => {
     await page.setViewportSize({ width: 375, height: 844 }); await page.getByRole('button', { name: 'English', exact: true }).tap();
     await page.locator('.review-findings .term-result').nth(1).getByRole('button', { name: 'Specify a translation fragment to replace once' }).tap();
     const english = page.getByRole('dialog', { name: 'Revise one user-selected translation occurrence' });
-    await english.getByLabel('Exact translation fragment to replace').fill('sound shell'); await english.getByRole('radio').nth(1).tap();
+    await english.getByLabel('Exact translation fragment to replace').fill('sound shell'); await assertOccurrenceRadioGeometry(english); await english.getByRole('radio').nth(1).tap();
     expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
     expect(await english.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
     await english.getByRole('button', { name: 'Cancel revision' }).tap(); await expectEditorValue(page, '#review-target', data.before_request.target);

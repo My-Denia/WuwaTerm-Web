@@ -11,6 +11,7 @@ import type { TmEntry } from '../../../lib/translation-memory';
 import type { UiLanguage } from '../../../lib/ui-language';
 import type { WorkbenchController, WorkbenchSnapshot } from '../../../lib/workbench-controller';
 import type { Span } from '../../../lib/workbench-model';
+import { KnowledgeLookup, type KnowledgeLookupPersisted, type KnowledgeLookupRequestManager } from '../knowledge-lookup';
 import { MyMemory, type ApplySuggestionOutcome, type TmDictionaryStatusView, type TmPersistenceAdapter } from '../my-memory';
 import { MyTerms, type MyTermsPersisted, type TermbaseDraftSeed, type TermbaseExternalFeedback } from '../my-terms';
 import { QuickTermLookup, type QuickTermLookupPersisted, type QuickTermLookupRequestManager } from '../quick-term-lookup';
@@ -23,6 +24,10 @@ export type SharedToolsProps = {
   lookupPersisted: QuickTermLookupPersisted;
   onLookupPersistedChange: Dispatch<SetStateAction<QuickTermLookupPersisted>>;
   lookupRequestManager: QuickTermLookupRequestManager;
+  knowledgeOn: boolean;
+  knowledgePersisted: KnowledgeLookupPersisted;
+  onKnowledgePersistedChange: Dispatch<SetStateAction<KnowledgeLookupPersisted>>;
+  knowledgeRequestManager: KnowledgeLookupRequestManager;
   onInsertTerm: (text: string) => void;
   onMoveQueryToSource: (text: string) => void;
   termbaseEntries: TermbaseEntry[];
@@ -61,6 +66,17 @@ function LookupPanel({ quick, embedded, tools }: { quick: boolean; embedded?: bo
     requestManager={tools.lookupRequestManager}
     onInsert={tools.onInsertTerm}
     onUseQuery={tools.onMoveQueryToSource}
+  />;
+}
+
+function KnowledgePanel({ quick, embedded, tools }: { quick: boolean; embedded?: boolean; tools: SharedToolsProps }) {
+  return <KnowledgeLookup
+    enabled={tools.knowledgeOn}
+    quick={quick}
+    embedded={embedded}
+    persisted={tools.knowledgePersisted}
+    onPersistedChange={tools.onKnowledgePersistedChange}
+    requestManager={tools.knowledgeRequestManager}
   />;
 }
 
@@ -110,6 +126,7 @@ function MemoryPanel({ tools }: { tools: SharedToolsProps }) {
 export function WorkspaceQuickSide({ tools }: { tools: SharedToolsProps }) {
   return <div className="workspace-side">
     <LookupPanel quick tools={tools} />
+    <KnowledgePanel quick tools={tools} />
     <TermsPanel tools={tools} />
     <MemoryPanel tools={tools} />
   </div>;
@@ -257,6 +274,7 @@ export function WorkspaceInspector({
       hidden={inspectorTab !== 'terms'}
     >
       <LookupPanel quick={false} embedded tools={tools} />
+      <KnowledgePanel quick={false} embedded tools={tools} />
       <TermsPanel tools={tools} />
     </div>
     <div

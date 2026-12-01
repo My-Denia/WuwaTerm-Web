@@ -1,9 +1,9 @@
 // Segmented translation planning, incremental TM auto-reuse (ADR 0023),
 // and per-pair translation for WorkbenchController. Zero React imports.
+import { CAPABILITY_PROMPT_REFERENCES } from './knowledge-query.js';
 import { isLong, segmentInputs } from './long-review.ts';
 import { remapForSplice, remapForTargetFill, validAlignments, type AlignmentRemap } from './manuscript.js';
 import { SEGMENT_LIMIT, alignmentsLeaveGaps, core, paragraphRanges, segmentText } from './segmentation.ts';
-import { CAPABILITY_TRANSLATION_CONTEXT } from './semantic-review.js';
 import { contextBefore, fitRequestBody, initialRun, selectPrecedents } from './semantic-run.js';
 import { semanticSegmentViews } from './semantic-state.js';
 import { sha256Hex } from './sha256.js';
@@ -21,14 +21,18 @@ import {
 } from './translation-memory.ts';
 import { scalarOffset } from './workbench-model.ts';
 import type {
-  Draft, DraftEditSplices, PairView, RunItem, RunState, SemanticState,
-  SessionBasis, Span, TmRunReceipt,
+  Draft, DraftEditSplices, PairView, PromptReferenceRecord, RunItem, RunState,
+  SemanticState, SessionBasis, Span, TmRunReceipt,
 } from './workbench-model.ts';
 import {
   alignmentNotice,
   chars,
+  emptyPromptReferencesData,
   isRunActive,
+  nextDraftRevisions,
+  resolvePromptReferences,
   slice,
+  translationRequestFlags,
   type TranslateRunPlan,
   type TranslateRunStep,
   type WorkbenchHost,
@@ -176,7 +180,7 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
     return;
   }
   const sc = chars(d.source);
-  const contextOn = !!state.capabilities?.includes(CAPABILITY_TRANSLATION_CONTEXT);
+  const { contextOn, retrievalOn, promptRefsOn } = translationRequestFlags(state.capabilities, state.includePromptReferences);
   let coreText = '';
   let contextPayload: Record<string, unknown> = {};
   if (step.kind === 'blank') {
@@ -188,7 +192,14 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
       source: chars(slice(sc, prevSeg.core_start, prevSeg.core_end)).slice(-400).join(''),
       target: chars(previousPiece.trim()).slice(-400).join(''),
     } : null;
-    if (contextOn) contextPayload = { context: before ? { before } : {} };
+    if (contextOn) {
+      contextPayload = {
+        context: {
+          ...(before ? { before } : {}),
+          ...(retrievalOn ? { retrieval_mode: state.retrievalMode } : {}),
+        },
+      };
+    }
   } else if (step.kind === 'partial_tail') {
     const tailSc = chars(slice(sc, plan.tailStart, sc.length));
     coreText = slice(tailSc, step.segment.core_start, step.segment.core_end);
@@ -203,7 +214,14 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
             target: chars(previousPiece.trim()).slice(-400).join(''),
           }
         : null;
-    if (contextOn) contextPayload = { context: before ? { before } : {} };
+    if (contextOn) {
+      contextPayload = {
+        context: {
+          ...(before ? { before } : {}),
+          ...(retrievalOn ? { retrieval_mode: state.retrievalMode } : {}),
+        },
+      };
+    }
   } else {
     const pairDraft = plan.staged ? plan.staged.draft : d;
     const pairViews = plan.staged
@@ -226,10 +244,21 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
       const precedents = state.usePrecedents
         ? selectPrecedents({ items: host.precedentItems(pairDraft, state.semantic), source: pairDraft.source, pairs: list, segmentIndex: pairView.pair.index })
         : [];
-      contextPayload = { context: { ...(before ? { before } : {}), ...(precedents.length ? { precedents } : {}) } };
+      contextPayload = {
+        context: {
+          ...(before ? { before } : {}),
+          ...(precedents.length ? { precedents } : {}),
+          ...(retrievalOn ? { retrieval_mode: state.retrievalMode } : {}),
+        },
+      };
     }
   }
-  const fitted = fitRequestBody({ text: coreText, to: plan.direction, ...contextPayload });
+  const fitted = fitRequestBody({
+    text: coreText,
+    to: plan.direction,
+    ...contextPayload,
+    ...(promptRefsOn ? { include_prompt_references: true } : {}),
+  });
   if (!fitted.fits) {
     host.failRun({ type: 'failed', key: item.key, code: 'bodyTooLarge', classification: { action: 'stop' }, now: host.clock.now() });
     return;
@@ -264,10 +293,12 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
     let nextAlignments: Draft['alignments'] = workingDraft.alignments === null ? null : [];
     let fillRemap: AlignmentRemap | null = null;
     let splices: DraftEditSplices | undefined;
+    let resolvedSegmentIndex = item.index;
     if (step.kind === 'blank') {
       const piece = slice(sc, step.segment.start, step.segment.core_start) + body.text + slice(sc, step.segment.core_end, step.segment.end);
       plan.pieces[item.index] = piece;
       nextTarget = plan.base + plan.pieces.join('');
+      resolvedSegmentIndex = item.index;
     } else if (step.kind === 'partial_tail') {
       const tailSc = chars(slice(sc, plan.tailStart, sc.length));
       const piece = slice(tailSc, step.segment.start, step.segment.core_start) + body.text + slice(tailSc, step.segment.core_end, step.segment.end);
@@ -289,6 +320,7 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
         host.commit({ semantic: x => x, notice: 'sem:translateTargetChanged', remember: false });
         return;
       }
+      resolvedSegmentIndex = currentView.pair.index;
       const tc = chars(workingDraft.target);
       const region = currentView.pair.target;
       const head = slice(tc, 0, region.start);
@@ -324,20 +356,58 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
       }
       plan.pieces[item.index] = body.text;
     }
+    const nextDraft: Draft = { ...workingDraft, target: nextTarget, alignments: nextAlignments };
+    if (step.kind === 'partial_tail') {
+      const foundIdx = segmentInputs(nextDraft).items.find(
+        entry => entry.pair.source.core_start === plan.tailStart + step.segment.core_start,
+      )?.pair.index;
+      resolvedSegmentIndex = foundIdx ?? item.index;
+    }
     if (staged) plan.staged = undefined;
     plan.expectedTarget = nextTarget;
     const done = plan.pieces.filter(p => p !== undefined).length === plan.steps.length;
     const lostAlignments = fillRemap ? alignmentNotice(workingDraft.alignments, fillRemap) : null;
     const activeReceipt = staged ? staged.tmReceipt : curState.tmReceipt;
+    const kind = body.kind === 'noop' || body.kind === 'exact' || body.kind === 'fuzzy' || body.kind === 'llm'
+      ? body.kind
+      : null;
+    const requestId = typeof body.request_id === 'string' && body.request_id ? body.request_id : null;
+    const { sourceRevision: nextSourceRevision, targetRevision: nextTargetRevision } = nextDraftRevisions(curState, nextDraft);
+    const segmentRecord: PromptReferenceRecord = {
+      scope: 'segment',
+      segmentIndex: resolvedSegmentIndex,
+      entryKind: 'batch_segment',
+      translationKind: kind,
+      sourceText: coreText,
+      targetText: body.text,
+      sourceRevision: nextSourceRevision,
+      targetRevision: nextTargetRevision,
+      references: resolvePromptReferences(body.prompt_references, kind),
+      requestId,
+    };
     host.commit({
-      draft: { ...workingDraft, target: nextTarget, alignments: nextAlignments },
+      draft: nextDraft,
       ...(splices ? { splices } : {}),
       ...(fillRemap ? { invalidated: fillRemap.invalidated } : {}),
       remember: Boolean(staged),
       notice: lostAlignments ?? (done ? 'sem:translateRunDone' : null),
-      ...((plan.trackTmModelCalls && activeReceipt) || staged ? {
-        extraPatch: () => {
-          const baseReceipt = staged ? staged.tmReceipt : host.getState().tmReceipt;
+      extraPatch: () => {
+        const liveState = host.getState();
+        const stagedRefs = staged?.segmentPromptReferences
+          ? Object.fromEntries(
+              Object.entries(staged.segmentPromptReferences).map(([k, rec]) => [
+                k,
+                { ...rec, sourceRevision: nextSourceRevision, targetRevision: nextTargetRevision },
+              ]),
+            )
+          : undefined;
+        const nextSegmentPromptReferences: Record<number, PromptReferenceRecord> = {
+          ...liveState.segmentPromptReferences,
+          ...(stagedRefs ?? {}),
+          [resolvedSegmentIndex]: segmentRecord,
+        };
+        if ((plan.trackTmModelCalls && activeReceipt) || staged) {
+          const baseReceipt = staged ? staged.tmReceipt : liveState.tmReceipt;
           const nextReceipt = plan.trackTmModelCalls && baseReceipt ? {
             ...baseReceipt,
             modelCalls: baseReceipt.modelCalls + (countModelCall ? 1 : 0),
@@ -347,13 +417,15 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
             pendingRetranslate: done
               ? 0
               : Math.max(0, baseReceipt.pendingRetranslate - 1),
-          } : host.getState().tmReceipt;
+          } : liveState.tmReceipt;
           return {
             ...(staged ? { structure: staged.structure } : {}),
             tmReceipt: nextReceipt,
+            segmentPromptReferences: nextSegmentPromptReferences,
           };
-        },
-      } : {}),
+        }
+        return { segmentPromptReferences: nextSegmentPromptReferences };
+      },
     });
     host.dispatchRun({ type: 'done', key: item.key });
   } catch {
@@ -765,7 +837,36 @@ export async function startIncrementalTmTranslateRun(
       error: structureError,
     };
 
+    const curStateAfterCheck = host.getState();
+    const recordTmPromptRefs = Boolean(
+      curStateAfterCheck.capabilities?.includes(CAPABILITY_PROMPT_REFERENCES)
+      && curStateAfterCheck.includePromptReferences
+      && appliedReusedUnits.length > 0,
+    );
+    const buildReusedPromptRefs = (srcRev: number, tgtRev: number): Record<number, PromptReferenceRecord> => {
+      const out: Record<number, PromptReferenceRecord> = {};
+      for (const unit of appliedReusedUnits) {
+        out[unit.segmentIndex] = {
+          scope: 'segment',
+          segmentIndex: unit.segmentIndex,
+          entryKind: 'tm_reuse',
+          translationKind: 'tm',
+          sourceText: unit.sourceText,
+          targetText: unit.targetText,
+          sourceRevision: srcRev,
+          targetRevision: tgtRev,
+          references: emptyPromptReferencesData(),
+          requestId: null,
+        };
+      }
+      return out;
+    };
+
     if (remainingCount === 0 && appliedReusedUnits.length > 0) {
+      const { sourceRevision: nextSourceRevision, targetRevision: nextTargetRevision } = nextDraftRevisions(
+        curStateAfterCheck,
+        updatedDraft,
+      );
       host.commit({
         draft: updatedDraft,
         remember: true,
@@ -774,6 +875,12 @@ export async function startIncrementalTmTranslateRun(
           structure: nextStructure,
           tmReceipt,
           run: initialRun() as RunState,
+          ...(recordTmPromptRefs ? {
+            segmentPromptReferences: {
+              ...host.getState().segmentPromptReferences,
+              ...buildReusedPromptRefs(nextSourceRevision, nextTargetRevision),
+            },
+          } : {}),
         }),
       });
       return true;
@@ -781,22 +888,42 @@ export async function startIncrementalTmTranslateRun(
 
     const built = buildTranslatePlan(host, updatedDraft);
     if (!built) {
+      const { sourceRevision: nextSourceRevision, targetRevision: nextTargetRevision } = nextDraftRevisions(
+        curStateAfterCheck,
+        updatedDraft,
+      );
       host.commit({
         draft: updatedDraft,
         remember: true,
         notice: null,
-        extraPatch: () => ({ structure: nextStructure, tmReceipt }),
+        extraPatch: () => ({
+          structure: nextStructure,
+          tmReceipt,
+          ...(recordTmPromptRefs ? {
+            segmentPromptReferences: {
+              ...host.getState().segmentPromptReferences,
+              ...buildReusedPromptRefs(nextSourceRevision, nextTargetRevision),
+            },
+          } : {}),
+        }),
       });
       return true;
     }
 
     built.plan.trackTmModelCalls = true;
     if (options.stageUntilFirstSuccess && updatedDraft !== startDraft) {
+      const { sourceRevision: stagedSourceRevision, targetRevision: stagedTargetRevision } = nextDraftRevisions(
+        curStateAfterCheck,
+        updatedDraft,
+      );
       built.plan.staged = {
         draft: updatedDraft,
         structure: nextStructure,
         tmReceipt,
         baseAlignmentsJson: JSON.stringify(startDraft.alignments),
+        ...(recordTmPromptRefs ? {
+          segmentPromptReferences: buildReusedPromptRefs(stagedSourceRevision, stagedTargetRevision),
+        } : {}),
       };
       built.plan.expectedTarget = startDraft.target;
       host.rt.translateRun = built.plan;
@@ -812,11 +939,24 @@ export async function startIncrementalTmTranslateRun(
         extraPatch: () => ({ structure: nextStructure, tmReceipt }),
       });
     } else {
+      const committedDraft = updatedDraft !== startDraft ? updatedDraft : undefined;
+      const { sourceRevision: nextSourceRevision, targetRevision: nextTargetRevision } = committedDraft
+        ? nextDraftRevisions(curStateAfterCheck, committedDraft)
+        : { sourceRevision: curStateAfterCheck.sourceRevision, targetRevision: curStateAfterCheck.targetRevision };
       host.commit({
-        draft: updatedDraft !== startDraft ? updatedDraft : undefined,
+        draft: committedDraft,
         remember: true,
         notice: null,
-        extraPatch: () => ({ structure: nextStructure, tmReceipt }),
+        extraPatch: () => ({
+          structure: nextStructure,
+          tmReceipt,
+          ...(recordTmPromptRefs && committedDraft ? {
+            segmentPromptReferences: {
+              ...host.getState().segmentPromptReferences,
+              ...buildReusedPromptRefs(nextSourceRevision, nextTargetRevision),
+            },
+          } : {}),
+        }),
       });
     }
     host.startBatch('translate', built.items);
@@ -845,9 +985,22 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
   const precedents = state.usePrecedents
     ? selectPrecedents({ items: host.precedentItems(d, state.semantic), source: d.source, pairs: list, segmentIndex: view.pair.index })
     : [];
-  const contextOn = !!state.capabilities?.includes(CAPABILITY_TRANSLATION_CONTEXT);
-  const context = contextOn ? { context: { ...(before ? { before } : {}), ...(precedents.length ? { precedents } : {}) } } : {};
-  const fitted = fitRequestBody({ text: view.sCore, to: d.direction, ...context });
+  const { contextOn, retrievalOn, promptRefsOn } = translationRequestFlags(state.capabilities, state.includePromptReferences);
+  const context = contextOn
+    ? {
+        context: {
+          ...(before ? { before } : {}),
+          ...(precedents.length ? { precedents } : {}),
+          ...(retrievalOn ? { retrieval_mode: state.retrievalMode } : {}),
+        },
+      }
+    : {};
+  const fitted = fitRequestBody({
+    text: view.sCore,
+    to: d.direction,
+    ...context,
+    ...(promptRefsOn ? { include_prompt_references: true } : {}),
+  });
   if (!fitted.fits) return;
 
   const abort = new AbortController();
@@ -863,7 +1016,8 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
       host.commit({ semantic: x => x, notice: `t:${typeof body?.reason === 'string' ? body.reason : 'fallback'}${id}`, remember: false });
       return;
     }
-    const latest = host.getState().draft;
+    const curState = host.getState();
+    const latest = curState.draft;
     const tc = chars(latest.target);
     const region = view.pair.target;
     if (latest.source !== d.source || latest.target !== d.target || latest.direction !== d.direction
@@ -871,12 +1025,34 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
       host.commit({ semantic: x => x, notice: 'sem:segmentChanged', remember: false });
       return;
     }
+    const kind = body.kind === 'noop' || body.kind === 'exact' || body.kind === 'fuzzy' || body.kind === 'llm'
+      ? body.kind
+      : null;
+    const requestId = typeof body.request_id === 'string' && body.request_id ? body.request_id : null;
+    const references = resolvePromptReferences(body.prompt_references, kind);
+    const buildPairRecord = (nextDraft: Draft): PromptReferenceRecord => {
+      const { sourceRevision: nextSourceRevision, targetRevision: nextTargetRevision } = nextDraftRevisions(curState, nextDraft);
+      return {
+        scope: 'segment',
+        segmentIndex: view.pair.index,
+        entryKind: 'pair',
+        translationKind: kind,
+        sourceText: view.sCore,
+        targetText: body.text as string,
+        sourceRevision: nextSourceRevision,
+        targetRevision: nextTargetRevision,
+        references,
+        requestId,
+      };
+    };
     if (isRetranslate) {
       const nextTarget = slice(tc, 0, region.core_start) + body.text + slice(tc, region.core_end, tc.length);
       const replacementLen = chars(body.text).length;
       const remap = remapForSplice(latest.alignments, 'target', latest.source, nextTarget, region.core_start, region.core_end, replacementLen);
+      const nextDraft: Draft = { ...latest, target: nextTarget, alignments: remap.alignments };
+      const pairRecord = buildPairRecord(nextDraft);
       host.commit({
-        draft: { ...latest, target: nextTarget, alignments: remap.alignments },
+        draft: nextDraft,
         invalidated: remap.invalidated,
         splices: {
           target: {
@@ -886,6 +1062,12 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
           },
         },
         notice: alignmentNotice(latest.alignments, remap) ?? 'sem:retranslated',
+        extraPatch: () => ({
+          segmentPromptReferences: {
+            ...host.getState().segmentPromptReferences,
+            [view.pair.index]: pairRecord,
+          },
+        }),
       });
       return;
     }
@@ -910,8 +1092,10 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
       coreEnd,
       delta,
     );
+    const nextDraft: Draft = { ...latest, target: nextTarget, alignments: remap.alignments };
+    const pairRecord = buildPairRecord(nextDraft);
     host.commit({
-      draft: { ...latest, target: nextTarget, alignments: remap.alignments },
+      draft: nextDraft,
       invalidated: remap.invalidated,
       splices: {
         target: {
@@ -921,6 +1105,12 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
         },
       },
       notice: alignmentNotice(latest.alignments, remap) ?? 'sem:translated',
+      extraPatch: () => ({
+        segmentPromptReferences: {
+          ...host.getState().segmentPromptReferences,
+          [view.pair.index]: pairRecord,
+        },
+      }),
     });
   } catch {
     if (!host.rt.disposed && host.rt.documentEpoch === epoch && !abort.signal.aborted) {
