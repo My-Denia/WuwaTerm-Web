@@ -74,3 +74,42 @@ test('an edit across one alignment boundary keeps the untouched alignment, and o
   }));
   expect(storage).toEqual({ local: 0, session: 0, idb: 0 });
 });
+
+test('CM6 local incremental edits (including multi-change and CRLF) remap alignments identically to the contract', async ({ page }) => {
+  await openWorkbench(page);
+  const crlfSource = '甲一。\r\n\r\n甲二。\r\n\r\n甲三。';
+  const crlfTarget = 'One.\r\n\r\nTwo.\r\n\r\nThree.';
+  const crlfAlignments = [
+    { source: { start: 0, end: 3, text: '甲一。' }, target: { start: 0, end: 4, text: 'One.' } },
+    { source: { start: 7, end: 10, text: '甲二。' }, target: { start: 8, end: 12, text: 'Two.' } },
+    { source: { start: 14, end: 17, text: '甲三。' }, target: { start: 16, end: 22, text: 'Three.' } },
+  ];
+  const file = serializeWorkfile({
+    source: crlfSource,
+    target: crlfTarget,
+    direction: 'en',
+    alignments: crlfAlignments,
+    choices: [],
+    history: [],
+  });
+  await page.getByLabel('选择稿件文件').setInputFiles({ name: 'aligned-crlf.json', mimeType: 'application/json', buffer: Buffer.from(file) });
+  await expect(page.locator('#review-source[data-editor-surface="cm6"]')).toBeVisible();
+  await expect(summary(page)).toHaveText(fill(m.review.alignmentSummaryCount, { n: 3 }));
+
+  // Local CM6 single edit and multi-change edit inside paragraph 1:
+  // all 3 alignments stay intact and untouched CRLF separators survive on save.
+  await page.evaluate(() => {
+    const view = document.querySelector('#review-source').__cm6View;
+    view.dispatch({ changes: { from: 1, to: 1, insert: '甲' } });
+  });
+  await expect(summary(page)).toHaveText(fill(m.review.alignmentSummaryCount, { n: 3 }));
+  await page.evaluate(() => {
+    const view = document.querySelector('#review-source').__cm6View;
+    view.dispatch({ changes: [{ from: 1, to: 1, insert: '乙' }, { from: 3, to: 3, insert: '丙' }] });
+  });
+  await expect(summary(page)).toHaveText(fill(m.review.alignmentSummaryCount, { n: 3 }));
+
+  const saved = JSON.parse((await downloadFrom(page, m.review.save)).text);
+  expect(saved.source).toBe('甲乙甲一丙。\r\n\r\n甲二。\r\n\r\n甲三。');
+  expect(saved.alignments.map(a => a.source.text)).toEqual(['甲乙甲一丙。', '甲二。', '甲三。']);
+});

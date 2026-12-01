@@ -5,6 +5,7 @@
 // per-term grouping of every segment's findings and the single-span edits the term
 // view offers. Pure and browser-safe (no fetch, no React). Offsets are Unicode scalar
 // indexes. The state is plain JSON data, so undo snapshots and structuredClone keep it.
+import { scalarLength } from './editor-coords.ts';
 import { REASON_AMBIGUOUS_MENTION, REASON_VALUES_V5, REVIEW_FEATURE_VALUES, mentionId } from './manuscript.js';
 import { scalarToUtf16 } from './review-report.js';
 import { diffSplice, mapRegion, shiftSpan } from './semantic-run.js';
@@ -318,8 +319,12 @@ export function alignmentList(
   range: SegmentRange,
 ): Alignment[] | null {
   if (alignments === null) return null;
-  const s = typeof source === 'string' ? scalars(source) : source;
-  const t = typeof target === 'string' ? scalars(target) : target;
+  const sliceText = (input: string | readonly string[], start: number, end: number): string => {
+    if (typeof input !== 'string') return sliceOf(input, start, end);
+    return scalarLength(input) === input.length ? input.slice(start, end) : sliceOf(scalars(input), start, end);
+  };
+  const sArr = typeof source === 'string' && scalarLength(source) !== source.length ? scalars(source) : source;
+  const tArr = typeof target === 'string' && scalarLength(target) !== target.length ? scalars(target) : target;
   const list: Alignment[] = [];
   for (const item of alignments) {
     const sourceRange = clip(item.source, range.source_start, range.source_end);
@@ -331,14 +336,14 @@ export function alignmentList(
       targetSide = {
         start: scalarOffset(targetRange.start - range.target_start),
         end: scalarOffset(targetRange.end - range.target_start),
-        text: sliceOf(t, targetRange.start, targetRange.end),
+        text: sliceText(tArr, targetRange.start, targetRange.end),
       };
     }
     list.push({
       source: {
         start: scalarOffset(sourceRange.start - range.source_start),
         end: scalarOffset(sourceRange.end - range.source_start),
-        text: sliceOf(s, sourceRange.start, sourceRange.end),
+        text: sliceText(sArr, sourceRange.start, sourceRange.end),
       },
       target: targetSide,
     });
@@ -367,8 +372,10 @@ const inputCache = new WeakMap<Draft, { long: boolean; items: SegmentInput[]; ve
 export function segmentInputs(draft: Draft): { long: boolean; items: SegmentInput[]; version: string } {
   const cached = inputCache.get(draft);
   if (cached) return cached;
-  const s = scalars(draft.source);
-  const t = scalars(draft.target);
+  const sBmp = scalarLength(draft.source) === draft.source.length;
+  const tBmp = scalarLength(draft.target) === draft.target.length;
+  const s = sBmp ? null : scalars(draft.source);
+  const t = tBmp ? null : scalars(draft.target);
   const labelled = labelledPairs(draft);
   const items: SegmentInput[] = labelled.pairs.map(pair => {
     const range: SegmentRange = {
@@ -377,9 +384,9 @@ export function segmentInputs(draft: Draft): { long: boolean; items: SegmentInpu
       target_start: pair.target.core_start,
       target_end: pair.target.core_end,
     };
-    const sourceCore = sliceOf(s, range.source_start, range.source_end);
-    const targetCore = sliceOf(t, range.target_start, range.target_end);
-    const alignments = alignmentList(draft.alignments, s, t, range);
+    const sourceCore = s ? sliceOf(s, range.source_start, range.source_end) : draft.source.slice(range.source_start, range.source_end);
+    const targetCore = t ? sliceOf(t, range.target_start, range.target_end) : draft.target.slice(range.target_start, range.target_end);
+    const alignments = draft.alignments === null ? null : alignmentList(draft.alignments, s ?? draft.source, t ?? draft.target, range);
     return {
       pair,
       range,

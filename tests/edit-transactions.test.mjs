@@ -5,10 +5,12 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import {
-  INVALIDATION_REASONS, applyEditTransaction, computeMinimalScalarSplice, parseWorkfile, serializeWorkfile,
+  INVALIDATION_REASONS, applyEditTransaction, computeMinimalScalarSplice, parseWorkfile, remapForFreeEdit, serializeWorkfile,
 } from '../lib/manuscript.js';
 import * as L from '../lib/long-review.ts';
+import { diffSplice } from '../lib/semantic-run.js';
 import { freshSemantic } from '../lib/semantic-state.js';
+import { applyDomChangesToRawWithRange, normalizeLineBreaks } from '../lib/editor-coords.ts';
 import { MAX_UNDO, TYPING_COALESCE_MS, canonicalOf, createWorkbenchController } from '../lib/workbench-controller.ts';
 
 const fixture = JSON.parse(readFileSync(new URL('../contracts/workbench-state/edit-transactions.json', import.meta.url), 'utf8'));
@@ -335,5 +337,218 @@ test('long mode: undo after an invalidating edit restores the segment records, r
   assert.deepEqual(undone.draft, opened.draft);
   assert.equal(undone.semantic.long, opened.semantic.long);
   assert.deepEqual(undone.alignmentInvalidations, []);
+  doc.dispose();
+});
+
+// ---- EditRangeHint equivalence: diffSplice (scalar) vs computeMinimalScalarSplice (UTF-16) --------------------------------
+
+function refDiffSpliceScalar(oldText, newText) {
+  if (oldText === newText) return null;
+  const a = Array.from(oldText);
+  const b = Array.from(newText);
+  const max = Math.min(a.length, b.length);
+  let prefix = 0;
+  while (prefix < max && a[prefix] === b[prefix]) prefix += 1;
+  let suffix = 0;
+  while (suffix < max - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix += 1;
+  return { start: prefix, oldEnd: a.length - suffix, newEnd: b.length - suffix };
+}
+
+function refComputeMinimalScalarSpliceUtf16(before, after) {
+  if (before === after) return null;
+  let prefixU = 0;
+  const minU = Math.min(before.length, after.length);
+  while (prefixU < minU && before.charCodeAt(prefixU) === after.charCodeAt(prefixU)) prefixU += 1;
+  if (prefixU > 0) {
+    const prev = before.charCodeAt(prefixU - 1);
+    if (prev >= 0xD800 && prev <= 0xDBFF) prefixU -= 1;
+  }
+  let suffixU = 0;
+  const maxSuffixU = minU - prefixU;
+  while (
+    suffixU < maxSuffixU
+    && before.charCodeAt(before.length - 1 - suffixU) === after.charCodeAt(after.length - 1 - suffixU)
+  ) {
+    suffixU += 1;
+  }
+  if (suffixU > 0) {
+    const first = before.charCodeAt(before.length - suffixU);
+    if (first >= 0xDC00 && first <= 0xDFFF) suffixU -= 1;
+  }
+  const start = Array.from(before.slice(0, prefixU)).length;
+  const oldMid = Array.from(before.slice(prefixU, before.length - suffixU)).length;
+  const newMid = Array.from(after.slice(prefixU, after.length - suffixU)).length;
+  return { start, oldEnd: start + oldMid, newEnd: start + newMid, replacementLength: newMid };
+}
+
+test('EditRangeHint preserves exact splice rules on repeated chars (aa -> aaa), lone surrogates, and keeps diffSplice vs computeMinimalScalarSplice semantics separate', () => {
+  // Inserting 'a' at every position (0, 1, 2) of 'aa' must match full scan ({ start: 2, oldEnd: 2, newEnd: 3 }).
+  for (const pos of [0, 1, 2]) {
+    const hint = { fromUtf16: pos, oldToUtf16: pos, newToUtf16: pos + 1 };
+    assert.deepEqual(diffSplice('aa', 'aaa', hint), { start: 2, oldEnd: 2, newEnd: 3 }, `diffSplice aa pos=${pos}`);
+    assert.deepEqual(
+      computeMinimalScalarSplice('aa', 'aaa', hint),
+      { start: 2, oldEnd: 2, newEnd: 3, replacementLength: 1 },
+      `computeMinimalScalarSplice aa pos=${pos}`,
+    );
+  }
+
+  // Lone surrogate cases where scalar comparison (diffSplice) and UTF-16 comparison (computeMinimalScalarSplice) legitimately differ:
+  // each must stay strictly identical to its own unhinted reference.
+  const loneCases = [
+    { before: '\uD800a', after: '\uD800b', hint: { fromUtf16: 1, oldToUtf16: 2, newToUtf16: 2 } },
+    { before: 'a\uDC00', after: 'b\uDC00', hint: { fromUtf16: 0, oldToUtf16: 1, newToUtf16: 1 } },
+    { before: '\uD83D\uDE00', after: '\uD83D\uDE01', hint: { fromUtf16: 1, oldToUtf16: 2, newToUtf16: 2 } },
+    { before: '\uD83D\uDE00', after: '\uD83Dx', hint: { fromUtf16: 1, oldToUtf16: 2, newToUtf16: 2 } },
+    { before: 'x\uDC00', after: 'x\uD83D\uDC00', hint: { fromUtf16: 1, oldToUtf16: 1, newToUtf16: 2 } },
+    { before: '\uD83D\uDC00', after: '\uD83D\uD83D\uDC00', hint: { fromUtf16: 0, oldToUtf16: 0, newToUtf16: 1 } },
+  ];
+  for (const c of loneCases) {
+    assert.deepEqual(diffSplice(c.before, c.after), refDiffSpliceScalar(c.before, c.after));
+    assert.deepEqual(diffSplice(c.before, c.after, c.hint), refDiffSpliceScalar(c.before, c.after));
+    assert.deepEqual(computeMinimalScalarSplice(c.before, c.after), refComputeMinimalScalarSpliceUtf16(c.before, c.after));
+    assert.deepEqual(computeMinimalScalarSplice(c.before, c.after, c.hint), refComputeMinimalScalarSpliceUtf16(c.before, c.after));
+  }
+  assert.deepEqual(diffSplice('\uD800a', '\uD800b', { fromUtf16: 1, oldToUtf16: 2, newToUtf16: 2 }), { start: 1, oldEnd: 2, newEnd: 2 });
+  assert.deepEqual(
+    computeMinimalScalarSplice('\uD800a', '\uD800b', { fromUtf16: 1, oldToUtf16: 2, newToUtf16: 2 }),
+    { start: 0, oldEnd: 2, newEnd: 2, replacementLength: 2 },
+  );
+});
+
+test('randomized equivalence (seed=20261201): diffSplice and computeMinimalScalarSplice match references across emoji, repeated chars, CRLF, empty, lone surrogates, multi-edits, and bad ranges', () => {
+  // Deterministic Mulberry32 PRNG with documented seed 20261201.
+  let seed = 20261201 >>> 0;
+  const nextRand = () => {
+    seed = (seed + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const randInt = max => Math.floor(nextRand() * max);
+  const alphabet = ['a', 'a', 'b', '今', '汐', '😀', '😁', '\r\n', '\r', '\n', '\uD800', '\uD83D', '\uDC00', '\uDE00', ' '];
+  const randomText = (maxTokens = 14) => {
+    const len = randInt(maxTokens + 1);
+    let out = '';
+    for (let i = 0; i < len; i += 1) out += alphabet[randInt(alphabet.length)];
+    return out;
+  };
+
+  for (let trial = 0; trial < 2000; trial += 1) {
+    const before = trial < 40 ? '' : randomText(14);
+    let after;
+    let validRange;
+    if (trial % 4 === 0 && before.length > 0) {
+      // Multi-change merged range via applyDomChangesToRawWithRange (real CM6 multi-edit path).
+      const dom = normalizeLineBreaks(before);
+      const cut1 = randInt(dom.length + 1);
+      const cut2 = cut1 + randInt(dom.length - cut1 + 1);
+      const cut3 = cut2 + randInt(dom.length - cut2 + 1);
+      const cut4 = cut3 + randInt(dom.length - cut3 + 1);
+      const changes = [
+        { fromA: cut1, toA: cut2, inserted: randomText(4) },
+        ...(cut3 > cut2 ? [{ fromA: cut3, toA: cut4, inserted: randomText(4) }] : []),
+      ];
+      const applied = applyDomChangesToRawWithRange(before, changes);
+      assert.notEqual(applied, null);
+      after = applied.text;
+      validRange = { fromUtf16: applied.fromUtf16, oldToUtf16: applied.oldToUtf16, newToUtf16: applied.newToUtf16 };
+      assert.equal(before.slice(0, validRange.fromUtf16), after.slice(0, validRange.fromUtf16));
+      assert.equal(before.slice(validRange.oldToUtf16), after.slice(validRange.newToUtf16));
+    } else {
+      const fromUtf16 = randInt(before.length + 1);
+      const oldToUtf16 = fromUtf16 + randInt(before.length - fromUtf16 + 1);
+      const inserted = randomText(6);
+      after = before.slice(0, fromUtf16) + inserted + before.slice(oldToUtf16);
+      validRange = { fromUtf16, oldToUtf16, newToUtf16: fromUtf16 + inserted.length };
+    }
+
+    const expectedDiff = refDiffSpliceScalar(before, after);
+    const expectedMinimal = refComputeMinimalScalarSpliceUtf16(before, after);
+
+    // Unhinted
+    assert.deepEqual(diffSplice(before, after), expectedDiff, `trial=${trial} unhinted diffSplice`);
+    assert.deepEqual(computeMinimalScalarSplice(before, after), expectedMinimal, `trial=${trial} unhinted computeMinimal`);
+
+    // Valid range hint
+    assert.deepEqual(diffSplice(before, after, validRange), expectedDiff, `trial=${trial} valid hint diffSplice`);
+    assert.deepEqual(computeMinimalScalarSplice(before, after, validRange), expectedMinimal, `trial=${trial} valid hint computeMinimal`);
+
+    // Deliberately malformed / mismatched range hints must fall back to exact equivalence.
+    const badRanges = [
+      { fromUtf16: -1, oldToUtf16: validRange.oldToUtf16, newToUtf16: validRange.newToUtf16 },
+      { fromUtf16: validRange.oldToUtf16 + 1, oldToUtf16: validRange.oldToUtf16, newToUtf16: validRange.newToUtf16 },
+      { fromUtf16: validRange.fromUtf16, oldToUtf16: before.length + 5, newToUtf16: after.length + 5 },
+      { fromUtf16: Math.min(before.length, validRange.fromUtf16 + 1), oldToUtf16: Math.min(before.length, validRange.oldToUtf16 + 1), newToUtf16: Math.min(after.length, validRange.newToUtf16 + 1) },
+      { fromUtf16: 0, oldToUtf16: 0, newToUtf16: 0 },
+      { fromUtf16: Number.NaN, oldToUtf16: 0, newToUtf16: 0 },
+    ];
+    for (const bad of badRanges) {
+      assert.deepEqual(diffSplice(before, after, bad), expectedDiff, `trial=${trial} bad hint diffSplice`);
+      assert.deepEqual(computeMinimalScalarSplice(before, after, bad), expectedMinimal, `trial=${trial} bad hint computeMinimal`);
+    }
+  }
+});
+
+test('controller editText honors valid EditRangeHint, falls back on stale revision or wrong range, and ignores range during IME composition', () => {
+  const draft = {
+    source: 'Alpha Beta\r\nGamma',
+    target: '甲 乙\r\n丙',
+    direction: 'en',
+    alignments: [
+      { source: { start: 0, end: 5, text: 'Alpha' }, target: { start: 0, end: 1, text: '甲' } },
+      { source: { start: 6, end: 10, text: 'Beta' }, target: { start: 2, end: 3, text: '乙' } },
+      { source: { start: 12, end: 17, text: 'Gamma' }, target: { start: 5, end: 6, text: '丙' } },
+    ],
+  };
+  const { doc } = loaded(draft);
+  const rev0 = doc.getSnapshot().sourceRevision;
+
+  // 1) Valid range hint updates alignments identically to unhinted remapForFreeEdit and advances sourceRevision.
+  const next1 = 'Alpha! Beta\r\nGamma';
+  doc.editText('source', next1, { range: { beforeRevision: rev0, fromUtf16: 5, oldToUtf16: 5, newToUtf16: 6 } });
+  const snap1 = doc.getSnapshot();
+  assert.equal(snap1.sourceRevision, rev0 + 1);
+  assert.deepEqual(
+    snap1.draft.alignments,
+    remapForFreeEdit(draft.alignments, 'source', draft.source, draft.target, next1, draft.target).alignments,
+  );
+
+  // 2) Stale revision (rev0 instead of rev0 + 1) or wrong range coordinates still fall back cleanly to exact remap.
+  const next2 = 'Alpha! Beta?\r\nGamma';
+  doc.editText('source', next2, { range: { beforeRevision: rev0, fromUtf16: 0, oldToUtf16: 0, newToUtf16: 1 } });
+  const snap2 = doc.getSnapshot();
+  assert.equal(snap2.sourceRevision, rev0 + 2);
+  assert.deepEqual(
+    snap2.draft.alignments,
+    remapForFreeEdit(snap1.draft.alignments, 'source', next1, draft.target, next2, draft.target).alignments,
+  );
+
+  // 3) Matching revision with deliberately wrong range coordinates falls back cleanly.
+  const next3 = 'Alpha! Beta?\r\nGamma!';
+  doc.editText('source', next3, { range: { beforeRevision: snap2.sourceRevision, fromUtf16: 0, oldToUtf16: 0, newToUtf16: 1 } });
+  const snap3 = doc.getSnapshot();
+  assert.deepEqual(
+    snap3.draft.alignments,
+    remapForFreeEdit(snap2.draft.alignments, 'source', next2, draft.target, next3, draft.target).alignments,
+  );
+
+  // 4) IME composition must ignore any range hint and compute against open.base.
+  const beforeIme = snap3.draft;
+  const revBeforeIme = snap3.sourceRevision;
+  doc.editText('source', 'Alpha!Xeta?\r\nGamma!', {
+    composing: true,
+    range: { beforeRevision: revBeforeIme, fromUtf16: 6, oldToUtf16: 8, newToUtf16: 7 },
+  });
+  doc.editText('source', 'AlpXha! Beta?\r\nGamma!', {
+    composing: false,
+    range: { beforeRevision: doc.getSnapshot().sourceRevision, fromUtf16: 3, oldToUtf16: 3, newToUtf16: 4 },
+  });
+  assert.deepEqual(
+    doc.getSnapshot().draft.alignments,
+    remapForFreeEdit(beforeIme.alignments, 'source', beforeIme.source, beforeIme.target, 'AlpXha! Beta?\r\nGamma!', beforeIme.target).alignments,
+  );
+  doc.undo();
+  assert.deepEqual(doc.getSnapshot().draft, beforeIme);
   doc.dispose();
 });

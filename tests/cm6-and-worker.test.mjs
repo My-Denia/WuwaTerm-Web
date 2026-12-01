@@ -8,14 +8,18 @@ import { buildWorkspaceHighlights } from '../app/components/workspace/workspace-
 import {
   applyDomChangesToRaw,
   createCompositionTracker,
+  createRawTextMapper,
   diffDomChange,
   domOffset,
   domUtf16ToScalar,
   normalizeLineBreaks,
   rawOffset,
   rawSpanFromDomRange,
+  scalarLength,
   scalarToDomUtf16,
+  scalarToRawUtf16,
 } from '../lib/editor-coords.ts';
+import { highlightSegments, scalarToUtf16 } from '../lib/review-report.js';
 import {
   createCanonicalComputer,
   shouldOffloadCanonicalToWorker,
@@ -625,4 +629,40 @@ test('buildWorkspaceHighlights distinguishes null (deferred stale/out-of-order) 
     sourceHighlights: [],
     targetHighlights: [],
   });
+});
+
+test('createRawTextMapper and scalarLength match scalarToUtf16/highlightSegments across CRLF, CR, emoji, lone surrogates, and >256-scalar blocks', () => {
+  const samples = [
+    '',
+    'A\r\nB\r\r\nC\nD',
+    '😀今汐\r\n\uD800x\uDC00\r声骸😁',
+    `${'今汐😀\r\n'.repeat(120)}尾段\r声骸\r\n`,
+  ];
+  for (const raw of samples) {
+    const scalars = Array.from(raw);
+    assert.equal(scalarLength(raw), scalars.length);
+    const mapper = createRawTextMapper(raw);
+    assert.equal(mapper.totalScalars, scalars.length);
+    for (let s = 0; s <= scalars.length; s += 1) {
+      const refUtf16 = scalarToUtf16(raw, s);
+      const refDom = raw.slice(0, refUtf16).replace(/\r\n?/g, '\n').length;
+      assert.equal(scalarToRawUtf16(raw, s), refUtf16);
+      assert.equal(mapper.scalarToRawUtf16(s), refUtf16);
+      assert.equal(scalarToDomUtf16(raw, s), refDom);
+      assert.equal(mapper.scalarToDomUtf16(s), refDom);
+    }
+    assert.equal(mapper.scalarToRawUtf16(-1), null);
+    assert.equal(mapper.scalarToRawUtf16(scalars.length + 1), null);
+    if (scalars.length >= 4) {
+      const start = Math.floor(scalars.length / 2) - 1;
+      const end = start + 3;
+      const text = scalars.slice(start, end).join('');
+      assert.equal(mapper.matchesSpan(start, end, text), highlightSegments(raw, { start, end, text }) !== null);
+      assert.equal(mapper.matchesSpan(start, end, `${text}!`), false);
+      assert.deepEqual(mapper.locateDomSpan(start, end, text), {
+        from: scalarToDomUtf16(raw, start),
+        to: scalarToDomUtf16(raw, end),
+      });
+    }
+  }
 });

@@ -1,5 +1,5 @@
+import { createRawTextMapper, type RawTextMapper } from '../../../lib/editor-coords.ts';
 import { isAmbiguousMention, termSegments } from '../../../lib/long-review.ts';
-import { highlightSegments } from '../../../lib/review-report.js';
 import type { judgedReport, StructureView } from '../../../lib/structure-layer';
 import {
   scalarOffset,
@@ -55,14 +55,22 @@ export function buildWorkspaceHighlights(
   const CAP = 400;
   const src: EditorHighlight[] = [];
   const tgt: EditorHighlight[] = [];
+  let srcMapper: RawTextMapper | null = null;
+  let tgtMapper: RawTextMapper | null = null;
   const pushSrc = (h: EditorHighlight) => {
     if (src.length >= CAP) return;
-    if (h.expectedText !== undefined && !highlightSegments(snap.source, { start: h.start, end: h.end, text: h.expectedText })) return;
+    if (h.expectedText !== undefined) {
+      srcMapper ??= createRawTextMapper(snap.source);
+      if (!srcMapper.matchesSpan(h.start, h.end, h.expectedText)) return;
+    }
     src.push(h);
   };
   const pushTgt = (h: EditorHighlight) => {
     if (tgt.length >= CAP) return;
-    if (h.expectedText !== undefined && !highlightSegments(snap.target, { start: h.start, end: h.end, text: h.expectedText })) return;
+    if (h.expectedText !== undefined) {
+      tgtMapper ??= createRawTextMapper(snap.target);
+      if (!tgtMapper.matchesSpan(h.start, h.end, h.expectedText)) return;
+    }
     tgt.push(h);
   };
 

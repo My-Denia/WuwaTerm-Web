@@ -1,5 +1,6 @@
 // Document-level editing, choices, undo/redo, target revision, and single-request
 // check/translate operations for WorkbenchController. Zero React imports.
+import type { EditRangeHint } from './editor-coords.ts';
 import {
   REPORT_V4,
   REPORT_V5,
@@ -72,7 +73,7 @@ export function editText(
   host: WorkbenchHost,
   side: 'source' | 'target',
   value: string,
-  options: { composing?: boolean; coalesce?: boolean } = {},
+  options: { composing?: boolean; coalesce?: boolean; range?: EditRangeHint } = {},
 ): void {
   const state = host.getState();
   const composing = options.composing === true;
@@ -93,12 +94,18 @@ export function editText(
   const baseInvalidations = open ? open.invalidations : state.alignmentInvalidations;
   const nextSource = side === 'source' ? value : draft.source;
   const nextTarget = side === 'target' ? value : draft.target;
-  const remap = remapForFreeEdit(base.alignments, side, base.source, base.target, nextSource, nextTarget);
+  // Never pass an incremental range hint during IME composition (or its closing commit against `open.base`),
+  // or when the hint's revision does not match the controller's live text revision.
+  const currentRevision = side === 'source' ? state.sourceRevision : state.targetRevision;
+  const rangeHint = !composing && !open && options.range && options.range.beforeRevision === currentRevision
+    ? options.range
+    : undefined;
+  const remap = remapForFreeEdit(base.alignments, side, base.source, base.target, nextSource, nextTarget, rangeHint);
   const next: Draft = { ...draft, [side]: value, alignments: remap.alignments };
   const touched = remap.invalidated.length > 0 || remap.emptiedTargets.length > 0 || remap.fallbackAll;
   const message = alignmentNotice(base.alignments, remap) ?? (latest ? 'editedText' : '');
   const now = host.clock.now();
-  const splice = diffSplice(before[side], value);
+  const splice = diffSplice(before[side], value, rangeHint);
   const deltaLen = splice ? Math.max(splice.oldEnd - splice.start, splice.newEnd - splice.start) : 0;
   const top = state.history.at(-1);
   const typing = host.rt.activeTypingTx;

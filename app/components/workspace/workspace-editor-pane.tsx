@@ -232,6 +232,7 @@ export function WorkspaceEditorPane({
             id="review-source"
             labelledBy="review-source-label"
             value={source}
+            valueRevision={snapshot.sourceRevision}
             rows={6}
             placeholder={quick ? m.translation.placeholder : m.review.sourcePlaceholder}
             enhanced={!quick}
@@ -256,6 +257,7 @@ export function WorkspaceEditorPane({
             id="review-target"
             labelledBy="review-target-label"
             value={target}
+            valueRevision={snapshot.targetRevision}
             rows={6}
             placeholder={quick ? m.translation.idlePlaceholder : m.review.targetPlaceholder}
             enhanced={!quick}

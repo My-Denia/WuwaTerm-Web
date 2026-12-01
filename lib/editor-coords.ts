@@ -1,48 +1,221 @@
 // Bidirectional coordinate conversions between raw document Unicode scalar
 // offsets (preserving CRLF / CR) and LF-normalized UTF-16 DOM/CodeMirror offsets.
 // Zero React or DOM dependencies so unit tests and workers can share it.
-import { scalarToUtf16 } from './review-report.js';
 import { scalarOffset, type ScalarOffset, type Span, type Utf16Offset } from './workbench-model.ts';
+
+/** Count Unicode scalars in `text.slice(0, end)` without allocating an array; identical to `Array.from(text.slice(0, end)).length` including lone surrogates. */
+export function scalarLength(text: string, end = text.length): number {
+  const limit = Math.max(0, Math.min(text.length, end));
+  let n = limit;
+  for (let i = 0; i < limit - 1; i += 1) {
+    const high = text.charCodeAt(i);
+    if (high >= 0xD800 && high <= 0xDBFF) {
+      const low = text.charCodeAt(i + 1);
+      if (low >= 0xDC00 && low <= 0xDFFF) {
+        n -= 1;
+        i += 1;
+      }
+    }
+  }
+  return n;
+}
 
 /** Normalize CRLF and lone CR to LF for DOM/CodeMirror display without mutating raw document bytes. */
 export function normalizeLineBreaks(text: string): string {
-  return text.replace(/\r\n?/g, '\n');
+  return text.indexOf('\r') === -1 ? text : text.replace(/\r\n?/g, '\n');
 }
 
 /** Map a UTF-16 offset in raw text (with CRLF/CR) to an LF-normalized UTF-16 offset. */
 export function domOffset(rawText: string, offset: Utf16Offset | number): number {
-  return rawText.slice(0, offset).replace(/\r\n?/g, '\n').length;
+  const end = offset < 0 ? Math.max(0, rawText.length + offset) : Math.min(rawText.length, offset);
+  if (rawText.indexOf('\r') === -1) return end;
+  let dom = end;
+  for (let i = 0; i < end - 1; i += 1) {
+    if (rawText.charCodeAt(i) === 13 && rawText.charCodeAt(i + 1) === 10) {
+      dom -= 1;
+      i += 1;
+    }
+  }
+  return dom;
 }
 
 /** Map an LF-normalized UTF-16 offset back to a UTF-16 offset in raw text. */
 export function rawOffset(rawText: string, domPos: number): number | null {
   if (domPos < 0) return null;
+  if (rawText.indexOf('\r') === -1) return domPos <= rawText.length ? domPos : null;
   let raw = 0;
   for (let dom = 0; dom < domPos; dom += 1) {
     if (raw >= rawText.length) return null;
-    raw += rawText[raw] === '\r' && rawText[raw + 1] === '\n' ? 2 : 1;
+    raw += rawText.charCodeAt(raw) === 13 && rawText.charCodeAt(raw + 1) === 10 ? 2 : 1;
+  }
+  return raw;
+}
+
+/** Map a raw Unicode scalar offset to a raw UTF-16 offset without allocating a scalar array. */
+export function scalarToRawUtf16(rawText: string, scalar: number): number | null {
+  if (!Number.isInteger(scalar) || scalar < 0) return null;
+  let raw = 0;
+  let count = 0;
+  while (count < scalar) {
+    if (raw >= rawText.length) return null;
+    const high = rawText.charCodeAt(raw);
+    if (high >= 0xD800 && high <= 0xDBFF && raw + 1 < rawText.length) {
+      const low = rawText.charCodeAt(raw + 1);
+      if (low >= 0xDC00 && low <= 0xDFFF) {
+        raw += 2;
+        count += 1;
+        continue;
+      }
+    }
+    raw += 1;
+    count += 1;
   }
   return raw;
 }
 
 /** Map a raw Unicode scalar offset to an LF-normalized UTF-16 offset (textarea / CM6). */
 export function scalarToDomUtf16(rawText: string, scalar: number): number | null {
-  const utf16 = scalarToUtf16(rawText, scalar);
+  const utf16 = scalarToRawUtf16(rawText, scalar);
   if (utf16 === null) return null;
   return domOffset(rawText, utf16);
+}
+
+export type RawTextMapper = {
+  readonly totalScalars: number;
+  scalarToRawUtf16(scalar: number): number | null;
+  scalarToDomUtf16(scalar: number): number | null;
+  matchesSpan(start: number, end: number, expectedText: string): boolean;
+  locateDomSpan(start: number, end: number, expectedText?: string): { from: number; to: number } | null;
+};
+
+const MAPPER_BLOCK_SHIFT = 8; // 256 scalars per checkpoint
+
+/**
+ * Reusable zero-array-allocation scalar -> raw/DOM UTF-16 mapper for batch span
+ * verification and highlight placement on large manuscripts.
+ * Exact equivalent of `scalarToUtf16`, `scalarToDomUtf16`, and `highlightSegments`.
+ */
+export function createRawTextMapper(rawText: string): RawTextMapper {
+  const len = rawText.length;
+  const rawCheckpoints: number[] = [0];
+  const domCheckpoints: number[] = [0];
+  let raw = 0;
+  let dom = 0;
+  let scalars = 0;
+  let hasAstral = false;
+  let hasCrLf = false;
+  while (raw < len) {
+    const c = rawText.charCodeAt(raw);
+    if (c >= 0xD800 && c <= 0xDBFF && raw + 1 < len) {
+      const low = rawText.charCodeAt(raw + 1);
+      if (low >= 0xDC00 && low <= 0xDFFF) {
+        hasAstral = true;
+        raw += 2;
+        dom += 2;
+        scalars += 1;
+        if ((scalars & ((1 << MAPPER_BLOCK_SHIFT) - 1)) === 0) {
+          rawCheckpoints.push(raw);
+          domCheckpoints.push(dom);
+        }
+        continue;
+      }
+    }
+    if (c === 10 && raw > 0 && rawText.charCodeAt(raw - 1) === 13) {
+      hasCrLf = true;
+      raw += 1;
+    } else {
+      raw += 1;
+      dom += 1;
+    }
+    scalars += 1;
+    if ((scalars & ((1 << MAPPER_BLOCK_SHIFT) - 1)) === 0) {
+      rawCheckpoints.push(raw);
+      domCheckpoints.push(dom);
+    }
+  }
+  const totalScalars = scalars;
+  const direct = !hasAstral && !hasCrLf;
+
+  const lookup = (scalar: number): { raw: number; dom: number } | null => {
+    if (!Number.isInteger(scalar) || scalar < 0 || scalar > totalScalars) return null;
+    if (direct) return { raw: scalar, dom: scalar };
+    const block = scalar >> MAPPER_BLOCK_SHIFT;
+    let r = rawCheckpoints[block];
+    let d = domCheckpoints[block];
+    let s = block << MAPPER_BLOCK_SHIFT;
+    while (s < scalar) {
+      const c = rawText.charCodeAt(r);
+      if (c >= 0xD800 && c <= 0xDBFF && r + 1 < len) {
+        const low = rawText.charCodeAt(r + 1);
+        if (low >= 0xDC00 && low <= 0xDFFF) {
+          r += 2;
+          d += 2;
+          s += 1;
+          continue;
+        }
+      }
+      if (c === 10 && r > 0 && rawText.charCodeAt(r - 1) === 13) {
+        r += 1;
+      } else {
+        r += 1;
+        d += 1;
+      }
+      s += 1;
+    }
+    return { raw: r, dom: d };
+  };
+
+  return {
+    totalScalars,
+    scalarToRawUtf16(scalar: number): number | null {
+      return lookup(scalar)?.raw ?? null;
+    },
+    scalarToDomUtf16(scalar: number): number | null {
+      return lookup(scalar)?.dom ?? null;
+    },
+    matchesSpan(start: number, end: number, expectedText: string): boolean {
+      if (start > end) return false;
+      const a = lookup(start);
+      const b = lookup(end);
+      if (!a || !b || a.raw > b.raw) return false;
+      return rawText.slice(a.raw, b.raw) === expectedText;
+    },
+    locateDomSpan(start: number, end: number, expectedText?: string): { from: number; to: number } | null {
+      if (start > end) return null;
+      const a = lookup(start);
+      const b = lookup(end);
+      if (!a || !b || a.raw > b.raw) return null;
+      if (expectedText !== undefined && rawText.slice(a.raw, b.raw) !== expectedText) return null;
+      return { from: a.dom, to: b.dom };
+    },
+  };
 }
 
 /** Map an LF-normalized UTF-16 offset to a raw Unicode scalar offset. */
 export function domUtf16ToScalar(rawText: string, domPos: number): ScalarOffset | null {
   const raw = rawOffset(rawText, domPos);
   if (raw === null) return null;
-  return scalarOffset(Array.from(rawText.slice(0, raw)).length);
+  return scalarOffset(scalarLength(rawText, raw));
 }
 
 export type DomChange = {
   fromA: number;
   toA: number;
   inserted: string;
+};
+
+export type EditRangeHint = {
+  beforeRevision: number;
+  fromUtf16: number;
+  oldToUtf16: number;
+  newToUtf16: number;
+};
+
+export type AppliedRawDomChanges = {
+  text: string;
+  fromUtf16: number;
+  oldToUtf16: number;
+  newToUtf16: number;
 };
 
 /**
@@ -77,26 +250,62 @@ export function diffDomChange(oldDom: string, newDom: string): DomChange | null 
 
 /**
  * Apply ascending, disjoint LF-normalized DOM/CodeMirror change ranges back onto
- * the raw document text so untouched regions keep their exact `\r\n` / `\r` bytes
- * while guaranteeing the invariant `normalizeLineBreaks(result) === expectedDom`.
+ * the raw document text and return both the next raw text and one merged covering
+ * raw UTF-16 range (`[fromUtf16, oldToUtf16)` -> `[fromUtf16, newToUtf16)`).
+ * Guarantees that `rawText.slice(0, fromUtf16) === text.slice(0, fromUtf16)` and
+ * `rawText.slice(oldToUtf16) === text.slice(newToUtf16)`, including when standalone
+ * `\r` before the edit is normalized to `\n` to prevent CRLF fusion.
  * Returns null if any offset falls outside the raw text.
  */
-export function applyDomChangesToRaw(rawText: string, changes: readonly DomChange[]): string | null {
-  if (changes.length === 0) return rawText;
+export function applyDomChangesToRawWithRange(rawText: string, changes: readonly DomChange[]): AppliedRawDomChanges | null {
+  if (changes.length === 0) {
+    return { text: rawText, fromUtf16: 0, oldToUtf16: 0, newToUtf16: 0 };
+  }
   let out = '';
   let rawCursor = 0;
+  let fromUtf16 = rawText.length;
+  let oldToUtf16 = 0;
+  let first = true;
   for (const change of changes) {
     const rawFrom = rawOffset(rawText, change.fromA);
     const rawTo = rawOffset(rawText, change.toA);
     if (rawFrom === null || rawTo === null || rawFrom < rawCursor || rawTo < rawFrom) {
       return null;
     }
-    out = appendWithoutCrLfFusion(out, rawText.slice(rawCursor, rawFrom));
+    if (first) {
+      fromUtf16 = rawFrom;
+      first = false;
+    }
+    oldToUtf16 = rawTo;
+    const prefixChunk = rawText.slice(rawCursor, rawFrom);
+    if (out.endsWith('\r') && prefixChunk.startsWith('\n') && out.length - 1 < fromUtf16) {
+      fromUtf16 = out.length - 1;
+    }
+    out = appendWithoutCrLfFusion(out, prefixChunk);
+    if (out.endsWith('\r') && change.inserted.startsWith('\n') && out.length - 1 < fromUtf16) {
+      fromUtf16 = out.length - 1;
+    }
     out = appendWithoutCrLfFusion(out, change.inserted);
     rawCursor = rawTo;
   }
-  out = appendWithoutCrLfFusion(out, rawText.slice(rawCursor));
-  return out;
+  const suffixChunk = rawText.slice(rawCursor);
+  if (out.endsWith('\r') && suffixChunk.startsWith('\n') && out.length - 1 < fromUtf16) {
+    fromUtf16 = out.length - 1;
+  }
+  out = appendWithoutCrLfFusion(out, suffixChunk);
+  const tailLen = rawText.length - oldToUtf16;
+  const newToUtf16 = out.length - tailLen;
+  return { text: out, fromUtf16, oldToUtf16, newToUtf16 };
+}
+
+/**
+ * Apply ascending, disjoint LF-normalized DOM/CodeMirror change ranges back onto
+ * the raw document text so untouched regions keep their exact `\r\n` / `\r` bytes
+ * while guaranteeing the invariant `normalizeLineBreaks(result) === expectedDom`.
+ * Returns null if any offset falls outside the raw text.
+ */
+export function applyDomChangesToRaw(rawText: string, changes: readonly DomChange[]): string | null {
+  return applyDomChangesToRawWithRange(rawText, changes)?.text ?? null;
 }
 
 export type CompositionTrackerCallbacks = {
@@ -234,8 +443,8 @@ export function rawSpanFromDomRange(rawText: string, domFrom: number, domTo: num
   const end = rawOffset(rawText, hi);
   if (start === null || end === null) return null;
   return {
-    start: scalarOffset(Array.from(rawText.slice(0, start)).length),
-    end: scalarOffset(Array.from(rawText.slice(0, end)).length),
+    start: scalarOffset(scalarLength(rawText, start)),
+    end: scalarOffset(scalarLength(rawText, end)),
     text: rawText.slice(start, end),
   };
 }

@@ -1,6 +1,7 @@
 // Standalone, React-free document controller facade for the WuwaTerm review workbench.
 // Orchestrates state store, document ops, long-manuscript ops, serial batch runner,
 // incremental TM translation, and workfile I/O via orthogonal submodules.
+import type { EditRangeHint } from './editor-coords.ts';
 import { isLong, sessionReviewFeatures } from './long-review.ts';
 import { initialRun } from './semantic-run.js';
 import { emptySemantic, mapSemanticEdit, reconcileState, semanticSegmentViews } from './semantic-state.js';
@@ -212,6 +213,8 @@ export class WorkbenchController {
       downloadedCanonical: null,
       run: initialRun() as RunState,
       now: this.clock.now(),
+      sourceRevision: 0,
+      targetRevision: 0,
       resetSignal: 0,
       documentEpoch: 0,
       generation: 0,
@@ -312,6 +315,14 @@ export class WorkbenchController {
     if (this.rt.disposed) return;
     const prev = this.state;
     const patch: Partial<WorkbenchSnapshot> = { ...update, redoCount: this.rt.future.length };
+    if (update.draft && update.draft !== prev.draft) {
+      if (update.draft.source !== prev.draft.source && update.sourceRevision === undefined) {
+        patch.sourceRevision = prev.sourceRevision + 1;
+      }
+      if (update.draft.target !== prev.draft.target && update.targetRevision === undefined) {
+        patch.targetRevision = prev.targetRevision + 1;
+      }
+    }
     if (update.draft && update.draft !== prev.draft && prev.workspaceMode === 'quick' && update.workspaceMode !== 'quick' && isLong(update.draft)) {
       patch.workspaceMode = 'manuscript';
       if (!update.notice) patch.notice = 'switchedToManuscript';
@@ -395,6 +406,8 @@ export class WorkbenchController {
       pairTranslating: null,
       run: initialRun() as RunState,
       documentEpoch: this.rt.documentEpoch,
+      sourceRevision: this.state.sourceRevision + 1,
+      targetRevision: this.state.targetRevision + 1,
       resetSignal: this.state.resetSignal + 1,
       lastSemanticAction: null,
       structure: emptyStructure(),
@@ -617,7 +630,7 @@ export class WorkbenchController {
   // ---- Document edits & choices ----
 
   edit(next: Draft, message: NoticeState = ''): void { editDraft(this.host, next, message); }
-  editText(side: 'source' | 'target', value: string, options: { composing?: boolean; coalesce?: boolean } = {}): void { docEditText(this.host, side, value, options); }
+  editText(side: 'source' | 'target', value: string, options: { composing?: boolean; coalesce?: boolean; range?: EditRangeHint } = {}): void { docEditText(this.host, side, value, options); }
   setDirection(direction: 'en' | 'zh'): void { docSetDirection(this.host, direction); }
   recordAlignment(sourceSpan: Span | null, targetSpan: Span | null, omit = false, whole = false): boolean { return docRecordAlignment(this.host, sourceSpan, targetSpan, omit, whole); }
   clearAlignments(): void { docClearAlignments(this.host); }

@@ -28,13 +28,15 @@ import {
 import { defaultKeymap } from '@codemirror/commands';
 import { flushCm6Observer } from '../../lib/cm6-observer-adapter';
 import {
-  applyDomChangesToRaw,
+  applyDomChangesToRawWithRange,
   createCompositionTracker,
+  createRawTextMapper,
   domUtf16ToScalar,
   normalizeLineBreaks,
   rawSpanFromDomRange,
   scalarToDomUtf16,
   type DomChange,
+  type EditRangeHint,
 } from '../../lib/editor-coords';
 import { highlightSegments } from '../../lib/review-report.js';
 import type { ScalarOffset, Span } from '../../lib/workbench-model';
@@ -49,6 +51,7 @@ export type Cm6HandoffState = {
 export type Cm6EditorProps = {
   id: string;
   value: string;
+  valueRevision?: number;
   placeholder?: string;
   disabled?: boolean;
   describedBy?: string;
@@ -165,18 +168,14 @@ const highlightField = StateField.define<DecorationSet>({
 
 function buildDecorations(rawText: string, docLength: number, highlights?: readonly EditorHighlight[] | null): DecorationSet {
   if (!highlights || highlights.length === 0 || docLength === 0) return Decoration.none;
+  const mapper = createRawTextMapper(rawText);
   const ranges: Range<Decoration>[] = [];
   for (const item of highlights) {
     if (item.start >= item.end) continue;
-    if (item.expectedText !== undefined) {
-      const verified = highlightSegments(rawText, { start: item.start, end: item.end, text: item.expectedText });
-      if (!verified) continue;
-    }
-    const from = scalarToDomUtf16(rawText, item.start);
-    const to = scalarToDomUtf16(rawText, item.end);
-    if (from === null || to === null) continue;
-    const clampedFrom = Math.max(0, Math.min(docLength, from));
-    const clampedTo = Math.max(0, Math.min(docLength, to));
+    const located = mapper.locateDomSpan(item.start, item.end, item.expectedText);
+    if (!located) continue;
+    const clampedFrom = Math.max(0, Math.min(docLength, located.from));
+    const clampedTo = Math.max(0, Math.min(docLength, located.to));
     if (clampedFrom >= clampedTo) continue;
     ranges.push(
       Decoration.mark({
@@ -266,6 +265,10 @@ export const Cm6Editor = forwardRef<Cm6EditorHandle, Cm6EditorProps>(function Cm
 
   const latestRaw = useRef(props.value);
   latestRaw.current = props.value;
+  const latestPropsValueRef = useRef(props.value);
+  latestPropsValueRef.current = props.value;
+  const latestPropsRevisionRef = useRef(props.valueRevision);
+  latestPropsRevisionRef.current = props.valueRevision;
   const lastViewRawRef = useRef<string | null>(null);
   const latestHighlights = useRef(props.highlights);
   latestHighlights.current = props.highlights;
@@ -292,7 +295,7 @@ export const Cm6Editor = forwardRef<Cm6EditorHandle, Cm6EditorProps>(function Cm
     if (!view) return null;
     const { anchor, head } = view.state.selection.main;
     const sAnchor = domUtf16ToScalar(latestRaw.current, anchor);
-    const sHead = domUtf16ToScalar(latestRaw.current, head);
+    const sHead = anchor === head ? sAnchor : domUtf16ToScalar(latestRaw.current, head);
     return {
       focused: view.hasFocus || document.activeElement === view.contentDOM,
       selection: sAnchor !== null && sHead !== null ? { anchor: sAnchor, head: sHead } : null,
@@ -421,17 +424,33 @@ export const Cm6Editor = forwardRef<Cm6EditorHandle, Cm6EditorProps>(function Cm
             if (editContext && composition.isComposing() && !composition.isPendingEnd() && !update.view.composing && !isComposeEvent) {
               composition.closeBeforeNewEdit();
             }
+            const prevRaw = latestRaw.current;
+            const wasComposing = composition.isComposing() || composition.isPendingEnd() || update.view.composing || isComposeEvent;
             const edits: DomChange[] = [];
             update.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
               edits.push({ fromA, toA, inserted: inserted.toString() });
             });
-            const nextRaw = applyDomChangesToRaw(latestRaw.current, edits) ?? update.state.doc.toString();
+            const applied = applyDomChangesToRawWithRange(prevRaw, edits);
+            const nextRaw = applied ? applied.text : update.state.doc.toString();
             latestRaw.current = nextRaw;
             lastViewRawRef.current = nextRaw;
 
             const isComposing = composition.onLocalDocChange(update.view.composing, isComposeEvent);
             composingActiveRef.current = isComposing;
-            onEditRef.current(nextRaw, { composing: isComposing });
+            const range: EditRangeHint | undefined =
+              applied
+              && !isComposing
+              && !wasComposing
+              && typeof latestPropsRevisionRef.current === 'number'
+              && prevRaw === latestPropsValueRef.current
+                ? {
+                    beforeRevision: latestPropsRevisionRef.current,
+                    fromUtf16: applied.fromUtf16,
+                    oldToUtf16: applied.oldToUtf16,
+                    newToUtf16: applied.newToUtf16,
+                  }
+                : undefined;
+            onEditRef.current(nextRaw, range ? { composing: isComposing, range } : { composing: isComposing });
           }
 
           if (!isExternal && (update.selectionSet || update.docChanged)) {
@@ -439,7 +458,9 @@ export const Cm6Editor = forwardRef<Cm6EditorHandle, Cm6EditorProps>(function Cm
             if (snap) onStateSnapshotRef.current?.(snap);
             const cb = onCursorChangeRef.current;
             if (cb) {
-              const scalar = domUtf16ToScalar(latestRaw.current, update.state.selection.main.from);
+              const scalar = snap?.selection
+                ? (snap.selection.anchor <= snap.selection.head ? snap.selection.anchor : snap.selection.head)
+                : domUtf16ToScalar(latestRaw.current, update.state.selection.main.from);
               if (scalar !== null) cb(scalar);
             }
           }
