@@ -15,10 +15,11 @@ Validation runs on remote CI, not on the owner's PC. Owner, 2026-12-01:
 「本机不是一个agent 在工作，为什么要本地跑全量测试？远端ci以及那么多vps为什么不用？」
 and 「跑测试还是依旧用远端ci啊，为什么要在本地跑？跑一两个也就算了，还跑全量，搞什么呢，电脑卡到agent都不能正常工作了」
 
-Do not run `npm test`, `npm run typecheck`, `npm run lint`, `npm run build`,
-`npm run build:selfhost`, `npm run test:built`, `npm run test:browser`,
-`npm run test:contract`, Playwright, a Docker build, or a list of test files long
-enough to amount to a full run on this machine. Locally run at most one or two
+To validate a change, do not run `npm test`, `npm run typecheck`,
+`npm run lint`, `npm run build`, `npm run build:selfhost`,
+`npm run test:built`, `npm run test:browser`, `npm run test:contract`,
+Playwright, a Docker build, or a list of test files long enough to amount to a
+full run on this machine. Locally run at most one or two
 tests directly related to the change: `node --test tests/<file>.test.mjs`,
 narrowed to one test with `--test-name-pattern=<name>`. `npm test -- <file>` does
 not narrow the run, because the script already globs `tests/*.test.mjs`. The
