@@ -15,14 +15,17 @@ Full validation runs on CI.
 
 To validate a change, do not run `npm test`, `npm run typecheck`,
 `npm run lint`, `npm run build`, `npm run build:selfhost`,
-`npm run test:built`, `npm run test:browser`, `npm run test:contract`,
-Playwright, a Docker build, or a list of test files long enough to amount to a
-full run. Locally run at most one or two tests directly related to the change:
+`node tests/helpers/private-standalone-smoke.mjs`, `npm run test:built`,
+`npm run test:browser`, `npm run test:contract`, Playwright, a Docker build, or
+a list of test files long enough to amount to a full run. Locally run at most
+one or two tests directly related to the change:
 `node --test tests/<file>.test.mjs`, narrowed to one test with
-`--test-name-pattern=<name>`. `npm test -- <file>` does not narrow the run,
-because the script already globs `tests/*.test.mjs`. The built and browser
-suites run on CI only. For the full validation push the branch
-and open a pull request (a draft is enough): `Web CI` runs on `pull_request` and
+`node --test --test-name-pattern='<name>' tests/<file>.test.mjs`. Put the
+option before the file: after the file it does not filter and the whole file
+runs. The name is a regular expression; make it specific enough to match one
+test. `npm test -- <file>` does not narrow the run, because the script already
+globs `tests/*.test.mjs`. The built and browser suites run on CI only. For the
+full validation push the branch and open a pull request (a draft is enough): `Web CI` runs on `pull_request` and
 on pushes to `main`, and a push to another branch alone starts nothing. Wait for
 the checks to finish before reporting the work done.
 

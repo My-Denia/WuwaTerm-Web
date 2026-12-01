@@ -21,9 +21,10 @@ A crash or forced quit can also discard the page. See the
 
 ## Development and verification
 
-Verification runs on CI. Push a branch and open a pull request (a draft is enough): `Web CI` starts on
-every pull request and on pushes to `main`, and a push to another branch alone
-starts nothing. Its `web` job runs, with Node 24 and npm 11.6.2:
+Verification runs on CI. Push a branch and open a pull request (a draft is
+enough): `Web CI` starts on every pull request and on pushes to `main`, and a
+push to another branch alone starts nothing. Its `web` job runs, with Node 24
+and npm 11.6.2:
 
 ```sh
 npm ci --no-audit
@@ -37,11 +38,20 @@ npx playwright install chromium
 WUWATERM_BROWSER_BUILT=1 npm run test:browser
 ```
 
-and then the self-host bundle build and the `/private` standalone smoke
-(`npm run build:selfhost`, `node tests/helpers/private-standalone-smoke.mjs /private`).
+and then the self-host bundle build and the `/private` standalone smoke. To
+reproduce a failed run of those two CI steps, the build needs the path prefix
+and the smoke needs a state directory:
+
+```sh
+NEXT_PUBLIC_WUWATERM_BASE_PATH=/private npm run build:selfhost
+TASK_STATE_ROOT="$(mktemp -d)" node tests/helpers/private-standalone-smoke.mjs /private
+```
+
 To reproduce one failing test, run its file, for example
-`node --test tests/dictionary-labels.test.mjs`. The commands above are the
-reference for reproducing a red CI job.
+`node --test tests/dictionary-labels.test.mjs`; put
+`--test-name-pattern='<name>'` before the file to run only the tests whose name
+matches that regular expression. The commands above are the reference for
+reproducing a red CI job.
 
 `npm audit --json` runs in the scheduled, manual, and Dependabot `audit` CI job.
 The `dependency-audit` workflow additionally gates the production tree
@@ -57,14 +67,26 @@ they do not consume production quota. Details and limits of the evidence are in
 [contracts/backend-ref.txt](contracts/backend-ref.txt) pins the producer checked
 by CI. The contract job checks real Python `/v1/meta` responses through this
 repository's BFF and compares dictionary label keys and desktop Chinese labels.
-CI runs it on every pull request. To reproduce a red run with that backend
-checked out locally:
+CI runs it on every pull request. To reproduce a red run, check out the backend
+and the Windows client at the commits CI uses (`contracts/backend-ref.txt` and
+`contracts/windows-ref.txt`), install the backend, and run the contract tests:
 
 ```sh
-WUWATERM_BACKEND_ROOT=/path/to/backend npm run test:contract
+git clone https://github.com/My-Denia/WuwaTerm.git /path/to/backend
+git -C /path/to/backend checkout --detach "$(cat contracts/backend-ref.txt)"
+git clone https://github.com/My-Denia/WuwaTerm-Windows.git /path/to/windows
+git -C /path/to/windows checkout --detach "$(cat contracts/windows-ref.txt)"
+python -m pip install -e '/path/to/backend[dev]'
+WUWATERM_BACKEND_ROOT=/path/to/backend WUWATERM_WINDOWS_ROOT=/path/to/windows npm run test:contract
 cd /path/to/backend
 WUWATERM_WEB_ROOT=/path/to/web python -m pytest -m cross_component tests/test_meta_site_contract.py
 ```
+
+`test:contract` requires each folder to be a repository root. The Windows folder
+must have the commit named in `contracts/windows-ref.txt` checked out, with its
+sources unmodified. The backend folder must have an unmodified `src/`; CI uses
+the commit in `contracts/backend-ref.txt`, and the test does not compare the
+backend commit with that file, so a Core candidate commit also works.
 
 The backend checkout needs its documented Python development dependencies. The
 contract job also starts that checkout's own `POST /v1/reviews` on a loopback

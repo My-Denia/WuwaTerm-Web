@@ -2,11 +2,15 @@
 
 From this repository root, install the locked dependencies with `npm ci`.
 
-CI runs every suite below on each pull request (`Web CI`, job `web`). To
-reproduce one failing test, run `node --test tests/<file>.test.mjs`, narrowed to
-one test with `--test-name-pattern=<name>`. `npm test -- <file>` does not narrow
-the run, because the script already globs `tests/*.test.mjs`. The commands in
-this file are the reference for reproducing a red CI job.
+CI runs every suite below on each pull request (`Web CI`, job `web`), except
+the dev-server form of the browser suite noted below. To reproduce one failing
+test, run `node --test tests/<file>.test.mjs`, narrowed to one test with
+`node --test --test-name-pattern='<name>' tests/<file>.test.mjs`. Put the option
+before the file: after the file it does not filter and the whole file runs. The
+name is a regular expression; make it specific enough to match one test.
+`npm test -- <file>` does not narrow the run, because the script already globs
+`tests/*.test.mjs`. The commands in this file are the reference for reproducing
+a red CI job.
 
 `npm test` runs the fast proxy, manuscript and local D1 tests without requiring
 a production build. The synthetic runtime Worker remains a separate fixture;
