@@ -1,7 +1,7 @@
 'use client';
 
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
-import { applyDomChangesToRaw, diffDomChange, domUtf16ToScalar, normalizeLineBreaks, rawSpanFromDomRange, scalarToDomUtf16 } from '../../lib/editor-coords';
+import { applyDomChangesToRaw, diffDomChange, domUtf16ToScalar, normalizeLineBreaks, rawSpanFromDomRange, scalarToDomUtf16, type EditRangeHint } from '../../lib/editor-coords';
 import { highlightSegments } from '../../lib/review-report.js';
 import type { ScalarOffset, Span } from '../../lib/workbench-model';
 import { MarkdownPreview } from './markdown-preview';
@@ -28,7 +28,8 @@ export type EditorSurfaceHandle = {
   setScrollRatio(ratio: number): void;
 };
 
-export type EditorEdit = { composing: boolean };
+export type { EditRangeHint };
+export type EditorEdit = { composing: boolean; range?: EditRangeHint };
 
 export type EditorHighlightKind =
   | 'term-verified'
@@ -51,6 +52,8 @@ export type EditorHighlight = {
 type Props = {
   id: string;
   value: string;
+  /** Monotonic controller revision of `value`, forwarded to CM6 so verified incremental edit ranges carry their base revision. */
+  valueRevision?: number;
   placeholder?: string;
   rows?: number;
   disabled?: boolean;
@@ -59,8 +62,8 @@ type Props = {
   labelledBy?: string;
   /** Enable lazy-loaded CodeMirror 6 surface (manuscript mode); false stays native `<textarea>` (quick mode). */
   enhanced?: boolean;
-  /** Inline highlight spans (raw Unicode scalar offsets) rendered in manuscript CM6 mode. */
-  highlights?: readonly EditorHighlight[];
+  /** Inline highlight spans (raw Unicode scalar offsets) rendered in manuscript CM6 mode. `null` preserves mapped highlights while deferred results recompute; `[]` clears. */
+  highlights?: readonly EditorHighlight[] | null;
   preview?: boolean;
   previewEmptyText?: string;
   previewAriaLabel?: string;
@@ -439,6 +442,7 @@ export const EditorSurfaceAdapter = forwardRef<EditorSurfaceHandle, Props>(funct
         ref={cm6Ref}
         id={props.id}
         value={props.value}
+        valueRevision={props.valueRevision}
         placeholder={props.placeholder}
         disabled={props.disabled}
         describedBy={props.describedBy}

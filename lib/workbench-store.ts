@@ -133,6 +133,9 @@ export type WorkbenchSnapshot = {
   downloadedCanonical: string | null;
   run: RunState;
   now: number;
+  /** Monotonic per-side raw-text revision counters used to validate editor EditRangeHint ranges. */
+  sourceRevision: number;
+  targetRevision: number;
   resetSignal: number;
   documentEpoch: number;
   generation: number;

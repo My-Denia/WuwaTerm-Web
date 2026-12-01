@@ -10,6 +10,7 @@ import {
 } from '../../lib/manuscript.js';
 import { fill, msg } from '../../lib/messages';
 import { downloadFile } from '../../lib/download-file';
+import { scalarLength } from '../../lib/editor-coords';
 import { isAmbiguousMention, isLong, sessionReviewFeatures } from '../../lib/long-review';
 import { judgedReport, layerTwoCounts, layerTwoRows, structureSummary, structureViews } from '../../lib/structure-layer';
 import { CAPABILITY_STRUCTURE_CHECK } from '../../lib/structure-check.js';
@@ -151,8 +152,8 @@ export function DocumentWorkspace() {
   const reconciled = reconcileChoices(choices, draft, latest, imported);
   const ready = reconciled.flatMap(item => (item.resolution ? [item.resolution] : []));
   const current = !!latest?.trusted && latest.signature === documentSignature(draft, ready) && phase === 'success';
-  const sourceLength = Array.from(source).length;
-  const targetLength = Array.from(target).length;
+  const sourceLength = scalarLength(source);
+  const targetLength = scalarLength(target);
   const validInput = !!source.trim() && !!target.trim() && sourceLength <= 2000 && targetLength <= 2000;
   const reviewsClosed = pool.kind === 'success' && pool.data.reviews.remaining === 0;
   const longDocument = isLong(draft);
@@ -214,7 +215,10 @@ export function DocumentWorkspace() {
     (side === 'source' ? sourceEditor : targetEditor).current?.reveal(span);
   }
   const editSide = (side: 'source' | 'target') => (value: string, edit: EditorEdit) =>
-    doc.editText(side, value, edit.composing ? { composing: true } : {});
+    doc.editText(side, value, {
+      ...(edit.composing ? { composing: true } : {}),
+      ...(edit.range ? { range: edit.range } : {}),
+    });
   function addAlignment(omit = false, whole = false) {
     doc.recordAlignment(whole ? null : sourceEditor.current?.selection() ?? null, omit || whole ? null : targetEditor.current?.selection() ?? null, omit, whole);
   }

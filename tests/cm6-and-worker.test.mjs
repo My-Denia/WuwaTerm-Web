@@ -3,17 +3,23 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { flushCm6Observer } from '../lib/cm6-observer-adapter.ts';
+import { buildWorkspaceHighlights } from '../app/components/workspace/workspace-highlights.ts';
 import {
   applyDomChangesToRaw,
   createCompositionTracker,
+  createRawTextMapper,
   diffDomChange,
   domOffset,
   domUtf16ToScalar,
   normalizeLineBreaks,
   rawOffset,
   rawSpanFromDomRange,
+  scalarLength,
   scalarToDomUtf16,
+  scalarToRawUtf16,
 } from '../lib/editor-coords.ts';
+import { highlightSegments, scalarToUtf16 } from '../lib/review-report.js';
 import {
   createCanonicalComputer,
   shouldOffloadCanonicalToWorker,
@@ -441,6 +447,7 @@ test('split workbench controller submodules and worker libs have zero React impo
     '../lib/workbench-tm-translate.ts',
     '../lib/workbench-workfile-io.ts',
     '../lib/editor-coords.ts',
+    '../lib/cm6-observer-adapter.ts',
     '../lib/canonical.worker.ts',
     '../lib/canonical-worker-client.ts',
   ];
@@ -448,5 +455,214 @@ test('split workbench controller submodules and worker libs have zero React impo
     const src = readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
     assert.equal(/\bfrom\s+['"]react['"]/u.test(src), false, `${rel} must not import react`);
     assert.equal(/\brequire\(\s*['"]react['"]\s*\)/u.test(src), false, `${rel} must not require react`);
+  }
+});
+
+test('flushCm6Observer centralizes private CM6 observer access, preserves call order, and fails closed on missing/mismatched fields', () => {
+  // Missing view or observer fails closed.
+  assert.equal(flushCm6Observer(null), false);
+  assert.equal(flushCm6Observer(undefined), false);
+  assert.equal(flushCm6Observer({}), false);
+  assert.equal(flushCm6Observer({ observer: null }), false);
+  assert.equal(flushCm6Observer({ observer: 'not-an-object' }), false);
+
+  // Missing or mismatched private fields must return false without invoking flush().
+  let badFlushCalls = 0;
+  const badObservers = [
+    { delayedFlush: -1, delayedAndroidKey: null }, // missing flush
+    { flush: 'not-a-fn', delayedFlush: -1, delayedAndroidKey: null },
+    { flush: () => { badFlushCalls += 1; return true; }, delayedAndroidKey: null }, // missing delayedFlush
+    { flush: () => { badFlushCalls += 1; return true; }, delayedFlush: -1 }, // missing delayedAndroidKey
+    { flush: () => { badFlushCalls += 1; return true; }, delayedFlush: '0', delayedAndroidKey: null },
+    { flush: () => { badFlushCalls += 1; return true; }, delayedFlush: Number.NaN, delayedAndroidKey: null },
+    { flush: () => { badFlushCalls += 1; return true; }, delayedFlush: Number.POSITIVE_INFINITY, delayedAndroidKey: null },
+    { flush: () => { badFlushCalls += 1; return true; }, delayedFlush: -1, delayedAndroidKey: 123 },
+    { flush: () => { badFlushCalls += 1; return true; }, delayedFlush: -1, delayedAndroidKey: true },
+  ];
+  for (const observer of badObservers) {
+    assert.equal(flushCm6Observer({ observer }), false);
+  }
+  assert.equal(badFlushCalls, 0);
+
+  // Active delayedFlush (>= 0, including 0) returns true without calling flush().
+  let deferredFlushCalls = 0;
+  assert.equal(
+    flushCm6Observer({
+      observer: {
+        delayedFlush: 0,
+        delayedAndroidKey: null,
+        flush() { deferredFlushCalls += 1; return false; },
+      },
+    }),
+    true,
+  );
+  assert.equal(
+    flushCm6Observer({
+      observer: {
+        delayedFlush: 42,
+        delayedAndroidKey: null,
+        flush() { deferredFlushCalls += 1; return false; },
+      },
+    }),
+    true,
+  );
+  // Active delayedAndroidKey returns true without calling flush().
+  assert.equal(
+    flushCm6Observer({
+      observer: {
+        delayedFlush: -1,
+        delayedAndroidKey: { key: 'Enter', keyCode: 13, force: true },
+        flush() { deferredFlushCalls += 1; return false; },
+      },
+    }),
+    true,
+  );
+  assert.equal(deferredFlushCalls, 0);
+
+  // Idle observer calls flush() bound to observer; returns false when flushed or still idle.
+  let boundCorrectly = false;
+  let flushCalls = 0;
+  const idleObserver = {
+    delayedFlush: -1,
+    delayedAndroidKey: null,
+    flush() {
+      boundCorrectly = this === idleObserver;
+      flushCalls += 1;
+      return true;
+    },
+  };
+  assert.equal(flushCm6Observer({ observer: idleObserver }), false);
+  assert.equal(boundCorrectly, true);
+  assert.equal(flushCalls, 1);
+
+  // flush() returning false while still idle returns false.
+  const idleFalseObserver = {
+    delayedFlush: -1,
+    delayedAndroidKey: null,
+    flush() { return false; },
+  };
+  assert.equal(flushCm6Observer({ observer: idleFalseObserver }), false);
+
+  // flush() returning false after scheduling delayedFlush or delayedAndroidKey returns true.
+  const schedulesDelayed = {
+    delayedFlush: -1,
+    delayedAndroidKey: null,
+    flush() {
+      this.delayedFlush = 9;
+      return false;
+    },
+  };
+  assert.equal(flushCm6Observer({ observer: schedulesDelayed }), true);
+
+  const schedulesAndroidKey = {
+    delayedFlush: -1,
+    delayedAndroidKey: null,
+    flush() {
+      this.delayedAndroidKey = { key: 'Backspace', keyCode: 8, force: false };
+      return false;
+    },
+  };
+  assert.equal(flushCm6Observer({ observer: schedulesAndroidKey }), true);
+
+  // Verify the locked @codemirror/view release still exposes the expected DOMObserver contract.
+  const cm6Pkg = JSON.parse(readFileSync(fileURLToPath(new URL('../node_modules/@codemirror/view/package.json', import.meta.url)), 'utf8'));
+  const cm6Bundle = readFileSync(fileURLToPath(new URL('../node_modules/@codemirror/view/dist/index.js', import.meta.url)), 'utf8');
+  assert.match(cm6Pkg.version, /^6\./u);
+  assert.match(cm6Bundle, /this\.delayedFlush\s*=\s*-1\b/u);
+  assert.match(cm6Bundle, /this\.delayedAndroidKey\s*=\s*null\b/u);
+  assert.match(cm6Bundle, /flush\(readSelection\s*=\s*true\)\s*\{[\s\S]{0,400}if\s*\(this\.delayedFlush\s*>=\s*0\s*\|\|\s*this\.delayedAndroidKey\)\s*return\s+false;/u);
+});
+
+test('buildWorkspaceHighlights distinguishes null (deferred stale/out-of-order) from [] (quick mode or genuinely empty)', () => {
+  const baseDraft = { source: '今汐在今州。', target: 'Jinhsi in Jinzhou.', direction: 'en', alignments: null };
+  const baseSnap = {
+    source: baseDraft.source,
+    target: baseDraft.target,
+    draft: baseDraft,
+    basis: null,
+    reviewFeatures: [],
+    current: false,
+    judged: null,
+    latest: null,
+    longDocument: false,
+    long: emptySemantic().long,
+    layer1: [],
+    placed: [
+      {
+        id: 'p1',
+        resultId: 'r1',
+        occurrence: 'occ-1',
+        stale: false,
+        issue: { category: 'meaning_shift' },
+        live: {
+          source_span: { start: 0, end: 2, text: '今汐' },
+          target_span: { start: 0, end: 6, text: 'Jinhsi' },
+          suggestion_span: null,
+        },
+      },
+    ],
+    activeSemanticId: null,
+  };
+  const labels = { rules: {}, categories: { meaning_shift: '语义偏移' } };
+
+  // Matching text returns computed highlights.
+  const matched = buildWorkspaceHighlights(baseSnap, false, baseDraft.source, baseDraft.target, labels);
+  assert.equal(matched.sourceHighlights?.length, 1);
+  assert.equal(matched.targetHighlights?.length, 1);
+  assert.equal(matched.sourceHighlights[0].title, '语义偏移');
+
+  // Deferred snapshot lagging behind currentSource or currentTarget (including out-of-order older text) returns null, never [].
+  const staleSource = buildWorkspaceHighlights(baseSnap, false, '今汐在今州！', baseDraft.target, labels);
+  assert.deepEqual(staleSource, { sourceHighlights: null, targetHighlights: null });
+  const staleTarget = buildWorkspaceHighlights(baseSnap, false, baseDraft.source, 'Jinhsi in Jinzhou!', labels);
+  assert.deepEqual(staleTarget, { sourceHighlights: null, targetHighlights: null });
+
+  // Quick mode always returns [] (even when deferred text lags).
+  assert.deepEqual(buildWorkspaceHighlights(baseSnap, true, 'changed', baseDraft.target, labels), {
+    sourceHighlights: [],
+    targetHighlights: [],
+  });
+
+  // Genuinely empty (matching text, no highlights) returns [], never null.
+  const emptySnap = { ...baseSnap, placed: [] };
+  assert.deepEqual(buildWorkspaceHighlights(emptySnap, false, baseDraft.source, baseDraft.target, labels), {
+    sourceHighlights: [],
+    targetHighlights: [],
+  });
+});
+
+test('createRawTextMapper and scalarLength match scalarToUtf16/highlightSegments across CRLF, CR, emoji, lone surrogates, and >256-scalar blocks', () => {
+  const samples = [
+    '',
+    'A\r\nB\r\r\nC\nD',
+    '😀今汐\r\n\uD800x\uDC00\r声骸😁',
+    `${'今汐😀\r\n'.repeat(120)}尾段\r声骸\r\n`,
+  ];
+  for (const raw of samples) {
+    const scalars = Array.from(raw);
+    assert.equal(scalarLength(raw), scalars.length);
+    const mapper = createRawTextMapper(raw);
+    assert.equal(mapper.totalScalars, scalars.length);
+    for (let s = 0; s <= scalars.length; s += 1) {
+      const refUtf16 = scalarToUtf16(raw, s);
+      const refDom = raw.slice(0, refUtf16).replace(/\r\n?/g, '\n').length;
+      assert.equal(scalarToRawUtf16(raw, s), refUtf16);
+      assert.equal(mapper.scalarToRawUtf16(s), refUtf16);
+      assert.equal(scalarToDomUtf16(raw, s), refDom);
+      assert.equal(mapper.scalarToDomUtf16(s), refDom);
+    }
+    assert.equal(mapper.scalarToRawUtf16(-1), null);
+    assert.equal(mapper.scalarToRawUtf16(scalars.length + 1), null);
+    if (scalars.length >= 4) {
+      const start = Math.floor(scalars.length / 2) - 1;
+      const end = start + 3;
+      const text = scalars.slice(start, end).join('');
+      assert.equal(mapper.matchesSpan(start, end, text), highlightSegments(raw, { start, end, text }) !== null);
+      assert.equal(mapper.matchesSpan(start, end, `${text}!`), false);
+      assert.deepEqual(mapper.locateDomSpan(start, end, text), {
+        from: scalarToDomUtf16(raw, start),
+        to: scalarToDomUtf16(raw, end),
+      });
+    }
   }
 });

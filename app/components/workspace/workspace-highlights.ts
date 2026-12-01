@@ -1,5 +1,5 @@
-import { isAmbiguousMention, termSegments } from '../../../lib/long-review';
-import { highlightSegments } from '../../../lib/review-report.js';
+import { createRawTextMapper, type RawTextMapper } from '../../../lib/editor-coords.ts';
+import { isAmbiguousMention, termSegments } from '../../../lib/long-review.ts';
 import type { judgedReport, StructureView } from '../../../lib/structure-layer';
 import {
   scalarOffset,
@@ -8,7 +8,7 @@ import {
   type Placed,
   type SessionBasis,
   type Snapshot,
-} from '../../../lib/workbench-model';
+} from '../../../lib/workbench-model.ts';
 import type { EditorHighlight } from '../editor-surface';
 
 export type WorkspaceHighlightInput = {
@@ -32,29 +32,45 @@ type HighlightMessages = {
   categories: Record<string, string>;
 };
 
+export type WorkspaceHighlights = {
+  /** `null` while deferred highlight computation lags behind current text; `[]` when genuinely empty. */
+  sourceHighlights: EditorHighlight[] | null;
+  targetHighlights: EditorHighlight[] | null;
+};
+
 export function buildWorkspaceHighlights(
   snap: WorkspaceHighlightInput,
   quick: boolean,
   currentSource: string,
   currentTarget: string,
   labels: HighlightMessages,
-): { sourceHighlights: EditorHighlight[]; targetHighlights: EditorHighlight[] } {
+): WorkspaceHighlights {
   if (quick) return { sourceHighlights: [], targetHighlights: [] };
   // Never paint deferred highlights computed for a previous text onto freshly edited text.
+  // Return `null` (pending) rather than `[]` so CM6 preserves its locally mapped highlights
+  // until the deferred snapshot catches up to the current text.
   if (snap.source !== currentSource || snap.target !== currentTarget) {
-    return { sourceHighlights: [], targetHighlights: [] };
+    return { sourceHighlights: null, targetHighlights: null };
   }
   const CAP = 400;
   const src: EditorHighlight[] = [];
   const tgt: EditorHighlight[] = [];
+  let srcMapper: RawTextMapper | null = null;
+  let tgtMapper: RawTextMapper | null = null;
   const pushSrc = (h: EditorHighlight) => {
     if (src.length >= CAP) return;
-    if (h.expectedText !== undefined && !highlightSegments(snap.source, { start: h.start, end: h.end, text: h.expectedText })) return;
+    if (h.expectedText !== undefined) {
+      srcMapper ??= createRawTextMapper(snap.source);
+      if (!srcMapper.matchesSpan(h.start, h.end, h.expectedText)) return;
+    }
     src.push(h);
   };
   const pushTgt = (h: EditorHighlight) => {
     if (tgt.length >= CAP) return;
-    if (h.expectedText !== undefined && !highlightSegments(snap.target, { start: h.start, end: h.end, text: h.expectedText })) return;
+    if (h.expectedText !== undefined) {
+      tgtMapper ??= createRawTextMapper(snap.target);
+      if (!tgtMapper.matchesSpan(h.start, h.end, h.expectedText)) return;
+    }
     tgt.push(h);
   };
 
