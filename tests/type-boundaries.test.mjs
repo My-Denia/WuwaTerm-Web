@@ -8,9 +8,11 @@ import { scalarOffset } from '../lib/workbench-model.ts';
 
 const ROOT = process.cwd();
 const WORKER_JS_MODULES = [
+  'lib/knowledge-query.js',
   'lib/manuscript.js',
   'lib/review-report.js',
   'lib/semantic-review.js',
+  'lib/structure-check.js',
   'lib/wuwaterm-proxy.js',
   'lib/shared-pool.js',
 ];

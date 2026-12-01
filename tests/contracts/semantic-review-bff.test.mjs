@@ -4,6 +4,17 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { parseSemanticReviewRequest, proxySemanticReviewRequest } from '../../lib/wuwaterm-proxy.js';
 import { SEMANTIC_WIRE_KEYS } from '../../lib/semantic-review.js';
+import {
+  KNOWLEDGE_EVIDENCE_KINDS,
+  KNOWLEDGE_RELATION_DIRECTIONS,
+  KNOWLEDGE_RETRIEVAL_CHANNELS,
+  KNOWLEDGE_TRUST_TIERS,
+  KNOWLEDGE_WIRE_KEYS,
+  PROMPT_CALL_ATTEMPT_KINDS,
+  PROMPT_CALL_OUTCOMES,
+  PROMPT_REFERENCE_KINDS,
+  TRANSLATION_RETRIEVAL_MODES,
+} from '../../lib/knowledge-query.js';
 import { STRUCTURE_RULES, STRUCTURE_CHECKS, STRUCTURE_WIRE_KEYS } from '../../lib/structure-check.js';
 import { createPool, fixtureEnvironment } from '../helpers/pool-fixture.mjs';
 import { requireBackendCheckout } from './backend-source.mjs';
@@ -65,11 +76,25 @@ test('the fixtures include the 56,651-byte max response and the byte-limit respo
 
 test('Web wire key sets equal Core OpenAPI schemas', { skip: !existsSync(join(root, 'docs/api/openapi.json')) && 'no OpenAPI snapshot in the pinned backend' }, () => {
   const schemas = JSON.parse(readFileSync(join(root, 'docs/api/openapi.json'), 'utf8')).components.schemas;
-  for (const [name, keys] of Object.entries({ ...SEMANTIC_WIRE_KEYS, ...STRUCTURE_WIRE_KEYS })) {
+  for (const [name, keys] of Object.entries({ ...SEMANTIC_WIRE_KEYS, ...STRUCTURE_WIRE_KEYS, ...KNOWLEDGE_WIRE_KEYS })) {
     assert.ok(schemas[name], `${name} missing from Core OpenAPI`);
     assert.deepEqual([...keys].sort(), Object.keys(schemas[name].properties).sort(), name);
   }
   // structure-check-v1: the rule ids and check names the BFF accepts are exactly the published enums.
   assert.deepEqual([...STRUCTURE_RULES], schemas.StructureFindingBody.properties.rule_id.enum);
   assert.deepEqual([...STRUCTURE_CHECKS], schemas.StructureCheckResponseBody.properties.checks.items.enum);
+  // knowledge-retrieval-v1 and prompt-references-v1: published enums match Core OpenAPI.
+  assert.deepEqual([...KNOWLEDGE_TRUST_TIERS], schemas.KnowledgeHitBody.properties.trust_tier.enum);
+  assert.deepEqual([...KNOWLEDGE_RETRIEVAL_CHANNELS], schemas.KnowledgeHitBody.properties.retrieval_channel.enum);
+  assert.deepEqual([...KNOWLEDGE_EVIDENCE_KINDS], schemas.KnowledgeMatchReasonBody.properties.evidence_kind.enum);
+  assert.deepEqual([...KNOWLEDGE_RELATION_DIRECTIONS], schemas.KnowledgeRelationBody.properties.direction.enum);
+  assert.deepEqual([...PROMPT_REFERENCE_KINDS], schemas.PromptReferenceItemBody.properties.kind.enum);
+  assert.deepEqual([...PROMPT_CALL_ATTEMPT_KINDS], schemas.PromptReferenceCallBody.properties.attempt_kind.enum);
+  assert.deepEqual([...PROMPT_CALL_OUTCOMES], schemas.PromptReferenceCallBody.properties.outcome.enum);
+  // Web deliberately supports a strict subset of Core's retrieval_mode enum (auto/off/lexical; no hybrid).
+  const coreRetrievalEnum = schemas.TranslationContextBody.properties.retrieval_mode.anyOf.find(s => Array.isArray(s.enum)).enum;
+  for (const mode of TRANSLATION_RETRIEVAL_MODES) assert.ok(coreRetrievalEnum.includes(mode), mode);
+  assert.equal(TRANSLATION_RETRIEVAL_MODES.includes('hybrid'), false);
+  // knowledge_unavailable is in Core's KnowledgeErrorDetailBody enum.
+  assert.ok(schemas.KnowledgeErrorDetailBody.properties.code.enum.includes('knowledge_unavailable'));
 });
