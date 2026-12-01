@@ -2,11 +2,18 @@
 
 From this repository root, install the locked dependencies with `npm ci`.
 
+CI runs every suite below on each pull request (`Web CI`, job `web`); they are
+not run on the maintainer's machine. Locally, run at most one or two tests
+directly related to the change: `node --test tests/<file>.test.mjs`, narrowed to
+one test with `--test-name-pattern=<name>`. `npm test -- <file>` does not narrow
+the run, because the script already globs `tests/*.test.mjs`. The commands in
+this file are the reference for reproducing a red CI job on your own machine.
+
 `npm test` runs the fast proxy, manuscript and local D1 tests without requiring
 a production build. The synthetic runtime Worker remains a separate fixture;
 its success does not prove vinext route parsing or runtime environment bindings.
 
-For production integration, run these commands in order:
+For production integration, CI runs these commands in order:
 
 ```sh
 npm run build
@@ -32,7 +39,8 @@ text/plain case stays last: the handler drops that request without reading its
 body, and wrangler's dispatch transport then fails the single next request, so
 nothing may follow it on the same harness.
 
-For the real browser regressions:
+For the real browser regressions, the dev-server form starts `npm run dev` and
+CI does not run it (CI runs the built form, below):
 
 ```sh
 npx playwright install chromium
@@ -48,7 +56,7 @@ and folded ambiguous single characters). API calls
 are intercepted with synthetic responses and review requests are counted; the
 tests exercise the real client bundle in the browser. CI runs the independent
 artifact suite after build and client-secret scanning. CI also runs the whole
-browser suite against the emitted client bundle. To do the same locally after
+browser suite against the emitted client bundle. To reproduce that run after
 building:
 
 ```sh

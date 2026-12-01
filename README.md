@@ -21,7 +21,10 @@ A crash or forced quit can also discard the page. See the
 
 ## Development and verification
 
-Use Node 24 and npm 11.6.2, then run:
+Verification runs on CI, not on the maintainer's machine ([AGENTS.md](AGENTS.md)).
+Push a branch and open a pull request (a draft is enough): `Web CI` starts on
+every pull request and on pushes to `main`, and a push to another branch alone
+starts nothing. Its `web` job runs, with Node 24 and npm 11.6.2:
 
 ```sh
 npm ci --no-audit
@@ -34,6 +37,12 @@ npm run test:built
 npx playwright install chromium
 WUWATERM_BROWSER_BUILT=1 npm run test:browser
 ```
+
+and then the self-host bundle build and the `/private` standalone smoke
+(`npm run build:selfhost`, `node tests/helpers/private-standalone-smoke.mjs /private`).
+Locally, run at most one or two tests directly related to the change, for
+example `node --test tests/dictionary-labels.test.mjs`. The commands above
+are the reference for reproducing a red CI job on your own machine.
 
 `npm audit --json` runs in the scheduled, manual, and Dependabot `audit` CI job.
 The `dependency-audit` workflow additionally gates the production tree
@@ -49,7 +58,8 @@ they do not consume production quota. Details and limits of the evidence are in
 [contracts/backend-ref.txt](contracts/backend-ref.txt) pins the producer checked
 by CI. The contract job checks real Python `/v1/meta` responses through this
 repository's BFF and compares dictionary label keys and desktop Chinese labels.
-With that backend checked out locally:
+CI runs it on every pull request. To reproduce a red run with that backend
+checked out locally:
 
 ```sh
 WUWATERM_BACKEND_ROOT=/path/to/backend npm run test:contract

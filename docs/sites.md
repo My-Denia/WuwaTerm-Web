@@ -528,7 +528,10 @@ no-store/noindex and public UI errors use fixed copy.
 
 ## Validation and operations
 
-From this repository root:
+`Web CI` runs the verification listed in
+[README.md](../README.md#development-and-verification) on every pull request; it
+is not run on the maintainer's machine. The core of that list, from the
+repository root:
 
 ~~~sh
 npm ci
