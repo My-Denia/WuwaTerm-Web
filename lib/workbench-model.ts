@@ -204,3 +204,48 @@ export type ImportOutcome =
   | { status: 'imported' | 'error' | 'ignored' }
   | { status: 'needs_confirm_text'; pendingText: string }
   | { status: 'needs_confirm_workfile'; pendingWorkfile: PendingWorkfile };
+
+export type TranslationRetrievalMode = 'auto' | 'off' | 'lexical';
+
+export type PromptReferenceCall = {
+  index: number;
+  attempt_kind: 'initial' | 'timeout_fallback' | 'paragraph_repair';
+  outcome: 'response_received' | 'failed';
+  knowledge_revision: string | null;
+};
+
+export type PromptReferenceItem = {
+  kind: 'locked_term' | 'dictionary_reference' | 'domain_knowledge';
+  source: string;
+  zh: string;
+  en: string;
+  category: string | null;
+  entity_id: string | null;
+  entity_type: string | null;
+  trust_tier: 'official_authoritative' | 'official_derived' | 'community_curated' | null;
+  retrieval_channel: 'lexical_alias' | 'short_ngram' | 'fts5_trigram' | 'dense_semantic' | 'graph_neighbor' | null;
+  gloss: string | null;
+  call_indexes: number[];
+};
+
+export type PromptReferencesData = {
+  calls: PromptReferenceCall[];
+  items: PromptReferenceItem[];
+  knowledge_revisions: string[];
+  truncated: boolean;
+};
+
+export type PromptReferenceEntryKind = 'quick' | 'single' | 'batch_segment' | 'pair' | 'tm_reuse';
+
+export type PromptReferenceRecord = {
+  scope: 'document' | 'segment';
+  segmentIndex: number | null;
+  entryKind: PromptReferenceEntryKind;
+  translationKind: 'noop' | 'exact' | 'fuzzy' | 'llm' | 'tm' | null;
+  sourceText: string;
+  targetText: string;
+  sourceRevision: number;
+  targetRevision: number;
+  references: PromptReferencesData | null;
+  requestId: string | null;
+};

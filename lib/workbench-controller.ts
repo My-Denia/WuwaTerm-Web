@@ -69,10 +69,11 @@ import {
 import type {
   Candidate, DocumentCheckpoint, Draft, ErrorState, ExportArtifact, Finding,
   ImportFileLike, ImportOutcome, LongCtx, LongState, NoticeState, Pair, PairView,
-  ParagraphCut, PendingWorkfile, Region, RunItem, RunKind, RunState,
-  SemanticDecisionCommand, SemanticDecisionResult, SemanticState, SessionBasis,
-  Snapshot, Span, TargetRevisionCommand, TargetRevisionResult, TermCandidateRef,
-  TermFindingRef, TermOccurrenceAction,
+  ParagraphCut, PendingWorkfile, PromptReferenceCall, PromptReferenceEntryKind,
+  PromptReferenceItem, PromptReferenceRecord, PromptReferencesData, Region, RunItem,
+  RunKind, RunState, SemanticDecisionCommand, SemanticDecisionResult, SemanticState,
+  SessionBasis, Snapshot, Span, TargetRevisionCommand, TargetRevisionResult,
+  TermCandidateRef, TermFindingRef, TermOccurrenceAction, TranslationRetrievalMode,
 } from './workbench-model.ts';
 import {
   EMPTY_DRAFT,
@@ -134,7 +135,13 @@ export {
   workPresent,
 };
 export type {
+  PromptReferenceCall,
+  PromptReferenceEntryKind,
+  PromptReferenceItem,
+  PromptReferenceRecord,
+  PromptReferencesData,
   QuickTranslation,
+  TranslationRetrievalMode,
   WorkbenchClock,
   WorkbenchControllerOptions,
   WorkbenchFetchCapabilities,
@@ -229,6 +236,10 @@ export class WorkbenchController {
       structure: emptyStructure(),
       tmReceipt: null,
       tmPreparing: false,
+      retrievalMode: 'auto',
+      includePromptReferences: true,
+      documentPromptReference: null,
+      segmentPromptReferences: {},
     };
 
     this.host = {
@@ -413,6 +424,8 @@ export class WorkbenchController {
       structure: emptyStructure(),
       tmReceipt: null,
       tmPreparing: false,
+      documentPromptReference: null,
+      segmentPromptReferences: {},
     });
     this.rt.structureAbort?.abort();
     this.rt.structureAbort = null;
@@ -554,6 +567,9 @@ export class WorkbenchController {
   setLang(lang: UiLanguage): void { this.setState({ lang }); }
   setUsePrecedents(usePrecedents: boolean): void { this.setState({ usePrecedents }); }
   toggleUsePrecedents(): void { this.setState({ usePrecedents: !this.state.usePrecedents }); }
+  setRetrievalMode(mode: TranslationRetrievalMode): void { this.setState({ retrievalMode: mode }); }
+  setIncludePromptReferences(include: boolean): void { this.setState({ includePromptReferences: include }); }
+  clearPromptReferences(): void { this.setState({ documentPromptReference: null, segmentPromptReferences: {} }); }
   setNotice(notice: NoticeState): void { this.setState({ notice }); }
   setError(error: ErrorState): void { this.setState({ error }); }
   setCapabilities(capabilities: string[] | null): void { this.setState({ capabilities }); }

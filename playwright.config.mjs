@@ -34,7 +34,7 @@ export default defineConfig({
       // trailing slash; browser specs navigate to BASE + '/...'.
       wait: { stdout: /BUILT_SITE_URL=(?<WUWATERM_BROWSER_URL>http:\/\/127\.0\.0\.1:\d+)/ },
     } : {
-      command: 'npm run dev -- --hostname 127.0.0.1 --port 4173',
+      command: 'npm run dev -- --host 127.0.0.1 --port 4173',
       url: 'http://127.0.0.1:4173',
     }),
     stdout: 'pipe',

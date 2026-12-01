@@ -475,6 +475,7 @@ footer div { display:flex; gap:20px; }
 .inspector-panel > .layer-panel:first-child,.inspector-panel > .term-track:first-child,.inspector-panel > .issue-overview:first-child { margin-top:0; padding-top:0; border-top:0; }
 .inspector-stack { display:grid; gap:16px; align-content:start; }
 .inspector-stack .term-lookup,.inspector-stack .my-terms,.inspector-stack .my-memory { padding:0; border:0; border-radius:0; background:transparent; }
+.inspector-stack .knowledge-lookup { padding-top:14px; border-top:1px solid var(--line); }
 .inspector-stack .my-terms { padding-top:14px; border-top:1px solid var(--line); }
 @media(min-width:721px) {
   .workspace-inspector .semantic-body { grid-template-columns:minmax(0,1fr); gap:14px; margin-top:14px; }
@@ -547,6 +548,42 @@ footer div { display:flex; gap:20px; }
 .translation-result .field-hint { margin-top:6px; }
 .manuscript-save-state { margin:16px 0 8px; font-size:12px; }
 .document-workspace .guide-steps { margin-bottom:14px; }
+
+/* Knowledge lookup (WC), retrieval mode control, and collapsible prompt references panel. */
+.knowledge-lookup,.prompt-references-panel,.retrieval-mode-control { min-width:0; max-width:100%; overflow-wrap:anywhere; }
+.knowledge-lookup .finding-basis,.prompt-references-panel .finding-basis { margin-top:10px; padding:10px 12px; border:1px solid var(--line); border-radius:8px; background:var(--raised); font-size:12px; line-height:1.65; min-width:0; overflow-wrap:anywhere; }
+.knowledge-lookup .finding-basis p,.prompt-references-panel .finding-basis p { margin:0 0 6px; overflow-wrap:anywhere; }
+.knowledge-lookup .finding-basis p:last-child,.prompt-references-panel .finding-basis p:last-child { margin-bottom:0; }
+.knowledge-lookup .finding-basis ul { margin:6px 0 0; padding-left:18px; display:grid; gap:6px; }
+.prompt-references-panel .finding-basis ul { margin:6px 0 0; padding-left:0; list-style:none; display:grid; gap:6px; }
+.knowledge-lookup .finding-basis li,.prompt-references-panel .finding-basis li { min-width:0; overflow-wrap:anywhere; }
+.knowledge-lookup .finding-basis .choice-record,.prompt-references-panel .finding-basis .choice-record { margin-top:6px; padding:8px 10px; border:1px solid var(--line); border-radius:6px; background:var(--surface); }
+.knowledge-lookup .provenance-row dt { font-size:10px; color:var(--muted); }
+.knowledge-lookup .provenance-row dd { font-size:12px; margin:2px 0 0; overflow-wrap:anywhere; word-break:break-word; }
+.knowledge-lookup .finding-basis dl { display:grid; gap:8px; margin:8px 0 0; }
+.translation-knowledge-bar { display:flex; flex-wrap:wrap; align-items:flex-start; gap:8px 16px; margin-top:12px; padding:10px 12px; border:1px solid var(--line); border-radius:8px; background:var(--raised); }
+.retrieval-mode-control { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; flex:1 1 220px; }
+.retrieval-mode-control label { margin:0; font-size:12px; }
+.retrieval-mode-control select { min-height:36px; max-width:100%; }
+.retrieval-mode-control .field-hint { flex:1 0 100%; margin:2px 0 0; font-size:11px; }
+.prompt-refs-toggle { margin:0; flex:0 1 auto; }
+.prompt-references-panel { margin-top:14px; padding:12px 14px; border:1px solid var(--line); border-radius:8px; background:var(--surface); }
+.prompt-references-panel .lookup-heading { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-start; gap:6px 12px; }
+.prompt-references-panel .lookup-heading > div:first-child { min-width:0; flex:1 1 180px; }
+.prompt-references-panel .lookup-heading .finding-actions { flex:0 0 auto; margin:0; }
+.prompt-references-panel h3 { margin:0; font-size:14px; line-height:1.4; }
+.prompt-references-panel h4 { margin:0 0 6px; font-size:13px; line-height:1.4; color:var(--text); }
+.prompt-references-panel h5 { margin:0 0 6px; font-size:12px; line-height:1.4; color:var(--text-strong); }
+.prompt-references-panel .lookup-heading .field-hint { margin:2px 0 0; font-size:11px; }
+.prompt-references-panel .notice-state { margin-top:10px; }
+.prompt-references-panel .notice-state h4 { margin:0 0 4px; color:inherit; }
+.prompt-references-compact { margin-top:8px; padding:10px 12px; background:var(--raised); }
+.tm-receipt-no-model { margin:6px 0 0; font-size:12px; font-weight:600; color:var(--ok-text); }
+@media(max-width:540px) {
+  .retrieval-mode-control select { min-height:40px; }
+  .translation-knowledge-bar { padding:10px; }
+  .prompt-references-panel { padding:10px 12px; }
+}
 @media(max-width:1040px) { .workspace-grid { grid-template-columns:minmax(0,1fr); } }
 @media(max-width:760px) { .document-workspace[data-mode="quick"] .editor-panes { grid-template-columns:minmax(0,1fr); } .document-workspace[data-mode="quick"] .editor-pane textarea,.document-workspace[data-mode="quick"] .editor-pane .markdown-preview { min-height:140px; height:140px; } }
 @media(max-width:540px) {

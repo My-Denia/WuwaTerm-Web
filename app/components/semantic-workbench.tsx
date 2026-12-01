@@ -13,8 +13,10 @@ import {
 } from '../../lib/long-review.ts';
 import { layerTwoRows, structureViews } from '../../lib/structure-layer';
 import {
+  CAPABILITY_PROMPT_REFERENCES,
   CAPABILITY_SEMANTIC_REVIEW, CAPABILITY_TRANSLATION_CONTEXT, SEMANTIC_CATEGORIES,
 } from '../../lib/semantic-review.js';
+import { PromptReferencesPanel } from './prompt-references-panel';
 import { isHandled, issueStatus, semanticSegmentViews } from '../../lib/semantic-state.js';
 import { pairShape, singleBreaks, splitLayout } from '../../lib/manual-split.ts';
 import { categoryLabel, labelJoiner } from '../../lib/dictionary-labels';
@@ -134,6 +136,7 @@ export function SemanticWorkbench(props: Props) {
 
   const semanticOn = !!capabilities?.includes(CAPABILITY_SEMANTIC_REVIEW);
   const contextOn = !!capabilities?.includes(CAPABILITY_TRANSLATION_CONTEXT);
+  const promptRefsOn = !!capabilities?.includes(CAPABILITY_PROMPT_REFERENCES);
   const sourceChars = useMemo(() => chars(source), [source]);
   // The session's review features decide whether a stored term result is current (manuscript-v5 SPEC "Review features").
   const features = useMemo(() => sessionReviewFeatures(capabilities), [capabilities]);
@@ -618,6 +621,13 @@ export function SemanticWorkbench(props: Props) {
             ? fill(s.tmReceipt.pendingSuffix, { pending: tmReceipt.pendingRetranslate })
             : ''}
         </p>
+        {tmReceipt.modelCalls === 0 && tmReceipt.pendingRetranslate === 0 && (
+          tmReceipt.reused > 0 && tmReceipt.retranslated === 0 ? (
+            <p className="tm-receipt-no-model" data-testid="tm-receipt-no-model">{s.tmReceipt.noModelCalled}</p>
+          ) : tmReceipt.retranslated > 0 ? (
+            <p className="tm-receipt-no-model" data-testid="tm-receipt-no-model">{s.tmReceipt.noModelCalledGeneral}</p>
+          ) : null
+        )}
         <p className="track-note">
           {fill(s.tmReceipt.detail, {
             referenced: tmReceipt.referenced,
@@ -722,6 +732,20 @@ export function SemanticWorkbench(props: Props) {
             {view.pair.status === 'untranslated' && <p className="segment-hint">{s.untranslatedHint}</p>}
             {view.pair.status === 'unpaired_target' && <p className="segment-hint">{s.unpairedHint}</p>}
             {view.pair.status === 'needs_manual_split' && (() => { const sh = shape(view); return <p className="segment-hint">{fill(s.manualHint, { sp: sh.sourceParagraphs, ss: sh.sourceSentences, sl: sh.sourceLength.toLocaleString(locale), tp: sh.targetParagraphs, ts: sh.targetSentences, tl: sh.targetLength.toLocaleString(locale) })}</p>; })()}
+            {(() => {
+              const segRef = snapshot.segmentPromptReferences[view.pair.index] ?? null;
+              if (!promptRefsOn || !segRef) return null;
+              const segStale = segRef.sourceText !== view.sCore || segRef.targetText !== view.tCore;
+              return (
+                <PromptReferencesPanel
+                  enabled={promptRefsOn}
+                  record={segRef}
+                  stale={segStale}
+                  compact
+                  idPrefix={`seg-prompt-refs-${view.pair.index}`}
+                />
+              );
+            })()}
           </li>;
         })}
       </ol>
