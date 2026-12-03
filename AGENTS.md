@@ -49,8 +49,12 @@ credential changes or database migrations. Preserve the existing hosting binding
 
 ## Review guidelines
 
-Flag only what breaks real behaviour, data or secrets. Do not ask for extra
-tests, process or defensive code.
+Flag what breaks real behaviour, data or secrets, and what the change adds or
+leaves behind that makes the codebase worse: code, config or tests with no
+production use, a fact or piece of logic copied instead of pointing to where it
+lives, and tests that no plausible wrong implementation would fail. The fix for
+those is deleting, merging, moving or simplifying. Do not ask for extra tests,
+process or defensive code.
 
 - A secret, private endpoint or user text reaching the client bundle, logs or an
   outgoing request it should not.
