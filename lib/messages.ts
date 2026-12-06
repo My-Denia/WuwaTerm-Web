@@ -399,6 +399,11 @@ const zh = {
     emptyBody: '相关知识（查询结果）会显示在这里；不会写入稿件或自动锁词。',
     loading: '正在检索知识库…',
     noneFound: '没有找到相关知识条目。',
+    abstainReasons: {
+      no_candidates: '知识库中没有匹配到相关词条，因此没有可参考的知识条目。',
+      below_evidence_threshold: '匹配到的证据强度不足，已自动拒答，以免给出无关参考。',
+      homograph_suppressed: '命中的是日常普通词或同形词，缺少游戏语境，因此没有作为知识条目返回。',
+    } as Record<string, string>,
     hitsFound: '找到 {n} 条相关知识（查询结果）',
     unavailableTitle: '知识库暂不可用',
     retry: '重试查询',
@@ -1370,6 +1375,11 @@ const en: typeof zh = {
     emptyBody: 'Related knowledge (lookup results) will appear here; nothing is saved to manuscripts or locked automatically.',
     loading: 'Querying knowledge base…',
     noneFound: 'No related knowledge entries matched.',
+    abstainReasons: {
+      no_candidates: 'The knowledge base has no matching entry, so there is nothing to reference.',
+      below_evidence_threshold: 'The evidence was too weak, so the lookup abstained instead of offering an unrelated reference.',
+      homograph_suppressed: 'That match is an everyday word or a homograph without game context, so it was not returned as a knowledge entry.',
+    },
     hitsFound: 'Found {n} related knowledge entry(ies) (lookup results)',
     unavailableTitle: 'Knowledge base is temporarily unavailable',
     retry: 'Retry query',

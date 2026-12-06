@@ -97,6 +97,19 @@ function richKnowledgeResponse() {
   };
 }
 
+// Core MY-558: a refusal that names its reason instead of returning hits.
+function abstainKnowledgeResponse() {
+  return {
+    request_id: 'req-kb-abstain',
+    knowledge_revision: KB_REV,
+    mode_used: 'lexical',
+    source_provenance: richKnowledgeResponse().source_provenance,
+    hits: [],
+    abstained: true,
+    decision_reason: 'below_evidence_threshold',
+  };
+}
+
 function richPromptReferences() {
   return {
     calls: [
@@ -262,6 +275,9 @@ test.describe('WC desktop (1440x900)', () => {
             json: { status: 'unavailable', reason: 'knowledge_unavailable', request_id: 'req-kb-503' },
           });
         }
+        if (callIdx === 5) {
+          return route.fulfill({ json: abstainKnowledgeResponse() });
+        }
         return route.fulfill({ json: richKnowledgeResponse() });
       },
     });
@@ -341,6 +357,16 @@ test.describe('WC desktop (1440x900)', () => {
     await expect(page.getByTestId('knowledge-hit')).toContainText('Midnight Rangers');
     expect(rec.knowledge).toHaveLength(4);
     expect(rec.knowledge.every(body => !('mode' in body))).toBe(true);
+
+    // Core MY-558 abstain: the panel names the reason instead of "no entries matched".
+    await page.getByTestId('knowledge-submit').click();
+    await expect(page.getByTestId('knowledge-hit')).toHaveCount(0);
+    await expect(page.getByTestId('knowledge-results'))
+      .toContainText(M_ZH.knowledge.abstainReasons.below_evidence_threshold);
+    await expect(page.getByTestId('knowledge-results')).not.toContainText(M_ZH.knowledge.noneFound);
+    expect(rec.knowledge).toHaveLength(5);
+    await panel.scrollIntoViewIfNeeded();
+    await snap(page, 'desktop-06-knowledge-abstain.png');
   });
 
   test('prompt references: collapsed by default, 3 separated statements, 3 groups, truncated, stale on edit, failure preserves, no-model-called, zero storage', async ({ page }) => {
@@ -646,6 +672,9 @@ test.describe('WC mobile (390x844)', () => {
             json: { status: 'unavailable', reason: 'knowledge_unavailable', request_id: 'req-mob-503' },
           });
         }
+        if (kbCalls === 3) {
+          return route.fulfill({ json: abstainKnowledgeResponse() });
+        }
         return route.fulfill({ json: richKnowledgeResponse() });
       },
     });
@@ -691,6 +720,16 @@ test.describe('WC mobile (390x844)', () => {
     await assertNoHorizontalOverflow(page);
     await page.getByTestId('knowledge-lookup').scrollIntoViewIfNeeded();
     await snap(page, 'mobile-05-manuscript-terms.png');
+
+    // Core MY-558 abstain at 390px: the reason replaces "no entries matched" and the line wraps
+    // instead of pushing the page sideways.
+    await page.getByTestId('knowledge-submit').click();
+    await expect(page.getByTestId('knowledge-hit')).toHaveCount(0);
+    await expect(page.getByTestId('knowledge-results'))
+      .toContainText(M_ZH.knowledge.abstainReasons.below_evidence_threshold);
+    await assertNoHorizontalOverflow(page);
+    await page.getByTestId('knowledge-results').scrollIntoViewIfNeeded();
+    await snap(page, 'mobile-06-knowledge-abstain.png');
 
     // Also verify single-segment manuscript translation fills target & records prompt references cleanly.
     await fillEditor(page, '#review-source', '今汐与声骸。');
