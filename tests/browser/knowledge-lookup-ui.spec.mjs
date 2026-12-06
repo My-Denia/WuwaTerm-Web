@@ -672,6 +672,9 @@ test.describe('WC mobile (390x844)', () => {
             json: { status: 'unavailable', reason: 'knowledge_unavailable', request_id: 'req-mob-503' },
           });
         }
+        if (kbCalls === 3) {
+          return route.fulfill({ json: abstainKnowledgeResponse() });
+        }
         return route.fulfill({ json: richKnowledgeResponse() });
       },
     });
@@ -717,6 +720,16 @@ test.describe('WC mobile (390x844)', () => {
     await assertNoHorizontalOverflow(page);
     await page.getByTestId('knowledge-lookup').scrollIntoViewIfNeeded();
     await snap(page, 'mobile-05-manuscript-terms.png');
+
+    // Core MY-558 abstain at 390px: the reason replaces "no entries matched" and the line wraps
+    // instead of pushing the page sideways.
+    await page.getByTestId('knowledge-submit').click();
+    await expect(page.getByTestId('knowledge-hit')).toHaveCount(0);
+    await expect(page.getByTestId('knowledge-results'))
+      .toContainText(M_ZH.knowledge.abstainReasons.below_evidence_threshold);
+    await assertNoHorizontalOverflow(page);
+    await page.getByTestId('knowledge-results').scrollIntoViewIfNeeded();
+    await snap(page, 'mobile-06-knowledge-abstain.png');
 
     // Also verify single-segment manuscript translation fills target & records prompt references cleanly.
     await fillEditor(page, '#review-source', '今汐与声骸。');

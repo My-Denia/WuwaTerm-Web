@@ -424,6 +424,8 @@ test('knowledge query BFF: Core MY-558 abstain shape passes and is projected ver
     abstainResponse({ decision_reason: 'matched' }),
     { ...k1Response(), abstained: false, decision_reason: 'below_evidence_threshold' },
     { ...k1Response(), abstained: true, decision_reason: 'matched' },
+    // Not abstained and named a match, yet nothing came back: the reason contradicts the hits.
+    { ...k1Response({ hits: [] }), abstained: false, decision_reason: 'matched' },
     { ...legacyResponse({ hits: [] }), abstained: true, decision_reason: 'no_candidates' },
     abstainResponse({ abstained: 'true' }),
     abstainResponse({ abstained: 1 }),
