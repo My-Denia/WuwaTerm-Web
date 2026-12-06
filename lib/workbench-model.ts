@@ -44,14 +44,6 @@ export type ChoiceView = 'applies' | 'needs_reconfirmation' | 'waiting';
 export type RunPhase = 'idle' | 'running' | 'waiting' | 'paused' | 'stopped' | 'done';
 export type RunItemStatus = 'queued' | 'sending' | 'done' | 'failed' | 'skipped';
 export type PrecedentChoice = 'official_pair' | 'not_a_term' | 'user_rendering';
-export type IssueStatusKind =
-  | 'accepted'
-  | 'adjusted'
-  | 'ignored'
-  | 'previously_applied'
-  | 'needs_reconfirmation'
-  | 'stale'
-  | 'pending';
 
 export type Span = { start: ScalarOffset; end: ScalarOffset; text: string };
 export type Splice = { start: ScalarOffset; oldEnd: ScalarOffset; newEnd: ScalarOffset };
@@ -121,7 +113,6 @@ export type SemanticState = {
   results: SegResult[]; placed: Placed[]; decisions: Decision[]; texts: { revision: string; text: string }[];
   outcomes: Outcome[]; history: unknown[]; long: LongState;
 };
-export type ChoiceLike = { source: string; source_span: Span; choice: string; candidate: { zh: string; en: string } | null };
 export type Commit = (next: {
   draft?: Draft;
   splices?: DraftEditSplices;
