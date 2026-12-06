@@ -704,7 +704,7 @@ async function measureBrowser(root, { hasCm6 }) {
 
     // 3. Long-manuscript scaling: 500 / 1000 / 2000 segments. Frame latency is taken at the end of the document, in
     //    the middle of the document, and with active structure highlights; a long edit/undo/redo/segment-switch
-    //    session then reports post-GC heap and DOM counters at its start, two thirds in and its end.
+    //    session then reports post-GC heap and DOM counters every MEMORY_SAMPLE_EVERY rounds.
     const scaling = {};
     for (const count of SCALING_SEGMENT_COUNTS) {
       const fx = buildManuscriptFixture(count);
@@ -947,7 +947,7 @@ function formatComparisonMarkdown(before, after) {
       if (!item) continue;
       const triple = s => `${s.medianMs} / ${s.p95Ms} / ${s.maxMs}`;
       const heapMb = bytes => round2((bytes ?? 0) / (1024 ** 2));
-      lines.push(`| ${seg} | ${item.importMountMs} | ${triple(item.endEditFrames)} | ${triple(item.middleEditFrames)} | ${triple(item.highlightEdit.marksOnlyFrames)} | ${heapMb(item.longEdit.jsHeapUsed.startBytes)} -> ${heapMb(item.longEdit.jsHeapUsed.endBytes)} | ${item.longEdit.domNodes.start} -> ${item.longEdit.domNodes.end} |`);
+      lines.push(`| ${seg} | ${item.importMountMs} | ${triple(item.endEditFrames)} | ${triple(item.middleEditFrames)} | ${triple(item.highlightEdit.withReviewPanelFrames)} | ${heapMb(item.longEdit.jsHeapUsed.startBytes)} -> ${heapMb(item.longEdit.jsHeapUsed.endBytes)} | ${item.longEdit.domNodes.start} -> ${item.longEdit.domNodes.end} |`);
     }
   }
   return lines.join('\n');
