@@ -73,6 +73,8 @@ export type KnowledgeQueryResult = {
   knowledge_revision: string;
   mode_used: 'lexical';
   source_provenance?: KnowledgeSourceProvenance;
+  abstained?: boolean;
+  decision_reason?: 'no_candidates' | 'below_evidence_threshold' | 'homograph_suppressed' | 'matched';
   hits: KnowledgeHit[];
 };
 
@@ -206,6 +208,11 @@ export function KnowledgeLookup({
   const bodyId = `${baseId}-body`;
   const inputId = `${baseId}-query`;
   const titleId = `${baseId}-title`;
+  // An abstained response states why Core kept nothing; shapes without the decision keep the plain
+  // "no entries matched" line.
+  const emptyNote = state.kind === 'success' && state.data.abstained && state.data.decision_reason
+    ? k.abstainReasons[state.data.decision_reason] ?? k.noneFound
+    : k.noneFound;
 
   async function runLookup(rawText: string) {
     const clean = rawText.trim();
@@ -418,7 +425,7 @@ export function KnowledgeLookup({
             </p>
 
             {state.data.hits.length === 0 && (
-              <p className="lookup-empty">{k.noneFound}</p>
+              <p className="lookup-empty">{emptyNote}</p>
             )}
 
             {state.data.hits.map((hit, i) => {

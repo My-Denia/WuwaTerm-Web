@@ -109,6 +109,14 @@ const k1Response = (over = {}) => ({
   ...over,
 });
 
+// Core MY-558: the abstain decision that adds `abstained` and `decision_reason` to the K1 shape.
+const abstainResponse = (over = {}) => ({
+  ...k1Response({ hits: [] }),
+  abstained: true,
+  decision_reason: 'below_evidence_threshold',
+  ...over,
+});
+
 const samplePromptReferences = (over = {}) => ({
   calls: [{
     index: 0,
@@ -369,6 +377,64 @@ test('knowledge query BFF: v0.17.0 legacy shape and K1 full shape both pass; par
       const up = makeUpstream({ knowledge: () => json(bad) });
       const res = await proxyKnowledgeQueryRequest({ environment, input: queryInput, fetchImpl: up.fetchImpl });
       assert.equal(res.status, 502, JSON.stringify(bad));
+      assert.equal((await res.json()).reason, 'upstream_schema_mismatch');
+    });
+  }
+});
+
+test('knowledge query BFF: Core MY-558 abstain shape passes and is projected verbatim; partial or contradictory decisions are rejected', async () => {
+  const queryInput = { query: '夜归', top_k: 3 };
+
+  // Every refusal passes and reaches the client with the reason that explains it.
+  for (const decision_reason of ['no_candidates', 'below_evidence_threshold', 'homograph_suppressed']) {
+    const refused = abstainResponse({ decision_reason });
+    assert.equal(validKnowledgeQueryResponse(refused, queryInput), true, decision_reason);
+    assert.deepEqual(projectKnowledgeQueryResponse(refused), refused);
+    await withPool(async (_DB, environment) => {
+      const up = makeUpstream({ knowledge: () => json(refused) });
+      const res = await proxyKnowledgeQueryRequest({ environment, input: queryInput, fetchImpl: up.fetchImpl });
+      assert.equal(res.status, 200, decision_reason);
+      assert.deepEqual(await res.json(), refused);
+    });
+  }
+
+  // A kept result says so and carries the K1 hits unchanged.
+  const matched = { ...k1Response(), abstained: false, decision_reason: 'matched' };
+  assert.equal(validKnowledgeQueryResponse(matched, queryInput), true);
+  assert.deepEqual(projectKnowledgeQueryResponse(matched), matched);
+  await withPool(async (_DB, environment) => {
+    const up = makeUpstream({ knowledge: () => json(matched) });
+    const res = await proxyKnowledgeQueryRequest({ environment, input: queryInput, fetchImpl: up.fetchImpl });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), matched);
+  });
+
+  // The two older complete shapes keep their exact projection: nothing is added to them.
+  assert.deepEqual(projectKnowledgeQueryResponse(legacyResponse()), legacyResponse());
+  assert.deepEqual(projectKnowledgeQueryResponse(k1Response()), k1Response());
+
+  // Half an abstain field, an unknown reason, or a decision that contradicts the hits is a wire
+  // mismatch: the BFF never repairs it and never shows the user a reason Core did not send.
+  const bad = [
+    { ...k1Response({ hits: [] }), abstained: true },
+    { ...k1Response({ hits: [] }), decision_reason: 'no_candidates' },
+    abstainResponse({ decision_reason: 'maybe' }),
+    abstainResponse({ decision_reason: null }),
+    abstainResponse({ hits: [k1Hit()] }),
+    abstainResponse({ decision_reason: 'matched' }),
+    { ...k1Response(), abstained: false, decision_reason: 'below_evidence_threshold' },
+    { ...k1Response(), abstained: true, decision_reason: 'matched' },
+    { ...legacyResponse({ hits: [] }), abstained: true, decision_reason: 'no_candidates' },
+    abstainResponse({ abstained: 'true' }),
+    abstainResponse({ abstained: 1 }),
+    abstainResponse({ extra: 1 }),
+  ];
+  for (const body of bad) {
+    assert.equal(validKnowledgeQueryResponse(body, queryInput), false, JSON.stringify(body));
+    await withPool(async (_DB, environment) => {
+      const up = makeUpstream({ knowledge: () => json(body) });
+      const res = await proxyKnowledgeQueryRequest({ environment, input: queryInput, fetchImpl: up.fetchImpl });
+      assert.equal(res.status, 502, JSON.stringify(body));
       assert.equal((await res.json()).reason, 'upstream_schema_mismatch');
     });
   }
