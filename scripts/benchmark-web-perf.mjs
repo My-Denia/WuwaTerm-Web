@@ -9,6 +9,9 @@
  *   3. Optional (`--browser`) real Chromium metrics against the built app (`dist/`):
  *      quick-mode cold load & JS transfer, manuscript switch/CM6 load, 50/200/500-segment workfile
  *      import render, typing frame latency, and inspector tab switch latency.
+ *   4. Optional (`--browser`) long-manuscript scaling at 500 / 1000 / 2000 segments: input frame latency
+ *      (P50 / P95 / Max) at the end, in the middle and with active structure highlights, plus post-GC
+ *      JS heap and DOM counters over a long edit/undo/redo/segment-switch session.
  *
  * Usage:
  *   node scripts/benchmark-web-perf.mjs [--root <dir>] [--browser] [--json]
@@ -24,6 +27,12 @@ import { Worker as NodeWorker } from 'node:worker_threads';
 import { gzipSync } from 'node:zlib';
 
 const SEGMENT_COUNTS = [50, 200, 500];
+// Long-manuscript scaling matrix: the per-segment kernel metrics above stay at 50/200/500 so their numbers stay
+// comparable with the earlier baselines, while the browser scaling section covers the sizes users actually hit.
+const SCALING_SEGMENT_COUNTS = [500, 1000, 2000];
+const INPUT_SAMPLES = 24;
+const MEMORY_ROUNDS = 240;
+const MEMORY_SAMPLE_EVERY = 40;
 
 function parseArgs(argv) {
   const opts = {
@@ -224,6 +233,165 @@ function buildManuscriptFixture(segmentCount) {
   };
 }
 
+/** Find `text` inside a scalar array and return the span Core's structure checks would report for it. */
+function spanOf(scalars, text) {
+  const needle = Array.from(text);
+  outer: for (let i = 0; i + needle.length <= scalars.length; i += 1) {
+    for (let k = 0; k < needle.length; k += 1) if (scalars[i + k] !== needle[k]) continue outer;
+    return { start: i, end: i + needle.length, text };
+  }
+  return null;
+}
+
+/**
+ * Synthetic structure-check answer: one `number_missing` finding on each segment's first term occurrence.
+ * It gives the editor real decorations for the highlighted-input measurement without a per-segment term review.
+ */
+function structureCheckReply(body) {
+  const segments = (body?.segments ?? []).map((segment, index) => {
+    const sourceSpan = spanOf(Array.from(segment.source ?? ''), '今汐');
+    const targetSpan = spanOf(Array.from(segment.target ?? ''), 'Jinhsi');
+    return {
+      index,
+      segment_id: segment.segment_id ?? null,
+      findings: sourceSpan || targetSpan ? [{ rule_id: 'number_missing', source_span: sourceSpan, target_span: targetSpan }] : [],
+      omitted_findings: 0,
+      layout: { source_paragraphs: 1, target_paragraphs: 1, source_lines: 1, target_lines: 1 },
+    };
+  });
+  return { request_id: 'bench-structure', check_version: 'structure-check-v1', checks: ['numbers'], segments };
+}
+
+/**
+ * Frame latency of one incremental edit: dispatch it, then wait for two animation frames. Same definition as the
+ * 5-sample typing metric the earlier baselines used, so the median stays comparable with those numbers.
+ */
+async function measureTypingFrames(page, position, samples) {
+  const latencies = [];
+  for (let i = 0; i < samples; i += 1) {
+    const ms = await page.evaluate(async ({ where, step }) => {
+      const el = document.querySelector('#review-source');
+      const view = el.__cm6View ?? el.cmView?.view;
+      if (!view) throw new Error('CM6 EditorView missing');
+      const text = view.state.doc.toString();
+      let pos;
+      if (where === 'end') pos = text.length;
+      else if (where === 'start') pos = 0;
+      else {
+        // Middle of the document, inside a paragraph core (never between a surrogate pair).
+        const mid = Math.floor(text.length / 2);
+        pos = mid > 0 && text.charCodeAt(mid) >= 0xdc00 && text.charCodeAt(mid) <= 0xdfff ? mid - 1 : mid;
+      }
+      const t0 = performance.now();
+      view.dispatch({ changes: { from: pos, to: pos, insert: String.fromCharCode(97 + (step % 26)) } });
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return performance.now() - t0;
+    }, { where: position, step: i });
+    latencies.push(ms);
+  }
+  return statsOf(latencies);
+}
+
+/** Post-GC JS heap and DOM counters for one checkpoint of a long edit session. */
+async function collectRuntimeMetrics(cdp) {
+  await cdp.send('HeapProfiler.collectGarbage').catch(() => {});
+  const perf = await cdp.send('Performance.getMetrics');
+  const metric = name => perf.metrics.find(item => item.name === name)?.value ?? null;
+  const dom = await cdp.send('Memory.getDOMCounters');
+  return {
+    jsHeapUsedBytes: metric('JSHeapUsedSize'),
+    jsHeapTotalBytes: metric('JSHeapTotalSize'),
+    documents: dom.documents,
+    domNodes: dom.nodes,
+    jsEventListeners: dom.jsEventListeners,
+  };
+}
+
+/**
+ * Long editing session: `rounds` rounds of a local edit, a periodic undo, redo and segment switch, with post-GC
+ * heap and DOM counters sampled every `MEMORY_SAMPLE_EVERY` rounds. Growth is what survives a forced GC, so a steady
+ * state reads as a flat line and an actual leak reads as a rising one.
+ */
+async function measureLongEditing(page, rounds) {
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Performance.enable');
+  const samples = [{ round: 0, ...(await collectRuntimeMetrics(cdp)) }];
+  const actions = { edits: 0, undos: 0, redos: 0, segmentSwitches: 0 };
+  const checkpoints = new Set();
+  for (let round = MEMORY_SAMPLE_EVERY; round <= rounds; round += MEMORY_SAMPLE_EVERY) checkpoints.add(round);
+  checkpoints.add(rounds);
+  for (let round = 1; round <= rounds; round += 1) {
+    await page.evaluate(step => {
+      const el = document.querySelector('#review-source');
+      const view = el.__cm6View ?? el.cmView?.view;
+      if (!view) throw new Error('CM6 EditorView missing');
+      const text = view.state.doc.toString();
+      const boundary = text.indexOf(`\n\n第${1 + (step % 3)}段`);
+      const pos = boundary >= 0 ? boundary + 4 : Math.floor(text.length / 2);
+      view.contentDOM.focus();
+      view.dispatch({ changes: { from: pos, to: pos, insert: String.fromCharCode(97 + (step % 26)) } });
+    }, round);
+    actions.edits += 1;
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    if (round % 3 === 0) {
+      await page.getByRole('button', { name: '撤销修订', exact: true }).click();
+      actions.undos += 1;
+    }
+    if (round % 6 === 0) {
+      await page.getByRole('button', { name: '重做修订', exact: true }).click();
+      actions.redos += 1;
+    }
+    if (round % 5 === 0) {
+      await page.evaluate(step => {
+        const chips = document.querySelectorAll('.segment-chip');
+        if (chips.length === 0) return;
+        chips[(step * 7) % chips.length]?.querySelector('button')?.click();
+      }, round);
+      actions.segmentSwitches += 1;
+    }
+    if (checkpoints.has(round)) samples.push({ round, ...(await collectRuntimeMetrics(cdp)) });
+  }
+  await cdp.detach();
+  const first = samples[0];
+  const last = samples[samples.length - 1];
+  const peak = samples.reduce((best, item) => (item.jsHeapUsedBytes > best.jsHeapUsedBytes ? item : best), first);
+  const growthBytes = last.jsHeapUsedBytes - first.jsHeapUsedBytes;
+  const windowGrowth = index => (index > 0 ? samples[index].jsHeapUsedBytes - samples[index - 1].jsHeapUsedBytes : null);
+  return {
+    rounds,
+    sampleEvery: MEMORY_SAMPLE_EVERY,
+    actions,
+    samples,
+    jsHeapUsed: {
+      startBytes: first.jsHeapUsedBytes,
+      endBytes: last.jsHeapUsedBytes,
+      peakBytes: peak.jsHeapUsedBytes,
+      growthBytes,
+      growthPercent: first.jsHeapUsedBytes ? round2((growthBytes / first.jsHeapUsedBytes) * 100) : null,
+      growthPerRoundBytes: round2(growthBytes / rounds),
+      firstWindowGrowthBytes: windowGrowth(1),
+      lastWindowGrowthBytes: windowGrowth(samples.length - 1),
+    },
+    domNodes: { start: first.domNodes, end: last.domNodes, delta: last.domNodes - first.domNodes },
+    documents: { start: first.documents, end: last.documents },
+    jsEventListeners: { start: first.jsEventListeners, end: last.jsEventListeners },
+  };
+}
+
+/** Run the structure checks once and wait until the run is done and the editor renders its marks; returns the mark count. */
+async function ensureStructureHighlights(page) {
+  const run = page.locator('.layer-structure .actions button');
+  await run.waitFor({ state: 'visible', timeout: 30_000 });
+  await run.click();
+  await page.locator('.layer-structure[data-phase="done"]').waitFor({ state: 'visible', timeout: 300_000 });
+  await page.waitForFunction(
+    () => document.querySelectorAll('#review-source .cm-wt-hl').length > 0,
+    undefined,
+    { timeout: 60_000 },
+  );
+  return page.locator('#review-source .cm-wt-hl').count();
+}
+
 function createNodeWorkerFactory(root) {
   const storeUrl = existsSync(join(root, 'lib', 'workbench-store.ts'))
     ? pathToFileURL(join(root, 'lib', 'workbench-store.ts')).href
@@ -404,6 +572,7 @@ async function measureBrowser(root, { hasCm6 }) {
         return route.fulfill({ json: { capabilities: ['translation-context-v1', 'semantic-review-v1', 'structure-check-v1'], request_id: 'bench-cap' } });
       }
       if (path === '/api/pool') return route.fulfill({ json: POOL });
+      if (path === '/api/structure-checks') return route.fulfill({ json: structureCheckReply(route.request().postDataJSON()) });
       return route.fulfill({ status: 404, json: { error: { code: 'not_found', message: 'bench' } } });
     });
   }
@@ -533,6 +702,78 @@ async function measureBrowser(root, { hasCm6 }) {
       await ctx.close();
     }
 
+    // 3. Long-manuscript scaling: 500 / 1000 / 2000 segments. Frame latency is taken at the end of the document, in
+    //    the middle of the document, and with active structure highlights; a long edit/undo/redo/segment-switch
+    //    session then reports post-GC heap and DOM counters every MEMORY_SAMPLE_EVERY rounds.
+    const scaling = {};
+    for (const count of SCALING_SEGMENT_COUNTS) {
+      const fx = buildManuscriptFixture(count);
+      const workfileJson = msMod.serializeWorkfile({
+        source: fx.source,
+        target: fx.target,
+        direction: 'en',
+        alignments: null,
+        choices: [],
+        history: [],
+      });
+
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await ctx.newPage();
+      await installSyntheticRoutes(page);
+      await page.goto(runtime.url.href, { waitUntil: 'load' });
+      await page.locator('#review-source').waitFor({ state: 'visible' });
+
+      const importT0 = performance.now();
+      await page.locator('.manuscript-editor-pane input[type="file"]').setInputFiles({
+        name: `scale-${count}.json`,
+        mimeType: 'application/json',
+        buffer: Buffer.from(workfileJson, 'utf8'),
+      });
+      await page.locator('.document-workspace[data-mode="manuscript"]').waitFor({ state: 'visible' });
+      await page.locator('#review-source[data-editor-surface="cm6"]').waitFor({ state: 'visible', timeout: 180_000 });
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      const importMountMs = round2(performance.now() - importT0);
+
+      const endFrames = await measureTypingFrames(page, 'end', INPUT_SAMPLES);
+      const middleFrames = await measureTypingFrames(page, 'middle', INPUT_SAMPLES);
+      // Same position as the highlighted measurement below, before any review result exists: isolates the cost of
+      // the review layer with results present from the cost of editing at the top of a long document.
+      const controlStartFrames = await measureTypingFrames(page, 'start', INPUT_SAMPLES);
+      const longEdit = await measureLongEditing(page, MEMORY_ROUNDS);
+      const activeHighlights = await ensureStructureHighlights(page);
+      const reviewPanel = await page.evaluate(() => ({
+        activeTab: document.querySelector('[data-inspector-tab][aria-selected="true"]')?.getAttribute('data-inspector-tab') ?? null,
+        structureSegments: document.querySelectorAll('.layer-structure .structure-segment').length,
+        structureFindings: document.querySelectorAll('.layer-structure .structure-finding').length,
+      }));
+      const highlightReviewFrames = await measureTypingFrames(page, 'start', INPUT_SAMPLES);
+      // Close the review panel, keep the marks: separates the decoration cost from the panel's per-keystroke render.
+      const termsTab = page.locator('[data-inspector-tab="terms"]');
+      if (await termsTab.count()) await termsTab.click();
+      const highlightOnlyFrames = await measureTypingFrames(page, 'start', INPUT_SAMPLES);
+      const activeHighlightsAfterTyping = await page.locator('#review-source .cm-wt-hl').count();
+
+      scaling[String(count)] = {
+        segmentCount: count,
+        sourceChars: fx.sourceChars,
+        targetChars: fx.targetChars,
+        workfileBytes: Buffer.byteLength(workfileJson, 'utf8'),
+        importMountMs,
+        endEditFrames: endFrames,
+        middleEditFrames: middleFrames,
+        startEditNoResultsFrames: controlStartFrames,
+        highlightEdit: {
+          activeHighlights,
+          activeHighlightsAfterTyping,
+          reviewPanel,
+          withReviewPanelFrames: highlightReviewFrames,
+          marksOnlyFrames: highlightOnlyFrames,
+        },
+        longEdit,
+      };
+      await ctx.close();
+    }
+
     return {
       hasCm6,
       quickMode: {
@@ -548,6 +789,7 @@ async function measureBrowser(root, { hasCm6 }) {
         lazyJsDeltaBytes: Math.max(0, postSwitchJsBytes - quickJsBytes),
       },
       bySegments: perSegmentBrowser,
+      scaling,
     };
   } finally {
     await browser.close();
@@ -690,6 +932,22 @@ function formatComparisonMarkdown(before, after) {
       const a = after.browser.bySegments[String(seg)];
       lines.push(`| ${seg} seg import & mount | ${b.importMountMs} ms | ${a.importMountMs} ms | ${fmtDelta(b.importMountMs, a.importMountMs)} |`);
       lines.push(`| ${seg} seg typing frame latency (median) | ${b.typingFrameLatency.medianMs} ms | ${a.typingFrameLatency.medianMs} ms | ${fmtDelta(b.typingFrameLatency.medianMs, a.typingFrameLatency.medianMs)} |`);
+    }
+  }
+  if (after.browser?.scaling) {
+    lines.push('');
+    lines.push('## 4. Long-Manuscript Scaling (500 / 1000 / 2000 Segments, Chromium)');
+    lines.push('');
+    lines.push(`Input frame latency is the median / P95 / max of ${INPUT_SAMPLES} single-character dispatches, each waited to two animation frames. Heap and DOM counters are post-GC samples of a ${MEMORY_ROUNDS}-round edit / undo / redo / segment-switch session.`);
+    lines.push('');
+    lines.push('| Segments | Import & mount (ms) | End edit P50 / P95 / Max (ms) | Middle edit P50 / P95 / Max (ms) | Highlight edit P50 / P95 / Max (ms) | JS heap start -> end (MiB) | DOM nodes start -> end |');
+    lines.push('| ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
+    for (const seg of SCALING_SEGMENT_COUNTS) {
+      const item = after.browser.scaling[String(seg)];
+      if (!item) continue;
+      const triple = s => `${s.medianMs} / ${s.p95Ms} / ${s.maxMs}`;
+      const heapMb = bytes => round2((bytes ?? 0) / (1024 ** 2));
+      lines.push(`| ${seg} | ${item.importMountMs} | ${triple(item.endEditFrames)} | ${triple(item.middleEditFrames)} | ${triple(item.highlightEdit.withReviewPanelFrames)} | ${heapMb(item.longEdit.jsHeapUsed.startBytes)} -> ${heapMb(item.longEdit.jsHeapUsed.endBytes)} | ${item.longEdit.domNodes.start} -> ${item.longEdit.domNodes.end} |`);
     }
   }
   return lines.join('\n');
