@@ -97,6 +97,43 @@ test('applyDomChangesToRaw preserves CRLF bytes on untouched paragraphs and keep
   doc.dispose();
 });
 
+test('source and target revisions move exactly with their own text through edit, no-op, undo and redo', () => {
+  const doc = createWorkbenchController({ onPoolRefresh: () => {} });
+  doc.editText('source', '甲一。\n\n甲二。');
+  doc.editText('target', 'One.\n\nTwo.');
+  const revisions = () => { const snap = doc.getSnapshot(); return [snap.sourceRevision, snap.targetRevision]; };
+  const seen = { ...doc.getSnapshot().draft };
+  let expected = revisions();
+  // A revision may only move when its own text moves: a bump without a change invalidates the editor's range hint
+  // for text that did not change, and a missing bump lets a hint computed for older text match the live revision.
+  const inStep = label => {
+    const { draft } = doc.getSnapshot();
+    expected = [
+      expected[0] + (draft.source === seen.source ? 0 : 1),
+      expected[1] + (draft.target === seen.target ? 0 : 1),
+    ];
+    seen.source = draft.source;
+    seen.target = draft.target;
+    assert.deepEqual(revisions(), expected, label);
+  };
+  for (let round = 0; round < 25; round += 1) {
+    const side = round % 2 === 0 ? 'target' : 'source';
+    const before = seen[side];
+    doc.editText(side, `${before}${round % 10}`);
+    inStep(`round ${round}: ${side} edit`);
+    doc.editText(side, doc.getSnapshot().draft[side]);
+    inStep(`round ${round}: ${side} no-op`);
+    doc.undo();
+    inStep(`round ${round}: undo`);
+    assert.equal(doc.getSnapshot().draft[side], before);
+    doc.redo();
+    inStep(`round ${round}: redo`);
+    doc.undo();
+    inStep(`round ${round}: second undo`);
+  }
+  doc.dispose();
+});
+
 test('applyDomChangesToRaw holds normalizeLineBreaks(result) === expectedDom across all CR/LF/CRLF boundaries', () => {
   const applyDom = (dom, changes) => {
     let out = '';
