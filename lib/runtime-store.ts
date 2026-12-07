@@ -32,6 +32,8 @@ export const META_ERROR_RETRY_COOLDOWN_MS = 30 * 1000;
 export const DICTIONARY_FRESH_TTL_MS = 10 * 60 * 1000;
 /** Fixed 30s cooldown after a failed `/api/dictionary` read before a non-forced refresh retries. */
 export const DICTIONARY_ERROR_RETRY_COOLDOWN_MS = 30 * 1000;
+/** Trailing coalesce window for post-lookup pool refreshes so rapid lookups issue one `/api/pool` query. */
+export const POOL_REFRESH_COALESCE_MS = 1000;
 
 export type MetaView =
   | { kind: 'idle' }
@@ -114,6 +116,7 @@ export type RuntimeStoreOptions = {
   metaErrorRetryCooldownMs?: number;
   dictionaryFreshTtlMs?: number;
   dictionaryErrorRetryCooldownMs?: number;
+  poolRefreshCoalesceMs?: number;
 };
 
 export class RuntimeStore {
@@ -124,10 +127,12 @@ export class RuntimeStore {
   private readonly metaErrorRetryCooldownMs: number;
   private readonly dictionaryFreshTtlMs: number;
   private readonly dictionaryErrorRetryCooldownMs: number;
+  private readonly poolRefreshCoalesceMs: number;
   private state: RuntimeSnapshot;
   private readonly listeners = new Set<() => void>();
   private started = false;
   private poolAbort: AbortController | null = null;
+  private poolRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private capabilitiesInFlight: { promise: Promise<string[]>; force: boolean } | null = null;
   private capabilitiesEpoch = 0;
   private capabilitiesLoaded = false;
@@ -145,6 +150,7 @@ export class RuntimeStore {
     this.metaErrorRetryCooldownMs = options.metaErrorRetryCooldownMs ?? META_ERROR_RETRY_COOLDOWN_MS;
     this.dictionaryFreshTtlMs = options.dictionaryFreshTtlMs ?? DICTIONARY_FRESH_TTL_MS;
     this.dictionaryErrorRetryCooldownMs = options.dictionaryErrorRetryCooldownMs ?? DICTIONARY_ERROR_RETRY_COOLDOWN_MS;
+    this.poolRefreshCoalesceMs = options.poolRefreshCoalesceMs ?? POOL_REFRESH_COALESCE_MS;
     this.state = {
       pool: this.poolEnabled ? { kind: 'loading' } : { kind: 'off' },
       capabilities: null,
@@ -174,6 +180,7 @@ export class RuntimeStore {
 
   /** Read the pool again; a newer read replaces one still in flight. The last good snapshot stays visible meanwhile. */
   refreshPool(): void {
+    this.cancelScheduledPoolRefresh();
     if (!this.poolEnabled) return;
     this.poolAbort?.abort();
     const abort = new AbortController();
@@ -190,6 +197,31 @@ export class RuntimeStore {
         if (this.poolAbort === abort) this.poolAbort = null;
       }
     })();
+  }
+
+  /**
+   * Coalesce rapid post-lookup pool refreshes into a single trailing `/api/pool` read after
+   * `poolRefreshCoalesceMs` of quiet, keeping the quota snapshot fresh without extra D1 round-trips per lookup.
+   */
+  schedulePoolRefresh(): void {
+    if (!this.poolEnabled) return;
+    if (this.poolRefreshCoalesceMs <= 0) {
+      this.refreshPool();
+      return;
+    }
+    if (this.poolRefreshTimer !== null) clearTimeout(this.poolRefreshTimer);
+    this.poolRefreshTimer = setTimeout(() => {
+      this.poolRefreshTimer = null;
+      this.refreshPool();
+    }, this.poolRefreshCoalesceMs);
+  }
+
+  /** Cancel any pending coalesced pool refresh timer (safe across React StrictMode double-mount). */
+  cancelScheduledPoolRefresh(): void {
+    if (this.poolRefreshTimer !== null) {
+      clearTimeout(this.poolRefreshTimer);
+      this.poolRefreshTimer = null;
+    }
   }
 
   /**

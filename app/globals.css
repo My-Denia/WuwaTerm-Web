@@ -403,6 +403,7 @@ footer div { display:flex; gap:20px; }
 .term-lookup form button:not(.secondary-button):not(.clear-input):not(.text-button) { min-height:44px; padding-inline:14px; }
 .lookup-empty { margin:14px 0 0; color:var(--muted); font-size:12px; line-height:1.7; }
 .lookup-empty p { margin:0 0 4px; }
+.terms-results-stale { opacity:.58; transition:opacity .15s ease; }
 .term-lookup .term-pair strong { font-size:16px; }
 .term-lookup .term-pair span { font-size:15px; }
 .term-lookup .term-result dl { gap:14px; flex-wrap:wrap; }

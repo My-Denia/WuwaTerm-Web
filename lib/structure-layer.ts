@@ -2,10 +2,9 @@
 // browser-safe. A result is kept per segment by the content hashes of its two cores, so it describes exactly the texts it was
 // made for and disappears from view when either changes. Nothing here is written to a manuscript, to undo history or to browser
 // storage: the state lives in the controller snapshot only.
-import { segmentInputs, isAmbiguousMention } from './long-review.ts';
+import { contentHash, segmentInputs, isAmbiguousMention } from './long-review.ts';
 import { isHandled, issueStatus } from './semantic-state.js';
 import { SEGMENT_LIMIT, alignmentsLeaveGaps, core, guardPairForRequest, pairSegments } from './segmentation.ts';
-import { sha256Hex } from './sha256.js';
 import { STRUCTURE_LIMITS, structureCheckBatches, structureFindingCovers } from './structure-check.js';
 import type { Alignment, Decision, Draft, PairStatus, PairView, Placed, Region, Report, ScalarOffset, SemanticState, Span } from './workbench-model.ts';
 import { scalarOffset } from './workbench-model.ts';
@@ -70,7 +69,7 @@ function splitOversizedAlignmentUnit(
       const source = sc.slice(sourceStart, sourceEnd).join('');
       const target = tc.slice(targetStart, targetEnd).join('');
       return {
-        key: keyOf(sha256Hex(source), sha256Hex(target)),
+        key: keyOf(contentHash(source), contentHash(target)),
         source,
         target,
         sourceStart,
@@ -85,13 +84,15 @@ function splitOversizedAlignmentUnit(
   }
 }
 
+const unitCache = new WeakMap<Draft, readonly StructureUnit[]>();
+
 /**
  * Layer 1 units of a draft. When complete explicit alignments exist (> 1 entry, no uncovered gaps), each alignment is
  * projected independently: alignments within Core's per-side limit stay separate (so short TM-reused segments are never
  * merged and keep per-segment keys/findings), while any alignment exceeding STRUCTURE_LIMITS.side is split in isolation
  * via pairSegments so oversized paragraphs keep bounded checkable sub-units without swallowing neighboring alignments.
  */
-function structureUnits(draft: Draft): StructureUnit[] {
+function computeStructureUnits(draft: Draft): StructureUnit[] {
   const alignments = draft.alignments;
   if (alignments && alignments.length > 1) {
     let hasGaps = true;
@@ -117,7 +118,7 @@ function structureUnits(draft: Draft): StructureUnit[] {
           targetText = tc.slice(cs, ce).join('');
         }
         const unit: Omit<StructureUnit, 'index'> = {
-          key: keyOf(sha256Hex(sourceText), sha256Hex(targetText)),
+          key: keyOf(contentHash(sourceText), contentHash(targetText)),
           source: sourceText,
           target: targetText,
           sourceStart: scalarOffset(sCs),
@@ -142,6 +143,14 @@ function structureUnits(draft: Draft): StructureUnit[] {
     targetEnd: item.range.target_end,
     checkable: CHECKED.includes(item.pair.status) && !!item.sourceCore.trim(),
   }));
+}
+
+function structureUnits(draft: Draft): readonly StructureUnit[] {
+  const cached = unitCache.get(draft);
+  if (cached) return cached;
+  const units = computeStructureUnits(draft);
+  unitCache.set(draft, units);
+  return units;
 }
 
 /**

@@ -11,7 +11,10 @@ const RuntimeContext = createContext<RuntimeStore | null>(null);
  */
 export function RuntimeProvider({ children, pool = true }: { children: ReactNode; pool?: boolean }) {
   const [store] = useState(() => new RuntimeStore({ pool }));
-  useEffect(() => { store.start(); }, [store]);
+  useEffect(() => {
+    store.start();
+    return () => store.cancelScheduledPoolRefresh();
+  }, [store]);
   return <RuntimeContext.Provider value={store}>{children}</RuntimeContext.Provider>;
 }
 
