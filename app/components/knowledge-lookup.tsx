@@ -253,7 +253,7 @@ export function KnowledgeLookup({
           state: { kind: 'error', submittedQuery: clean, error: err },
         });
       }
-      runtime.refreshPool();
+      runtime.schedulePoolRefresh();
     } catch {
       if (!controller.signal.aborted && isCurrentController(controller)) {
         updatePersisted({

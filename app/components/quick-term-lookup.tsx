@@ -11,7 +11,11 @@ import { useUiLanguage } from './ui-language-context';
 
 export type TermMatch = { zh: string; en: string; category: string; reason: string; score: number };
 export type TermsResult = { query: string; matches: TermMatch[]; request_id: string };
-export type QuickTermLookupState = { kind: 'idle' } | { kind: 'loading' } | { kind: 'success'; data: TermsResult } | { kind: 'error'; error: Failure };
+export type QuickTermLookupState =
+  | { kind: 'idle' }
+  | { kind: 'loading'; previous?: TermsResult }
+  | { kind: 'success'; data: TermsResult; stale?: boolean }
+  | { kind: 'error'; error: Failure };
 export type QuickTermLookupPersisted = { query: string; terms: QuickTermLookupState; seeded: boolean };
 type State = QuickTermLookupState;
 
@@ -69,6 +73,7 @@ export function QuickTermLookup({ quick, embedded = false, persisted, onPersiste
       persistedRef.current = next;
       onPersistedChange(next);
     } else {
+      persistedRef.current = { ...persistedRef.current, query: nextQuery };
       setLocalQuery(nextQuery);
     }
   };
@@ -78,6 +83,7 @@ export function QuickTermLookup({ quick, embedded = false, persisted, onPersiste
       persistedRef.current = next;
       onPersistedChange(next);
     } else {
+      persistedRef.current = { ...persistedRef.current, terms: nextTerms };
       setLocalTerms(nextTerms);
     }
   };
@@ -135,14 +141,20 @@ export function QuickTermLookup({ quick, embedded = false, persisted, onPersiste
     setBrowserQuery(trimmed);
     const controller = new AbortController();
     setActiveController(controller);
-    setTerms({ kind: 'loading' });
+    const currentTerms = persistedRef.current.terms;
+    const previous = currentTerms.kind === 'success'
+      ? currentTerms.data
+      : currentTerms.kind === 'loading'
+        ? currentTerms.previous
+        : undefined;
+    setTerms(previous ? { kind: 'loading', previous } : { kind: 'loading' });
     try {
       const r = await fetch(workbenchPath('/api/terms') + '?q=' + encodeURIComponent(trimmed), { cache: 'no-store', signal: controller.signal });
       const v = await payload(r);
       if (controller.signal.aborted || !isCurrentController(controller)) return;
       setTerms(r.ok && isTerms(v) ? { kind: 'success', data: v } : { kind: 'error', error: failure(v) ? v : FALLBACK });
-      runtime.refreshPool();
-    } catch { if (!controller.signal.aborted) setTerms({ kind: 'error', error: FALLBACK }); }
+      runtime.schedulePoolRefresh();
+    } catch { if (!controller.signal.aborted && isCurrentController(controller)) setTerms({ kind: 'error', error: FALLBACK }); }
     finally { clearControllerIfCurrent(controller); }
   }
   useEffect(() => { seed.current = text => { void runLookup(text); }; });
@@ -158,9 +170,18 @@ export function QuickTermLookup({ quick, embedded = false, persisted, onPersiste
   }
   function change(value: string) {
     setQuery(value);
-    setTerms({ kind: 'idle' });
     if (!value.trim()) {
       setActiveController(null);
+      setTerms({ kind: 'idle' });
+    } else {
+      const currentTerms = persistedRef.current.terms;
+      if (currentTerms.kind === 'success') {
+        if (!currentTerms.stale) {
+          setTerms({ kind: 'success', data: currentTerms.data, stale: true });
+        }
+      } else if (currentTerms.kind === 'error') {
+        setTerms({ kind: 'idle' });
+      }
     }
     // The URL q stands for the submitted lookup whose results this edit just cleared; drop it so no link or refresh can
     // resurrect it. The next submit sets a fresh q.
@@ -204,13 +225,17 @@ function TermsView({ state, quick, onUseQuery, onInsert }: { state: State; quick
   }
 
   if (state.kind === 'idle') return <p className="lookup-empty">{m.terms.emptyBody}</p>;
-  if (state.kind === 'loading') return <p className="lookup-empty" role="status">{m.terms.loading}</p>;
+  if (state.kind === 'loading' && !state.previous) return <p className="lookup-empty" role="status">{m.terms.loading}</p>;
   if (state.kind === 'error') return <FailureView value={state.error} />;
-  if (!state.data.matches.length) return <div className="lookup-empty"><p>{m.terms.noneFound}</p>{quick && <button className="text-button" type="button" onClick={onUseQuery}>{m.terms.noneAction}</button>}</div>;
+  const data = state.kind === 'loading' ? state.previous! : state.data;
+  const stale = state.kind === 'loading' || Boolean(state.stale);
+  if (!data.matches.length) {
+    return <div className={`lookup-empty${stale ? ' terms-results-stale' : ''}`} data-stale={stale ? 'true' : undefined}><p>{m.terms.noneFound}</p>{quick && <button className="text-button" type="button" onClick={onUseQuery}>{m.terms.noneAction}</button>}</div>;
+  }
   const chip = (key: string) => `chip-button ${copiedKey === key ? 'chip-copied' : ''}`;
-  return <div className="terms-results" aria-live="polite">
-    <p className="result-summary">{fill(m.terms.matchesFound, { n: state.data.matches.length })}</p>
-    {state.data.matches.map((match, i) => <article className="term-result" key={i}>
+  return <div className={`terms-results${stale ? ' terms-results-stale' : ''}`} data-stale={stale ? 'true' : undefined} aria-live="polite">
+    <p className="result-summary">{fill(m.terms.matchesFound, { n: data.matches.length })}</p>
+    {data.matches.map((match, i) => <article className="term-result" key={i}>
       <div className="term-pair"><strong>{match.zh}</strong><span>{match.en}</span></div>
       <dl><div><dt>{m.terms.category}</dt><dd>{categoryLabel(lang, match.category)}</dd></div><div><dt>{m.terms.matchReason}</dt><dd>{reasonLabel(lang, match.reason)}</dd></div><div><dt>{m.terms.matchScore}</dt><dd>{match.score}</dd></div></dl>
       <div className="term-actions">
@@ -220,6 +245,6 @@ function TermsView({ state, quick, onUseQuery, onInsert }: { state: State; quick
         {quick && <button type="button" className="chip-button" onClick={() => onInsert(match.zh)}>{m.terms.useInTranslation}</button>}
       </div>
     </article>)}
-    <RequestId value={state.data.request_id} />
+    <RequestId value={data.request_id} />
   </div>;
 }

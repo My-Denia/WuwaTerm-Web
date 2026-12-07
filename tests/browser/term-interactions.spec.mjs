@@ -185,11 +185,12 @@ test('editing a submitted nonempty query drops q so return cannot rerun the stal
   await expect(page).toHaveURL(/\/\?q=%E4%BB%8A%E6%B1%90/);
   await expect(page.locator('.terms-results .term-result').first()).toContainText('Jinhsi');
 
-  // Editing to a different nonempty query invalidates the submitted lookup:
-  // q leaves the URL and the cleared results cannot be resurrected by navigation.
+  // Editing to a different nonempty query marks the previous results stale without flashing
+  // back to idle, while dropping q from the URL so navigation cannot resurrect it.
   await page.locator('#term-query').fill('声骸');
   await expect(page).toHaveURL(/^http:\/\/[^/?]+(?:\/?)$/);
-  await expect(page.locator('.terms-results')).toHaveCount(0);
+  await expect(page.locator('.terms-results')).toHaveAttribute('data-stale', 'true');
+  await expect(page.locator('.terms-results .term-result').first()).toContainText('Jinhsi');
 
   // Internal links stop carrying the stale query
   await expect(page.locator('.runtime-drawer a[href^="/limits"]')).toHaveAttribute('href', '/limits');
@@ -202,6 +203,49 @@ test('editing a submitted nonempty query drops q so return cannot rerun the stal
   await expect(page.locator('#term-query')).toHaveValue('');
   await expect(page.locator('.terms-results')).toHaveCount(0);
   expect(requests.terms).toBe(1);
+});
+
+test('tweaking a term query keeps stale results through loading until new results arrive or input empties', async ({ page }) => {
+  let release;
+  let call = 0;
+  await open(page);
+  await page.route('**/api/terms*', async route => {
+    call += 1;
+    if (call === 1) {
+      return route.fulfill({ json: { request_id: 'req-t1', matches: DEFAULT_MATCHES } });
+    }
+    await new Promise(resolve => { release = resolve; });
+    return route.fulfill({
+      json: {
+        request_id: 'req-t2',
+        matches: [{ zh: '声骸', en: 'Echo', category: 'item', reason: 'exact', score: 100 }],
+      },
+    });
+  });
+
+  await page.locator('#term-query').fill('今汐');
+  await page.locator('.term-lookup').getByRole('button', { name: '查术语', exact: true }).click();
+  await expect(page.locator('.terms-results .term-result').first()).toContainText('Jinhsi');
+  await expect(page.locator('.terms-results')).not.toHaveAttribute('data-stale', 'true');
+
+  // Tweaking the query keeps the prior results visible in a stale state.
+  await page.locator('#term-query').fill('声骸');
+  await expect(page.locator('.terms-results')).toHaveAttribute('data-stale', 'true');
+  await expect(page.locator('.terms-results .term-result').first()).toContainText('Jinhsi');
+
+  // Submitting keeps the prior results visible (stale) while loading instead of flashing to empty.
+  await page.locator('.term-lookup').getByRole('button', { name: '查术语', exact: true }).click();
+  await expect(page.locator('.terms-results')).toHaveAttribute('data-stale', 'true');
+  await expect(page.locator('.terms-results .term-result').first()).toContainText('Jinhsi');
+  await expect.poll(() => typeof release === 'function').toBe(true);
+
+  release();
+  await expect(page.locator('.terms-results .term-result').first()).toContainText('Echo');
+  await expect(page.locator('.terms-results')).not.toHaveAttribute('data-stale', 'true');
+
+  // Emptying the input clears back to idle.
+  await page.locator('#term-query').fill('   ');
+  await expect(page.locator('.terms-results')).toHaveCount(0);
 });
 
 test('clear draft in review workbench empties manuscript and undo restores it', async ({ page }) => {
