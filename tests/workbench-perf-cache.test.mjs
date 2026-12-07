@@ -127,7 +127,7 @@ test('schedulePoolRefresh coalesces rapid post-lookup refreshes and yields to im
     assert.equal(poolCalls, 3);
     assert.equal(store.getSnapshot().pool.data.terms.remaining, 96);
   } finally {
-    store.dispose();
+    store.cancelScheduledPoolRefresh();
   }
 
   const off = new RuntimeStore({
@@ -138,7 +138,7 @@ test('schedulePoolRefresh coalesces rapid post-lookup refreshes and yields to im
   off.schedulePoolRefresh();
   await new Promise(resolve => setTimeout(resolve, 30));
   assert.equal(off.getSnapshot().pool.kind, 'off');
-  off.dispose();
+  off.cancelScheduledPoolRefresh();
 });
 
 test('proxyTermsRequest caches validated 200 responses with 60s TTL, revision invalidation, and 256-entry bound', async () => {

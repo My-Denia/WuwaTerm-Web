@@ -180,10 +180,7 @@ export class RuntimeStore {
 
   /** Read the pool again; a newer read replaces one still in flight. The last good snapshot stays visible meanwhile. */
   refreshPool(): void {
-    if (this.poolRefreshTimer !== null) {
-      clearTimeout(this.poolRefreshTimer);
-      this.poolRefreshTimer = null;
-    }
+    this.cancelScheduledPoolRefresh();
     if (!this.poolEnabled) return;
     this.poolAbort?.abort();
     const abort = new AbortController();
@@ -219,14 +216,12 @@ export class RuntimeStore {
     }, this.poolRefreshCoalesceMs);
   }
 
-  /** Cancel any scheduled pool refresh timer or in-flight pool request. */
-  dispose(): void {
+  /** Cancel any pending coalesced pool refresh timer (safe across React StrictMode double-mount). */
+  cancelScheduledPoolRefresh(): void {
     if (this.poolRefreshTimer !== null) {
       clearTimeout(this.poolRefreshTimer);
       this.poolRefreshTimer = null;
     }
-    this.poolAbort?.abort();
-    this.poolAbort = null;
   }
 
   /**

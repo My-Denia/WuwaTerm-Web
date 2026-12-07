@@ -84,14 +84,14 @@ function splitOversizedAlignmentUnit(
   }
 }
 
+const unitCache = new WeakMap<Draft, readonly StructureUnit[]>();
+
 /**
  * Layer 1 units of a draft. When complete explicit alignments exist (> 1 entry, no uncovered gaps), each alignment is
  * projected independently: alignments within Core's per-side limit stay separate (so short TM-reused segments are never
  * merged and keep per-segment keys/findings), while any alignment exceeding STRUCTURE_LIMITS.side is split in isolation
  * via pairSegments so oversized paragraphs keep bounded checkable sub-units without swallowing neighboring alignments.
  */
-const unitCache = new WeakMap<Draft, readonly StructureUnit[]>();
-
 function computeStructureUnits(draft: Draft): StructureUnit[] {
   const alignments = draft.alignments;
   if (alignments && alignments.length > 1) {
