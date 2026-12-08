@@ -21,7 +21,7 @@ endpoint cannot serve the private workbench; access remains closed.
 
 The status endpoint first shipped in Core v0.7.0; Core v0.6.1 and earlier do not
 include it. The current stable Core release,
-[v0.17.0](https://github.com/My-Denia/WuwaTerm/releases/tag/v0.17.0), serves it.
+[v0.20.0](https://github.com/My-Denia/WuwaTerm/releases/tag/v0.20.0), serves it.
 Install that release or a later stable one with the Core repository's API setup
 instructions.
 
