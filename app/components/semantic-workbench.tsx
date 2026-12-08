@@ -936,7 +936,7 @@ function IssueCard({ doc, snapshot, lang, pool, s, m, row, source, target, direc
         <p className="review-excerpt"><strong>{choice === 'alternative' && alternative ? s.alternative : s.suggestion}</strong> {placed.live.suggestion_span ? <><del>{placed.live.suggestion_span.text}</del> → </> : null}<ins>{replacement}</ins></p>
         {s.termEffects[effect] && <p className="term-effect">{s.termEffects[effect]}</p>}
         {!handled && !placed.stale && suggestionLive && placed.live.suggestion_span && row.segment !== null && (
-          <RepairPreviewBox doc={doc} snapshot={snapshot} lang={lang} pool={pool} segmentIndex={row.segment} targetSpan={placed.live.suggestion_span} replacement={replacement} />
+          <RepairPreviewBox key={`${placed.id}:${choice}`} doc={doc} snapshot={snapshot} lang={lang} pool={pool} segmentIndex={row.segment} targetSpan={placed.live.suggestion_span} replacement={replacement} />
         )}
       </div> : <p className="semantic-withheld">{s.noSuggestion}</p>}
     {editing && range && <div className="semantic-adjust">
@@ -945,7 +945,7 @@ function IssueCard({ doc, snapshot, lang, pool, s, m, row, source, target, direc
       <textarea id={`adjust-${placed.id}`} rows={3} value={editing.text} onChange={e => setAdjusting({ placedId: placed.id, text: e.target.value })} />
       <p className="review-excerpt">{s.adjustPreview}：<del>{range.text}</del> → <ins>{editing.text}</ins></p>
       {row.segment !== null && editing.text.trim() && editing.text !== range.text && (
-        <RepairPreviewBox doc={doc} snapshot={snapshot} lang={lang} pool={pool} segmentIndex={row.segment} targetSpan={range} replacement={editing.text} onApplied={() => setAdjusting(null)} />
+        <RepairPreviewBox key={`${placed.id}:adjust`} doc={doc} snapshot={snapshot} lang={lang} pool={pool} segmentIndex={row.segment} targetSpan={range} replacement={editing.text} onApplied={() => setAdjusting(null)} />
       )}
       <div className="actions">
         <button type="button" className="primary-button" disabled={!editing.text.trim() || editing.text === range.text} onClick={() => decide('adjusted', editing.text)}>{s.adjustApply}</button>

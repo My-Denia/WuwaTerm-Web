@@ -2015,22 +2015,6 @@ export function prioritizeTargetedSegments(
   return { flagged, checked, unchecked };
 }
 
-/** Reorder a planned segment index list so flagged segments run first in `(priority, index)` order. */
-export function prioritizedTermOrder(
-  order: readonly SegmentIndex[],
-  flagged: readonly Pick<TargetedSegmentFlag, 'index' | 'priority'>[],
-): SegmentIndex[] {
-  if (!flagged.length || order.length <= 1) return [...order];
-  const allowed = new Set<number>(order);
-  const first = [...flagged]
-    .filter(item => allowed.has(item.index))
-    .sort((a, b) => a.priority - b.priority || a.index - b.index)
-    .map(item => item.index);
-  if (!first.length) return [...order];
-  const seen = new Set<number>(first);
-  return [...first, ...order.filter(index => !seen.has(index))];
-}
-
 /** Narrow a planned segment index list to only the flagged segments, ordered by `(priority, index)`. */
 export function focusedTermOrder(
   order: readonly SegmentIndex[],

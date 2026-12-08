@@ -8,7 +8,6 @@ import {
   hasTargetedRepairCapability,
   hasTargetedReviewCapability,
   prioritizeTargetedSegments,
-  prioritizedTermOrder,
   summarizeRepairPreview,
   targetedReviewPlan,
 } from '../lib/long-review.ts';
@@ -236,10 +235,7 @@ test('targeted review degrades cleanly without capability and prioritizes flagge
   assert.equal(checked, 3);
   assert.equal(unchecked, 0);
   assert.deepEqual(flagged.map(f => f.index), [1, 2]);
-  assert.deepEqual(prioritizedTermOrder([0, 1, 2], flagged), [1, 2, 0]);
   assert.deepEqual(focusedTermOrder([0, 1, 2], flagged), [1, 2]);
-  // Without flags (e.g., degraded legacy backend), original review order is untouched.
-  assert.deepEqual(prioritizedTermOrder([0, 1, 2], []), [0, 1, 2]);
 });
 
 test('repair preview enforces safe_to_apply gate and unchanged target buffer before explicit user confirmation', async () => {

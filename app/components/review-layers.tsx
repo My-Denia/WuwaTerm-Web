@@ -3,7 +3,7 @@
 // Layer 1 (deterministic structure checks) and layer 3 (reserved style suggestions) of the layered review. Layer 2 is the semantic
 // track in semantic-workbench.tsx. Nothing here is saved: the structure results live in the controller's session state, and the
 // layer 3 switch is component state only (no browser storage).
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   canApplyRepairPreview,
   focusedTermOrder,
@@ -233,12 +233,20 @@ export function RepairPreviewBox({ doc, snapshot, lang, pool, segmentIndex, targ
   replacement: string;
   onApplied?: () => void;
 }) {
-  const [loading, setLoading] = useState(false);
+  const targetKey = `${segmentIndex}:${targetSpan.start}:${targetSpan.end}:${targetSpan.text}:${replacement}`;
+  const [loadingKey, setLoadingKey] = useState<string | null>(null);
   const [preview, setPreview] = useState<RepairPreviewResult | null>(null);
-  const [error, setError] = useState<{ reason: string; requestId?: string } | null>(null);
+  const [error, setError] = useState<{ key: string; reason: string; requestId?: string } | null>(null);
+  const reqGenRef = useRef(0);
+  useEffect(() => {
+    reqGenRef.current += 1;
+    return () => { reqGenRef.current += 1; };
+  }, [targetKey]);
   const enabled = hasTargetedRepairCapability(snapshot.capabilities);
   if (!enabled) return null;
 
+  const loading = loadingKey === targetKey;
+  const activeError = error?.key === targetKey ? error : null;
   const l = semanticMsg(lang).layers;
   const sm = semanticMsg(lang);
   const m = msg(lang);
@@ -257,13 +265,16 @@ export function RepairPreviewBox({ doc, snapshot, lang, pool, segmentIndex, targ
   const canConfirm = activePreview !== null && canApplyRepairPreview(activePreview, currentCore);
 
   async function runPreview() {
-    setLoading(true);
+    const gen = ++reqGenRef.current;
+    const key = targetKey;
+    setLoadingKey(key);
     setError(null);
     const out = await doc.previewTargetedRepair({ segmentIndex, targetSpan, replacement });
-    setLoading(false);
+    if (reqGenRef.current !== gen) return;
+    setLoadingKey(null);
     if (!out.ok) {
       setPreview(null);
-      setError({ reason: out.reason, ...(out.requestId ? { requestId: out.requestId } : {}) });
+      setError({ key, reason: out.reason, ...(out.requestId ? { requestId: out.requestId } : {}) });
       return;
     }
     setPreview(out.preview);
@@ -279,11 +290,11 @@ export function RepairPreviewBox({ doc, snapshot, lang, pool, segmentIndex, targ
     }
   }
 
-  const errorText = error
-    ? ((m.rMsg as Record<string, string>)[error.reason] ?? (m.tMsg as Record<string, string>)[error.reason] ?? m.rMsg.fallback)
+  const errorText = activeError
+    ? ((m.rMsg as Record<string, string>)[activeError.reason] ?? (m.tMsg as Record<string, string>)[activeError.reason] ?? m.rMsg.fallback)
     : '';
-  const errorDetails = error
-    ? failureDetails(lang, { kind: 'review', reason: error.reason, requestId: error.requestId })
+  const errorDetails = activeError
+    ? failureDetails(lang, { kind: 'review', reason: activeError.reason, requestId: activeError.requestId })
     : [];
   const termEffectText = activePreview
     ? (activePreview.termEffect === 'none'
@@ -300,7 +311,7 @@ export function RepairPreviewBox({ doc, snapshot, lang, pool, segmentIndex, targ
         <button type="button" className="text-button" onClick={() => { setPreview(null); setError(null); }}>{l.rpClose}</button>
       )}
     </div>
-    {error && <p className="review-stale" role="status">{fill(l.rpFailed, { reason: errorText })}{errorDetails.length ? ` ${errorDetails.join(' ')}` : ''}</p>}
+    {activeError && <p className="review-stale" role="status">{fill(l.rpFailed, { reason: errorText })}{errorDetails.length ? ` ${errorDetails.join(' ')}` : ''}</p>}
     {stalePreview && <p className="track-note" role="status">{l.rpStale}</p>}
     {activePreview && (
       <div
