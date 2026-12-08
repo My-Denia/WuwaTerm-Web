@@ -24,8 +24,7 @@ const REASON_LABELS: Record<string, Record<UiLanguage, string>> = {
   'pinyin-prefix': { zh: '拼音前缀', en: 'Pinyin prefix' },
   'pinyin-substring': { zh: '拼音包含', en: 'Pinyin substring' },
   fuzzy: { zh: '模糊', en: 'Fuzzy' },
-  // Kept for the desktop client's vocabulary, which still renders it as a dash
-  // (src/wuwaterm_client/ui/terms_view.py); no current service path emits it.
+  // Kept for the desktop client's vocabulary (src/wuwaterm_client/strings.py and ui/terms_view.py still map it to "低相关"); no current service path emits it.
   'low-score': { zh: '低相关', en: 'Low relevance' },
 };
 

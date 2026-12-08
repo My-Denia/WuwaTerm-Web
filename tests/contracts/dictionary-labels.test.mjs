@@ -46,8 +46,8 @@ test('category map equals the service keys and the desktop Chinese copy', () => 
 });
 
 // Every desktop reason constant mapped to the key the service sends. `low-score` has no
-// producer any more, but the desktop client still renders it as a dash
-// (src/wuwaterm_client/ui/terms_view.py), so both label tables keep the word.
+// producer any more, but the desktop client still maps it in strings.py and ui/terms_view.py
+// (`_REASON_LABELS`), so both label tables keep the word.
 const DESKTOP_REASONS = {
   EXACT: 'exact',
   PINYIN_FULL: 'pinyin',
