@@ -105,7 +105,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
   web:
-    if: always() && github.event_name != 'schedule'
+    if: ${{ !cancelled() && github.event_name != 'schedule' }}
     needs: [checks, browser]
     runs-on: ubuntu-latest
     timeout-minutes: 5
