@@ -1,7 +1,12 @@
 // Long-manuscript term actions, semantic decisions, manual paragraph splitting,
 // and Layer 1 structure checks for WorkbenchController. Zero React imports.
 import {
+  buildRepairPreviewRequest,
+  canApplyRepairPreview,
   chooseTerm,
+  emptyTargetedReview,
+  hasTargetedRepairCapability,
+  hasTargetedReviewCapability,
   reconfirmChoice,
   removeChoice,
   removeHistoryEntry,
@@ -12,6 +17,11 @@ import {
   setCurrent,
   setFinished,
   spliceTargetSpan,
+  summarizeRepairPreview,
+  targetedReviewPlan,
+  type RepairPreviewResult,
+  type TargetedReviewReason,
+  type TargetedReviewState,
 } from './long-review.ts';
 import { insertParagraphBreak, linesToParagraphs, mergeParagraphs } from './manual-split.ts';
 import { remapForSplice } from './manuscript.js';
@@ -19,11 +29,16 @@ import { makeSemanticDecision } from './semantic-decisions.js';
 import { applySemanticSuggestion } from './semantic-review.js';
 import { isHandled, issueStatus, occurrenceKey, removeDecision, upsertDecision } from './semantic-state.js';
 import { CAPABILITY_STRUCTURE_CHECK, validStructureCheckResponse } from './structure-check.js';
+import {
+  validTargetedRepairResponse,
+  validTargetedReviewResponse,
+  verifyTargetedRepairIdentity,
+} from './targeted-review.js';
 import { emptyStructure, structurePlan, type StructureFinding, type StructureState } from './structure-layer.ts';
 import { scalarOffset } from './workbench-model.ts';
 import type {
   Decision, Draft, ParagraphCut, Region, SemanticDecisionCommand, SemanticDecisionResult,
-  SemanticState, TermCandidateRef, TermFindingRef, TermOccurrenceAction,
+  SemanticState, Span, TermCandidateRef, TermFindingRef, TermOccurrenceAction,
 } from './workbench-model.ts';
 import { chars, slice, sliceEquals, type WorkbenchHost } from './workbench-store.ts';
 import { runFailure } from './workbench-transport.ts';
@@ -73,6 +88,151 @@ export async function runStructureChecks(host: WorkbenchHost): Promise<void> {
   } finally {
     if (host.rt.structureAbort === abort) host.rt.structureAbort = null;
   }
+}
+
+export async function runTargetedReview(host: WorkbenchHost): Promise<void> {
+  const state = host.getState();
+  if (!hasTargetedReviewCapability(state.capabilities) || state.targetedReview.phase === 'running') return;
+  const { items, batches, skipped } = targetedReviewPlan(state.draft);
+  if (!batches.length) {
+    host.setState({ targetedReview: { ...emptyTargetedReview(), phase: 'done', skipped: skipped.length } });
+    return;
+  }
+  host.rt.targetedAbort?.abort();
+  const abort = new AbortController();
+  host.rt.targetedAbort = abort;
+  const epoch = host.rt.documentEpoch;
+  const live = () => !host.rt.disposed && !abort.signal.aborted && host.rt.documentEpoch === epoch && host.rt.targetedAbort === abort;
+  const keyOf = new Map(items.map(item => [item.id, item.key]));
+  const results: TargetedReviewState['results'] = {};
+  const checkedKeys: TargetedReviewState['checkedKeys'] = {};
+  host.setState({ targetedReview: { ...state.targetedReview, phase: 'running', error: null } });
+  try {
+    for (const batch of batches) {
+      const { response, value } = await host.post('/api/reviews/targets', batch, { signal: abort.signal, allowInvalidJson: true });
+      if (!live()) return;
+      host.onPoolRefresh();
+      const body = value && typeof value === 'object' ? value as Record<string, unknown> : null;
+      if (!response.ok) {
+        const failure = runFailure(response, body);
+        host.setState({
+          targetedReview: {
+            phase: 'failed',
+            results,
+            checkedKeys,
+            skipped: skipped.length,
+            error: { reason: failure.code, ...(failure.requestId ? { requestId: failure.requestId } : {}) },
+          },
+        });
+        return;
+      }
+      if (!validTargetedReviewResponse(body, batch)) {
+        host.setState({
+          targetedReview: {
+            phase: 'failed',
+            results,
+            checkedKeys,
+            skipped: skipped.length,
+            error: { reason: 'responseInvalid' },
+          },
+        });
+        return;
+      }
+      for (const segment of batch.segments) {
+        const key = keyOf.get(segment.segment_id);
+        if (key) checkedKeys[key] = true;
+      }
+      const answer = body as { targets: { segment_id: string | null; priority: number; reasons: TargetedReviewReason[] }[] };
+      for (const target of answer.targets) {
+        if (!target.segment_id) continue;
+        const key = keyOf.get(target.segment_id);
+        if (key) results[key] = { priority: target.priority, reasons: [...target.reasons] };
+      }
+    }
+    host.setState({ targetedReview: { phase: 'done', results, checkedKeys, skipped: skipped.length, error: null } });
+  } catch {
+    if (live()) {
+      host.setState({
+        targetedReview: {
+          phase: 'failed',
+          results,
+          checkedKeys,
+          skipped: skipped.length,
+          error: { reason: 'requestFailed' },
+        },
+      });
+    }
+  } finally {
+    if (host.rt.targetedAbort === abort) host.rt.targetedAbort = null;
+  }
+}
+
+export async function previewTargetedRepair(
+  host: WorkbenchHost,
+  input: { segmentIndex: number; targetSpan: Span; replacement: string },
+): Promise<{ ok: true; preview: RepairPreviewResult } | { ok: false; reason: string; requestId?: string }> {
+  const state = host.getState();
+  if (!hasTargetedRepairCapability(state.capabilities)) {
+    return { ok: false, reason: 'targeted_repair_unavailable' };
+  }
+  const built = buildRepairPreviewRequest(state.draft, input.segmentIndex, input.targetSpan, input.replacement);
+  if (!built.ok) {
+    return { ok: false, reason: built.error };
+  }
+  const epoch = host.rt.documentEpoch;
+  try {
+    const { response, value } = await host.post('/api/reviews/repair-preview', built.request, { allowInvalidJson: true });
+    if (host.rt.disposed || host.rt.documentEpoch !== epoch) {
+      return { ok: false, reason: 'stale' };
+    }
+    host.onPoolRefresh();
+    const body = value && typeof value === 'object' ? value as Record<string, unknown> : null;
+    if (!response.ok) {
+      const failure = runFailure(response, body);
+      return { ok: false, reason: failure.code, ...(failure.requestId ? { requestId: failure.requestId } : {}) };
+    }
+    if (!validTargetedRepairResponse(body, built.request)
+      || !await verifyTargetedRepairIdentity(body as { target_revision_before: string; target_revision_after: string; repaired_target: string }, built.request)) {
+      return { ok: false, reason: 'responseInvalid' };
+    }
+    if (host.rt.disposed || host.rt.documentEpoch !== epoch) {
+      return { ok: false, reason: 'stale' };
+    }
+    return {
+      ok: true,
+      preview: summarizeRepairPreview(
+        body as {
+          request_id: string;
+          repaired_target: string;
+          target_revision_before: string;
+          target_revision_after: string;
+          term_effect: string;
+          structure_delta: { resolved_rules: string[]; introduced_rules: string[] };
+          attribution_cleared: boolean;
+          safe_to_apply: boolean;
+        },
+        {
+          segmentIndex: built.segmentIndex,
+          targetCoreBefore: built.targetCoreBefore,
+          targetSpan: input.targetSpan,
+          replacement: input.replacement,
+        },
+      ),
+    };
+  } catch {
+    return { ok: false, reason: 'requestFailed' };
+  }
+}
+
+export function applyPreviewedRepair(
+  host: WorkbenchHost,
+  preview: RepairPreviewResult,
+): { applied: boolean; error?: string } {
+  const currentCore = segmentTargetCore(host, preview.segmentIndex);
+  if (!canApplyRepairPreview(preview, currentCore)) {
+    return { applied: false, error: preview.safeToApply ? 'core_mismatch' : 'unsafe_repair' };
+  }
+  return reviseSegmentText(host, preview.segmentIndex, preview.targetCoreBefore, preview.repairedTarget);
 }
 
 export async function applySemanticDecision(host: WorkbenchHost, command: SemanticDecisionCommand): Promise<SemanticDecisionResult> {

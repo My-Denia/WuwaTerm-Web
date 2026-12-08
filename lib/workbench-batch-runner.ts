@@ -334,11 +334,14 @@ export function startSemanticRun(host: WorkbenchHost, only?: PairView[], lang?: 
   startBatch(host, 'semantic', list.map(v => ({ key: v.itemKey, index: v.pair.index })));
 }
 
-export function startTermRun(host: WorkbenchHost): void {
+export function startTermRun(host: WorkbenchHost, onlyIndices?: readonly number[]): void {
   const { draft, semantic } = host.getState();
   const ctx: LongCtx = host.longCtx();
   const { items } = segmentInputs(draft);
   const plan = termPlan(semantic.long, ctx);
-  if (!plan.order.length) return;
-  startBatch(host, 'term', plan.order.map((i: number) => ({ key: termSegmentKey(i, items[i]), index: i })));
+  const order = onlyIndices
+    ? onlyIndices.filter(i => plan.order.includes(i as never) && items[i]?.pair.status === 'ready')
+    : plan.order;
+  if (!order.length) return;
+  startBatch(host, 'term', order.map((i: number) => ({ key: termSegmentKey(i, items[i]), index: i })));
 }

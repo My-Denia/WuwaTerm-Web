@@ -15,7 +15,7 @@ import { KnowledgeLookup, type KnowledgeLookupPersisted, type KnowledgeLookupReq
 import { MyMemory, type ApplySuggestionOutcome, type TmDictionaryStatusView, type TmPersistenceAdapter } from '../my-memory';
 import { MyTerms, type MyTermsPersisted, type TermbaseDraftSeed, type TermbaseExternalFeedback } from '../my-terms';
 import { QuickTermLookup, type QuickTermLookupPersisted, type QuickTermLookupRequestManager } from '../quick-term-lookup';
-import { StructureLayer, StyleLayer } from '../review-layers';
+import { StructureLayer, StyleLayer, TargetedReviewLayer } from '../review-layers';
 import { SemanticWorkbench } from '../semantic-workbench';
 
 export type SharedToolsProps = {
@@ -253,6 +253,7 @@ export function WorkspaceInspector({
         <button type="button" className="secondary-button" data-layer="3" data-on={styleOn ? 'true' : 'false'} onClick={() => scrollTo('#layer3-title')}>{styleOn ? sm.layers.ovL3On : sm.layers.ovL3Off}</button>
       </div>}
       <StructureLayer doc={doc} snapshot={snapshot} lang={lang} pool={pool} locate={onJumpTo} />
+      <TargetedReviewLayer doc={doc} snapshot={snapshot} lang={lang} pool={pool} locate={onJumpTo} />
       <SemanticWorkbench
         doc={doc}
         snapshot={snapshot}

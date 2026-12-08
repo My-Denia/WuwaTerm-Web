@@ -2,7 +2,7 @@
 // Orchestrates state store, document ops, long-manuscript ops, serial batch runner,
 // incremental TM translation, and workfile I/O via orthogonal submodules.
 import type { EditRangeHint } from './editor-coords.ts';
-import { isLong, sessionReviewFeatures } from './long-review.ts';
+import { emptyTargetedReview, isLong, sessionReviewFeatures, type RepairPreviewResult } from './long-review.ts';
 import { initialRun } from './semantic-run.js';
 import { emptySemantic, mapSemanticEdit, reconcileState, semanticSegmentViews } from './semantic-state.js';
 import { emptyStructure } from './structure-layer.ts';
@@ -50,16 +50,19 @@ import {
   undoStep,
 } from './workbench-document-ops.ts';
 import {
+  applyPreviewedRepair as longApplyPreviewedRepair,
   applySemanticDecision as longApplySemanticDecision,
   applyTermOccurrenceAction as longApplyTermOccurrenceAction,
   canUndoSemanticDecision as longCanUndoSemanticDecision,
   chooseLong as longChooseLong,
   convertLinesToParagraphs as longConvertLinesToParagraphs,
   mergeParagraphsAt as longMergeParagraphsAt,
+  previewTargetedRepair as longPreviewTargetedRepair,
   removeTermHistoryEntry as longRemoveTermHistoryEntry,
   restoreTermHistoryEntry as longRestoreTermHistoryEntry,
   reviseSegmentText as longReviseSegmentText,
   runStructureChecks as longRunStructureChecks,
+  runTargetedReview as longRunTargetedReview,
   segmentTargetCore as longSegmentTargetCore,
   selectLongSegment as longSelectLongSegment,
   splitParagraphs as longSplitParagraphs,
@@ -187,6 +190,7 @@ export class WorkbenchController {
       capabilitiesAbort: null,
       capabilitiesPromise: null,
       structureAbort: null,
+      targetedAbort: null,
       tmPrepareAbort: null,
       tmPrepareGeneration: 0,
       runGeneration: 0,
@@ -234,6 +238,7 @@ export class WorkbenchController {
       lastTranslation: null,
       redoCount: 0,
       structure: emptyStructure(),
+      targetedReview: emptyTargetedReview(),
       tmReceipt: null,
       tmPreparing: false,
       retrievalMode: 'auto',
@@ -315,6 +320,8 @@ export class WorkbenchController {
     this.rt.capabilitiesPromise = null;
     this.rt.structureAbort?.abort();
     this.rt.structureAbort = null;
+    this.rt.targetedAbort?.abort();
+    this.rt.targetedAbort = null;
     this.rt.tmPrepareAbort?.abort();
     this.rt.tmPrepareAbort = null;
     this.rt.tmPrepareGeneration += 1;
@@ -422,6 +429,7 @@ export class WorkbenchController {
       resetSignal: this.state.resetSignal + 1,
       lastSemanticAction: null,
       structure: emptyStructure(),
+      targetedReview: emptyTargetedReview(),
       tmReceipt: null,
       tmPreparing: false,
       documentPromptReference: null,
@@ -429,6 +437,8 @@ export class WorkbenchController {
     });
     this.rt.structureAbort?.abort();
     this.rt.structureAbort = null;
+    this.rt.targetedAbort?.abort();
+    this.rt.targetedAbort = null;
   }
 
   private pushUndo(): { history: UndoEntry[]; serial: number } {
@@ -576,6 +586,13 @@ export class WorkbenchController {
   setTmEntries(entries: readonly TmEntry[]): void { this.tmEntries = entries; }
   reviewFeatures(): string[] | null { return sessionReviewFeatures(this.state.capabilities); }
   runStructureChecks(): Promise<void> { return longRunStructureChecks(this.host); }
+  runTargetedReview(): Promise<void> { return longRunTargetedReview(this.host); }
+  previewTargetedRepair(input: { segmentIndex: number; targetSpan: Span; replacement: string }): Promise<{ ok: true; preview: RepairPreviewResult } | { ok: false; reason: string; requestId?: string }> {
+    return longPreviewTargetedRepair(this.host, input);
+  }
+  applyPreviewedRepair(preview: RepairPreviewResult): { applied: boolean; error?: string } {
+    return longApplyPreviewedRepair(this.host, preview);
+  }
 
   setWorkspaceMode(mode: WorkspaceMode): boolean {
     if (mode === this.state.workspaceMode) return true;
@@ -710,7 +727,7 @@ export class WorkbenchController {
     return tmHasResumableTranslate(this.host, d, semanticState, basis);
   }
   startSemanticRun(only?: PairView[], lang?: UiLanguage): void { runStartSemantic(this.host, only, lang); }
-  startTermRun(): void { runStartTerm(this.host); }
+  startTermRun(onlyIndices?: readonly number[]): void { runStartTerm(this.host, onlyIndices); }
   startTranslateRun(): Promise<void> { return tmStartTranslateRun(this.host); }
   translatePair(viewOrIndex: PairView | number): Promise<void> { return tmTranslatePair(this.host, viewOrIndex); }
 }

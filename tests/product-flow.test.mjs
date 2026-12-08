@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { fixtureEnvironment } from './helpers/pool-fixture.mjs';
 
-const MODULES = ['tests/helpers/runtime-worker.mjs', 'tests/helpers/synthetic-upstream.mjs', 'lib/wuwaterm-proxy.js', 'lib/shared-pool.js', 'lib/manuscript.js', 'lib/review-report.js', 'lib/semantic-review.js', 'lib/structure-check.js', 'lib/knowledge-query.js']
+const MODULES = ['tests/helpers/runtime-worker.mjs', 'tests/helpers/synthetic-upstream.mjs', 'lib/wuwaterm-proxy.js', 'lib/shared-pool.js', 'lib/manuscript.js', 'lib/review-report.js', 'lib/semantic-review.js', 'lib/structure-check.js', 'lib/targeted-review.js', 'lib/knowledge-query.js']
   .map(path => ({ type: 'ESModule', path: fileURLToPath(new URL('../' + path, import.meta.url)) }));
 
 async function boot() {
@@ -24,10 +24,15 @@ async function boot() {
     bindings,
   };
   const mf = new Miniflare(convertV4MiniflareOptions({ workers: [{ ...workerOptions, name: 'site' }], cf: false }));
-  const db = await mf.getD1Database('DB', 'site');
-  await db.prepare(readFileSync(new URL('../drizzle/0000_shared_pool.sql', import.meta.url), 'utf8')).run();
-  await db.prepare(readFileSync(new URL('../drizzle/0001_review_used.sql', import.meta.url), 'utf8')).run();
-  return { mf, db };
+  try {
+    const db = await mf.getD1Database('DB', 'site');
+    await db.prepare(readFileSync(new URL('../drizzle/0000_shared_pool.sql', import.meta.url), 'utf8')).run();
+    await db.prepare(readFileSync(new URL('../drizzle/0001_review_used.sql', import.meta.url), 'utf8')).run();
+    return { mf, db };
+  } catch (error) {
+    await mf.dispose();
+    throw error;
+  }
 }
 
 test('visitor journey: pool snapshot, term lookup, translation, and review, with matching pool accounting', async () => {

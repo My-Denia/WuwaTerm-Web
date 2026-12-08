@@ -13,6 +13,7 @@ const WORKER_JS_MODULES = [
   'lib/review-report.js',
   'lib/semantic-review.js',
   'lib/structure-check.js',
+  'lib/targeted-review.js',
   'lib/wuwaterm-proxy.js',
   'lib/shared-pool.js',
 ];

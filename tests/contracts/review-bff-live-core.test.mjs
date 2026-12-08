@@ -10,7 +10,15 @@ import { compactResult } from '../../lib/long-review.ts';
 import { createNodeEnvironment } from '../../lib/runtime/node.js';
 import { structurePlan } from '../../lib/structure-layer.ts';
 import {
-  parseReviewRequest, parseStructureCheckRequest, proxyCapabilitiesRequest, proxyReviewRequest, proxyStructureCheckRequest,
+  parseReviewRequest,
+  parseStructureCheckRequest,
+  parseTargetedRepairPreviewRequest,
+  parseTargetedReviewRequest,
+  proxyCapabilitiesRequest,
+  proxyReviewRequest,
+  proxyStructureCheckRequest,
+  proxyTargetedRepairPreviewRequest,
+  proxyTargetedReviewRequest,
 } from '../../lib/wuwaterm-proxy.js';
 import { requireBackendRoot } from './backend-source.mjs';
 
@@ -357,4 +365,90 @@ test('structure-check-v1 reaches the live Core through the BFF: listed in capabi
   assert.ok(all.includes('paragraph_count_mismatch'), JSON.stringify(rules));
   const number = body.segments.flatMap((segment) => segment.findings).find((finding) => finding.rule_id === 'number_missing');
   assert.equal(number.source_span.text, '3');
+});
+
+test('targeted-review-v1 and targeted-repair-v1 reach the live Core through the BFF: prioritized targets and safe/unsafe repair previews', async () => {
+  const capabilities = await (await proxyCapabilitiesRequest({ environment })).json();
+  assert.ok(capabilities.capabilities.includes('targeted-review-v1'), JSON.stringify(capabilities));
+  assert.ok(capabilities.capabilities.includes('targeted-repair-v1'), JSON.stringify(capabilities));
+
+  const targetsPayload = {
+    targets_version: 'targeted-review-v1',
+    direction: 'en',
+    segments: [
+      { segment_id: 'clean', source: '今汐来了。', target: 'Jinhsi arrives.' },
+      { segment_id: 'missing_num', source: '获得 3 个声骸。', target: 'Obtain Echoes.' },
+    ],
+  };
+  const parsedTargets = await parseTargetedReviewRequest(new Request('https://web.example.test/api/reviews/targets', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(targetsPayload),
+  }));
+  assert.equal(parsedTargets.ok, true);
+  await pace();
+  let targetsForwarded = null;
+  const targetsRes = await proxyTargetedReviewRequest({
+    environment,
+    input: parsedTargets.input,
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith('/v1/reviews/targets')) targetsForwarded = String(url);
+      return await fetch(url, init);
+    },
+  });
+  const targetsBody = await targetsRes.json();
+  assert.equal(targetsRes.status, 200, JSON.stringify(targetsBody));
+  assert.ok(targetsForwarded, 'the BFF did not call live Core /v1/reviews/targets');
+  assert.equal(targetsBody.segments_checked, 2);
+  assert.deepEqual(targetsBody.targets.map((t) => t.segment_id), ['missing_num']);
+  assert.ok(targetsBody.targets[0].reasons.includes('structure'));
+
+  // Safe repair preview: restores the missing number without touching official terms.
+  const safeRepairPayload = {
+    repair_version: 'targeted-repair-v1',
+    segment_id: 'missing_num',
+    source: '获得 3 个声骸。',
+    target: 'Obtain Echoes.',
+    direction: 'en',
+    edit: { target_span: { start: 7, end: 13, text: 'Echoes' }, replacement: '3 Echoes' },
+  };
+  const parsedSafe = await parseTargetedRepairPreviewRequest(new Request('https://web.example.test/api/reviews/repair-preview', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(safeRepairPayload),
+  }));
+  assert.equal(parsedSafe.ok, true);
+  await pace();
+  let repairForwarded = null;
+  const safeRes = await proxyTargetedRepairPreviewRequest({
+    environment,
+    input: parsedSafe.input,
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith('/v1/reviews/repair-preview')) repairForwarded = String(url);
+      return await fetch(url, init);
+    },
+  });
+  const safeBody = await safeRes.json();
+  assert.equal(safeRes.status, 200, JSON.stringify(safeBody));
+  assert.ok(repairForwarded, 'the BFF did not call live Core /v1/reviews/repair-preview');
+  assert.equal(safeBody.repaired_target, 'Obtain 3 Echoes.');
+  assert.equal(safeBody.safe_to_apply, true);
+  assert.ok(safeBody.structure_delta.resolved_rules.includes('number_missing'));
+  assert.deepEqual(safeBody.structure_delta.introduced_rules, []);
+
+  // Unsafe repair preview: replacing verified official term Jinhsi triggers alters_official_match and safe_to_apply=false.
+  const unsafeRepairPayload = {
+    repair_version: 'targeted-repair-v1',
+    segment_id: 'clean',
+    source: '今汐来了。',
+    target: 'Jinhsi arrives.',
+    direction: 'en',
+    edit: { target_span: { start: 0, end: 6, text: 'Jinhsi' }, replacement: 'Someone' },
+  };
+  const parsedUnsafe = await parseTargetedRepairPreviewRequest(new Request('https://web.example.test/api/reviews/repair-preview', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(unsafeRepairPayload),
+  }));
+  assert.equal(parsedUnsafe.ok, true);
+  await pace();
+  const unsafeRes = await proxyTargetedRepairPreviewRequest({ environment, input: parsedUnsafe.input });
+  const unsafeBody = await unsafeRes.json();
+  assert.equal(unsafeRes.status, 200, JSON.stringify(unsafeBody));
+  assert.equal(unsafeBody.safe_to_apply, false);
+  assert.equal(unsafeBody.term_effect, 'alters_official_match');
 });

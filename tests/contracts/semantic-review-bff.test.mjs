@@ -16,6 +16,11 @@ import {
   TRANSLATION_RETRIEVAL_MODES,
 } from '../../lib/knowledge-query.js';
 import { STRUCTURE_RULES, STRUCTURE_CHECKS, STRUCTURE_WIRE_KEYS } from '../../lib/structure-check.js';
+import {
+  REPAIR_TERM_EFFECTS,
+  TARGETED_REVIEW_REASONS,
+  TARGETED_WIRE_KEYS,
+} from '../../lib/targeted-review.js';
 import { createPool, fixtureEnvironment } from '../helpers/pool-fixture.mjs';
 import { requireBackendCheckout } from './backend-source.mjs';
 
@@ -76,13 +81,16 @@ test('the fixtures include the 56,651-byte max response and the byte-limit respo
 
 test('Web wire key sets equal Core OpenAPI schemas', { skip: !existsSync(join(root, 'docs/api/openapi.json')) && 'no OpenAPI snapshot in the pinned backend' }, () => {
   const schemas = JSON.parse(readFileSync(join(root, 'docs/api/openapi.json'), 'utf8')).components.schemas;
-  for (const [name, keys] of Object.entries({ ...SEMANTIC_WIRE_KEYS, ...STRUCTURE_WIRE_KEYS, ...KNOWLEDGE_WIRE_KEYS })) {
+  for (const [name, keys] of Object.entries({ ...SEMANTIC_WIRE_KEYS, ...STRUCTURE_WIRE_KEYS, ...KNOWLEDGE_WIRE_KEYS, ...TARGETED_WIRE_KEYS })) {
     assert.ok(schemas[name], `${name} missing from Core OpenAPI`);
     assert.deepEqual([...keys].sort(), Object.keys(schemas[name].properties).sort(), name);
   }
   // structure-check-v1: the rule ids and check names the BFF accepts are exactly the published enums.
   assert.deepEqual([...STRUCTURE_RULES], schemas.StructureFindingBody.properties.rule_id.enum);
   assert.deepEqual([...STRUCTURE_CHECKS], schemas.StructureCheckResponseBody.properties.checks.items.enum);
+  // targeted-review-v1 and targeted-repair-v1: published enums match Core OpenAPI.
+  assert.deepEqual([...TARGETED_REVIEW_REASONS], schemas.TargetedReviewResponseBody.properties.reasons.items.enum);
+  assert.deepEqual([...REPAIR_TERM_EFFECTS], schemas.TargetedRepairPreviewResponseBody.properties.term_effect.enum);
   // knowledge-retrieval-v1 and prompt-references-v1: published enums match Core OpenAPI.
   assert.deepEqual([...KNOWLEDGE_TRUST_TIERS], schemas.KnowledgeHitBody.properties.trust_tier.enum);
   assert.deepEqual([...KNOWLEDGE_RETRIEVAL_CHANNELS], schemas.KnowledgeHitBody.properties.retrieval_channel.enum);
