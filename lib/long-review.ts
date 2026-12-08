@@ -180,6 +180,29 @@ const EMPTY_KEY = '[]';
 
 const scalars = (text: string): string[] => Array.from(text);
 const sliceOf = (chars: readonly string[], start: number, end: number): string => chars.slice(start, end).join('');
+const SCALAR_DOC_LIMIT = 2;
+const docScalarCache = new Map<string, string[]>();
+/**
+ * The scalars of a whole document text, read-only shared, cached by the text itself (strings are immutable, so a hit is exact). The
+ * cache holds one document: its source and its target. A render pass reads both as scalar arrays, and rebuilding them for every pass
+ * is a whole-document allocation on each keystroke. A hit moves the text to the end, so typing in the target, which makes a new
+ * target text on every keystroke, evicts the target text it replaced and never the source.
+ */
+const docScalars = (text: string): readonly string[] => {
+  const cached = docScalarCache.get(text);
+  if (cached !== undefined) {
+    docScalarCache.delete(text);
+    docScalarCache.set(text, cached);
+    return cached;
+  }
+  const list = scalars(text);
+  if (docScalarCache.size >= SCALAR_DOC_LIMIT) {
+    const oldest = docScalarCache.keys().next().value;
+    if (oldest !== undefined) docScalarCache.delete(oldest);
+  }
+  docScalarCache.set(text, list);
+  return list;
+};
 const hex = (x: unknown): x is string => typeof x === 'string' && HEX.test(x);
 const longText = (text: string): boolean => text.length > LONG_LIMIT && (text.length > 2 * LONG_LIMIT || scalars(text).length > LONG_LIMIT);
 const replaceAt = <T>(list: readonly T[], i: number, value: T): T[] => list.map((x, j) => (j === i ? value : x));
@@ -287,16 +310,25 @@ export function corePairs(draft: Pick<Draft, 'source' | 'target' | 'alignments'>
 const HASH_CACHE_LIMIT = 4096;
 const hashCache = new Map<string, string>();
 
-/** Content hash of a core (SPEC "Terms"), cached by text with a bounded least-recently-used cache. */
+/**
+ * Content hash of a core (SPEC "Terms"), cached by the text itself (texts are immutable, so a hit is exact). While the cache has room
+ * a hit is a plain lookup; once it is half full, hits move their key to the end so the frequent cores (the source side of a draft,
+ * which no edit touches) stay in it, and the key inserted first leaves when it is full.
+ */
 export function contentHash(core: string): string {
-  let hash = hashCache.get(core);
-  if (hash === undefined) {
-    hash = sha256Hex(core) as string;
-    if (hashCache.size >= HASH_CACHE_LIMIT) {
-      const oldest = hashCache.keys().next().value;
-      if (oldest !== undefined) hashCache.delete(oldest);
+  const cached = hashCache.get(core);
+  if (cached !== undefined) {
+    if (hashCache.size >= HASH_CACHE_LIMIT / 2) {
+      hashCache.delete(core);
+      hashCache.set(core, cached);
     }
-  } else hashCache.delete(core);
+    return cached;
+  }
+  const hash = sha256Hex(core) as string;
+  if (hashCache.size >= HASH_CACHE_LIMIT) {
+    const oldest = hashCache.keys().next().value;
+    if (oldest !== undefined) hashCache.delete(oldest);
+  }
   hashCache.set(core, hash);
   return hash;
 }
@@ -405,7 +437,7 @@ export function segmentInputs(draft: Draft): { long: boolean; items: SegmentInpu
 
 // ---- basis and results ----
 
-const boundedText = (x: unknown, max: number): x is string => typeof x === 'string' && x.length > 0 && scalars(x).length <= max;
+const boundedText = (x: unknown, max: number): x is string => typeof x === 'string' && x.length > 0 && scalarLength(x) <= max;
 const isBasis = (b: unknown): b is Basis => {
   if (!b || typeof b !== 'object') return false;
   const candidate = b as Partial<Basis>;
@@ -442,6 +474,9 @@ export function sameV3Basis(a: unknown, b: unknown): boolean {
     && a.dictionary.term_count === b.dictionary.term_count && a.dictionary.revision === b.dictionary.revision;
 }
 
+/** The two review-v2 coverage rules (SPEC "Compact term result"), compared value by value: a response check, not a serialization. */
+const sameRules = (rules: unknown): boolean => Array.isArray(rules) && rules.length === RULES.length && rules.every((rule, i) => rule === RULES[i]);
+
 /**
  * The compact term result of a validated review-v2 response (SPEC "Compact term result"), or null when it cannot be stored: a
  * finding whose rule_id is not review.term_pair, coverage rules other than the review-v2 constant, more than 128 findings or 8
@@ -452,7 +487,7 @@ export function compactResult(report: Report | null | undefined): CompactResult 
   const coverage = report?.coverage;
   if (!report || typeof report.truncated !== 'boolean' || !Array.isArray(report.findings) || report.findings.length > MAX_SEGMENT_FINDINGS || !coverage
     || !Number.isSafeInteger(coverage.evaluated) || coverage.evaluated < 0 || !Number.isSafeInteger(coverage.not_evaluated) || coverage.not_evaluated < 0
-    || JSON.stringify(coverage.rules) !== JSON.stringify(RULES)) return null;
+    || !sameRules(coverage.rules)) return null;
   const sources = new Set<string>();
   const findings: CompactFinding[] = [];
   for (const f of report.findings) {
@@ -536,7 +571,19 @@ const resolutionOf = (c: Choice): Resolution => (c.choice === 'official_pair' &&
   : { mention_id: mentionId(c.source_span), choice: c.choice });
 const resolutionsOf = (choices: readonly Choice[]): Resolution[] => choices.filter(c => c.confirmed)
   .sort((a, b) => a.source_span.start - b.source_span.start || a.source_span.end - b.source_span.end).map(resolutionOf);
-const choiceKey = (choices: readonly Choice[]): string => JSON.stringify(resolutionsOf(choices));
+const choiceKeys = new WeakMap<readonly Choice[], string>();
+/**
+ * The key of the resolutions a choice list sends (SPEC step 6), memoized per choice list: a record replaces its `choices` array when
+ * the choices change and keeps it otherwise (the state is immutable JSON data), while every derived view and the writer ask for this
+ * key again, so the sort and the serialization happen once per change.
+ */
+const choiceKey = (choices: readonly Choice[]): string => {
+  const cached = choiceKeys.get(choices);
+  if (cached !== undefined) return cached;
+  const key = choices.some(c => c.confirmed) ? JSON.stringify(resolutionsOf(choices)) : EMPTY_KEY;
+  choiceKeys.set(choices, key);
+  return key;
+};
 
 // ---- records ----
 
@@ -713,7 +760,27 @@ function followProgress(
   return { current, completed };
 }
 
-const readsIn = (core: readonly string[], span: Span): boolean => span.end <= core.length && sliceOf(core, span.start, span.end) === span.text;
+/**
+ * Whether `span` reads the same at its scalar offsets in `core`, in one walk over the core instead of a scalar array of it: a choice
+ * of every record is written and checked again on each edit, and a long core is a few hundred scalars each time.
+ */
+const readsIn = (core: string, span: Span): boolean => {
+  const { start, end } = span;
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start) return false;
+  let offset = 0;
+  let seen = 0;
+  let from = -1;
+  while (seen < end) {
+    if (offset >= core.length) return false;
+    if (seen === start) from = offset;
+    const code = core.charCodeAt(offset);
+    const low = code >= 0xd800 && code <= 0xdbff ? core.charCodeAt(offset + 1) : 0;
+    offset += low >= 0xdc00 && low <= 0xdfff ? 2 : 1;
+    seen += 1;
+  }
+  if (seen === start) from = offset;
+  return from >= 0 && core.slice(from, offset) === span.text;
+};
 const fitsCores = (result: CompactResult | null, sourceLength: number, targetLength: number): boolean =>
   result !== null
   && sourceLength >= 1 && sourceLength <= LONG_LIMIT && targetLength >= 1 && targetLength <= LONG_LIMIT
@@ -750,12 +817,11 @@ export function longFromWorkfile(parsed: {
   const records: RuntimeRecord[] = items.map((item, j) => {
     const old = owner[j] >= 0 ? saved[owner[j]] : undefined;
     if (!old) return pendingRecord(j, item);
-    const core = scalars(item.sourceCore);
     const choices: Choice[] = [];
-    for (const c of old.choices) if (readsIn(core, c.source_span)) choices.push(orderChoice(c)); else history.push(historyEntry(c, old.source_hash));
+    for (const c of old.choices) if (readsIn(item.sourceCore, c.source_span)) choices.push(orderChoice(c)); else history.push(historyEntry(c, old.source_hash));
     // A result on a pair that is not ready now is not kept: the record is pending (SPEC "Segment record").
     const keep = old.status !== 'pending' && item.pair.status === 'ready' && old.source_hash === item.sourceHash && old.target_hash === item.targetHash
-      && old.direction === draft.direction && old.basis !== null && old.result !== null && fitsCores(old.result, core.length, scalars(item.targetCore).length);
+      && old.direction === draft.direction && old.basis !== null && old.result !== null && fitsCores(old.result, scalarLength(item.sourceCore), scalarLength(item.targetCore));
     if (!keep) return pendingRecord(j, item, choices.map(unconfirm));
     return {
       ...pendingRecord(j, item, choices),
@@ -780,7 +846,26 @@ export function longFromWorkfile(parsed: {
   return { records, history, progress: followProgress(parsed.progress ?? { current: null, completed: [] }, owner, records, near) };
 }
 
-const sameAlignments = (a: Alignment[] | null, b: Alignment[] | null): boolean => a === b || JSON.stringify(a) === JSON.stringify(b);
+const sameSpanValues = (a: { start: number; end: number; text: string }, b: { start: number; end: number; text: string }): boolean =>
+  a.start === b.start && a.end === b.end && a.text === b.text;
+/**
+ * Alignment lists are equal when they hold the same spans in the same order (what comparing their JSON says, without building the two
+ * strings): the edit path and the translation paths compare whole lists on every keystroke and every response.
+ */
+export function sameAlignments(a: Alignment[] | null, b: Alignment[] | null): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (x === y) continue;
+    if (!x || !y || !sameSpanValues(x.source, y.source)) return false;
+    if (x.target === null || y.target === null) {
+      if (x.target !== y.target) return false;
+    } else if (!sameSpanValues(x.target, y.target)) return false;
+  }
+  return true;
+}
 
 /**
  * Long state after an edit from `before` to `after` (drafts). Not long after it: every choice moves to history with its record's
@@ -841,7 +926,7 @@ export function reconcileLong(
         end: scalarOffset(span.end - into.source_start),
         text: span.text,
       } : null;
-      if (!into || !relative || !readsIn(scalars(items[j].sourceCore), relative) || into.choices.length >= MAX_SEGMENT_CHOICES
+      if (!into || !relative || !readsIn(items[j].sourceCore, relative) || into.choices.length >= MAX_SEGMENT_CHOICES
         || into.choices.some(x => sameSpan(x.source_span, relative))) {
         history.push(historyEntry(c, r.source_hash));
         continue;
@@ -873,6 +958,19 @@ export function reconcileLong(
 // ---- derived state ----
 
 /**
+ * The derived state of a record, which recordView builds its view on: the planners and the probe only need these three, so they do
+ * not rebuild a choice view per record on a 500-segment pass.
+ */
+function recordState(long: LongState, index: number, ctx: Context): { state: 'pending' | 'saved' | 'current' | 'stale'; ready: boolean; needsCheck: boolean } | null {
+  const record = long.records[index];
+  const item = segmentInputs(ctx.draft).items[index];
+  if (!record || !item) return null;
+  const state = stateOf(record, item, ctx);
+  const ready = item.pair.status === 'ready';
+  return { state, ready, needsCheck: ready && (state === 'pending' || state === 'stale') };
+}
+
+/**
  * Derived view of record `index` under `ctx`: `state` pending (no result), saved (a reuse candidate while the session basis is
  * unknown), current (a reuse candidate under the session basis) or stale (any other result); `ready` (the pair can be sent);
  * `needsCheck`; `finished`; and the choices with `view`: applies (confirmed, record current), needs_reconfirmation (unconfirmed in a
@@ -880,15 +978,14 @@ export function reconcileLong(
  */
 export function recordView(long: LongState, index: number, ctx: Context): RecordView | null {
   const record = long.records[index];
-  const item = segmentInputs(ctx.draft).items[index];
-  if (!record || !item) return null;
-  const state = stateOf(record, item, ctx);
-  const ready = item.pair.status === 'ready';
+  const derived = recordState(long, index, ctx);
+  if (!record || !derived) return null;
+  const { state } = derived;
   const view = (c: Choice): ChoiceView => (state === 'pending' ? 'waiting' : !c.confirmed ? 'needs_reconfirmation' : state === 'current' ? 'applies' : 'waiting');
   return {
     state,
-    ready,
-    needsCheck: ready && (state === 'pending' || state === 'stale'),
+    ready: derived.ready,
+    needsCheck: derived.needsCheck,
     finished: long.progress.completed.includes(segmentIndex(index)),
     choices: record.choices.map(c => ({ ...c, view: view(c) })),
   };
@@ -899,7 +996,7 @@ export function recordView(long: LongState, index: number, ctx: Context): Record
  * else progress.current or index 0. When that last pair is not ready, the first ready pair; null when no pair is ready.
  */
 export function probeIndex(long: LongState, ctx: Context): SegmentIndex | null {
-  const needs = (i: number): boolean => recordView(long, i, ctx)?.needsCheck === true;
+  const needs = (i: number): boolean => recordState(long, i, ctx)?.needsCheck === true;
   const { current } = long.progress;
   if (current !== null && needs(current)) return current;
   const first = long.records.findIndex((_, i) => needs(i));
@@ -924,7 +1021,7 @@ export function termPlan(long: LongState, ctx: Context): {
   order: SegmentIndex[];
   cost: number;
 } {
-  const views = long.records.map((_, index) => recordView(long, index, ctx));
+  const views = long.records.map((_, index) => recordState(long, index, ctx));
   const due: SegmentIndex[] = views.flatMap((view, index) => (view?.needsCheck ? [segmentIndex(index)] : []));
   const saved = views.filter(view => view?.state === 'saved' && view.ready).length;
   const probe = ctx.basis === null && (due.length > 0 || saved > 0) ? probeIndex(long, ctx) : null;
@@ -960,7 +1057,13 @@ export function segmentRequest(
   const item = segmentInputs(ctx.draft).items[index];
   if (!record || !item || item.pair.status !== 'ready') return null;
   const body: Record<string, unknown> = { source: item.sourceCore, target: item.targetCore, direction: ctx.draft.direction, review_version: 'review-v2' };
-  if (item.alignments !== null) body.alignments = structuredClone(item.alignments);
+  // A request body is the caller's to keep: hand out spans of its own, never the cached input's.
+  if (item.alignments !== null) {
+    body.alignments = item.alignments.map(entry => ({
+      source: { start: entry.source.start, end: entry.source.end, text: entry.source.text },
+      target: entry.target === null ? null : { start: entry.target.start, end: entry.target.end, text: entry.target.text },
+    }));
+  }
   const basis = ctx.basis;
   const resolutions = withResolutions && isBasis(basis) ? resolutionsOf(record.choices) : [];
   if (resolutions.length && basis) {
@@ -977,7 +1080,7 @@ export function segmentRequest(
     index: segmentIndex(index),
     body,
     alignmentInput: item.alignmentInput,
-    sentKey: JSON.stringify(resolutions),
+    sentKey: resolutions.length === 0 ? EMPTY_KEY : JSON.stringify(resolutions),
     withResolutions: withResolutions && isBasis(basis),
     features: [...(sessionFeatures(ctx) ?? [])],
   };
@@ -1122,19 +1225,39 @@ export function removeHistoryEntry(long: LongState, position: number): LongState
   return { ...long, history: long.history.filter((_, i) => i !== position) };
 }
 
-/** Records that history entry `position` could go back into: same source hash, the span reads the same, room and no choice there. */
+/** Whether history entry `entry` could go back into this record: same source hash, the span reads the same, room and no choice there. */
+const canTakeHistory = (record: RuntimeRecord, item: SegmentInput, entry: HistoryEntry): boolean =>
+  record.source_hash === entry.source_hash && item.sourceHash === entry.source_hash
+  && readsIn(item.sourceCore, entry.source_span) && record.choices.length < MAX_SEGMENT_CHOICES
+  && choiceIndex(record, entry.source_span) < 0;
+
 function restoreTargets(long: LongState, position: number, ctx: Context): SegmentIndex[] {
   const entry = long.history[position];
-  const { items } = segmentInputs(ctx.draft);
   if (!entry) return [];
-  return long.records.flatMap((r, i) => (items[i] && r.source_hash === entry.source_hash && items[i].sourceHash === entry.source_hash
-    && readsIn(scalars(items[i].sourceCore), entry.source_span) && r.choices.length < MAX_SEGMENT_CHOICES
-    && choiceIndex(r, entry.source_span) < 0 ? [segmentIndex(i)] : []));
+  const { items } = segmentInputs(ctx.draft);
+  return long.records.flatMap((r, i) => (items[i] && canTakeHistory(r, items[i], entry) ? [segmentIndex(i)] : []));
 }
 
-/** For each history entry, the record index it can be restored into (SPEC step 8), or null. */
+/**
+ * For each history entry, the record index it can be restored into (SPEC step 8), or null. Records are bucketed by the source hash
+ * they share with their pair, so one pass over the history does not rescan every record for every entry.
+ */
 export function restorableHistory(long: LongState, ctx: Context): (SegmentIndex | null)[] {
-  return long.history.map((_, position) => restoreTargets(long, position, ctx)[0] ?? null);
+  const { items } = segmentInputs(ctx.draft);
+  const byHash = new Map<string, number[]>();
+  long.records.forEach((record, i) => {
+    const item = items[i];
+    if (!item || record.source_hash !== item.sourceHash) return;
+    const bucket = byHash.get(record.source_hash);
+    if (bucket) bucket.push(i);
+    else byHash.set(record.source_hash, [i]);
+  });
+  return long.history.map(entry => {
+    for (const i of byHash.get(entry.source_hash) ?? []) {
+      if (canTakeHistory(long.records[i], items[i], entry)) return segmentIndex(i);
+    }
+    return null;
+  });
 }
 
 /**
@@ -1367,6 +1490,9 @@ export type UncheckedSegment = {
   sourceCore: string;
 };
 
+/** An unchecked segment with its Unicode-compatible text, normalized once for every group of one pass. */
+type FoldedUnchecked = { index: SegmentIndex; core: string };
+
 /** Scalars of context on each side of a hit in a group occurrence. */
 export const GROUP_CONTEXT_RADIUS = 36;
 const EXCERPT_SCALARS = 96;
@@ -1458,12 +1584,12 @@ const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/
 // The 1-based numbers of the unchecked segments whose source core holds any of the spellings. A Chinese source is a substring match (a
 // longer word that contains the term matches too: the segment is only said to need its check). An English source is a whole word,
 // case-insensitive, with a plural ending allowed, as the plural merge of the groups does.
-function uncheckedHolding(spellings: readonly string[], unchecked: readonly UncheckedSegment[], direction: Direction): number[] {
+function uncheckedHolding(spellings: readonly string[], unchecked: readonly FoldedUnchecked[], direction: Direction): number[] {
   const forms = spellings.map(name => NFKC(name)).filter(Boolean);
   if (forms.length === 0 || unchecked.length === 0) return [];
   const word = english(direction)
     ? new RegExp(`(?<![\\p{L}\\p{N}])(?:${forms.map(escapeRegExp).join('|')})(?:es|s)?(?![\\p{L}\\p{N}])`, 'iu') : null;
-  return unchecked.filter(u => { const core = NFKC(u.sourceCore); return word ? word.test(core) : forms.some(f => core.includes(f)); })
+  return unchecked.filter(u => (word ? word.test(u.core) : forms.some(f => u.core.includes(f))))
     .map(u => u.index + 1).sort((a, b) => a - b);
 }
 
@@ -1529,11 +1655,12 @@ export function groupTermOccurrences(
   direction: Direction,
   unchecked: readonly UncheckedSegment[] = [],
 ): TermGroup[] {
-  const s = scalars(source);
-  const t = scalars(target);
+  const s = docScalars(source);
+  const t = docScalars(target);
+  // Normalized once per pass: every group asks every unchecked segment again.
+  const foldedUnchecked: FoldedUnchecked[] = unchecked.map(u => ({ index: u.index, core: NFKC(u.sourceCore) }));
   const exact = new Map<string, { surface: string; items: Occurrence[] }>();
   for (const seg of segments) {
-    const targetCore = sliceOf(t, seg.target_start, seg.target_end);
     const sourceLength = seg.source_end - seg.source_start;
     for (const finding of seg.report.findings) {
       const shift = (span: Span, offset: number): Span => ({
@@ -1566,7 +1693,7 @@ export function groupTermOccurrences(
         coreTarget: finding.target_span,
         sourceContext: contextOf(s, docSource.start, docSource.end, docSource.text),
         targetContext: docTarget ? contextOf(t, docTarget.start, docTarget.end, docTarget.text) : null,
-        targetExcerpt: docTarget ? null : sentenceExcerpt(targetCore, sourceLength > 0 ? finding.source_span.start / sourceLength : 0),
+        targetExcerpt: docTarget ? null : sentenceExcerpt(sliceOf(t, seg.target_start, seg.target_end), sourceLength > 0 ? finding.source_span.start / sourceLength : 0),
         translation: finding.target_span ? finding.target_span.text : null,
         verdict,
         reason: verdict === 'not_evaluated' && typeof finding.reason === 'string' ? finding.reason : null,
@@ -1610,7 +1737,7 @@ export function groupTermOccurrences(
     const pendingCount = all.filter(needsAction).length;
     const notEvaluatedCount = all.filter(o => o.attention === 'not_evaluated').length;
     const savedCount = all.filter(o => o.freshness === 'saved').length;
-    const unverifiedSegments = uncheckedHolding([...names.map(([name]) => name)], unchecked, direction);
+    const unverifiedSegments = uncheckedHolding([...names.map(([name]) => name)], foldedUnchecked, direction);
     const status: TermGroup['status'] = inconsistent ? 'inconsistent'
       : pendingCount > 0 || unverifiedSegments.length > 0 ? 'pending'
         : notEvaluatedCount > 0 ? 'not_evaluated' : 'confirmed';

@@ -1,12 +1,11 @@
 // Segmented translation planning, incremental TM auto-reuse (ADR 0023),
 // and per-pair translation for WorkbenchController. Zero React imports.
 import { CAPABILITY_PROMPT_REFERENCES } from './knowledge-query.js';
-import { isLong, segmentInputs } from './long-review.ts';
+import { contentHash, isLong, sameAlignments, segmentInputs } from './long-review.ts';
 import { remapForSplice, remapForTargetFill, validAlignments, type AlignmentRemap } from './manuscript.js';
 import { SEGMENT_LIMIT, alignmentsLeaveGaps, core, paragraphRanges, segmentText } from './segmentation.ts';
 import { contextBefore, fitRequestBody, initialRun, selectPrecedents } from './semantic-run.js';
 import { semanticSegmentViews } from './semantic-state.js';
-import { sha256Hex } from './sha256.js';
 import { CAPABILITY_STRUCTURE_CHECK, STRUCTURE_LIMITS, structureCheckBatches, validStructureCheckResponse } from './structure-check.js';
 import type { StructureFinding, StructureState } from './structure-layer.ts';
 import type { TmServiceBasis } from './tm-live-provenance.ts';
@@ -281,7 +280,7 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
     const curState = host.getState();
     const latest = curState.draft;
     const stagedAlignmentsChanged = plan.staged !== undefined
-      && JSON.stringify(latest.alignments) !== plan.staged.baseAlignmentsJson;
+      && !sameAlignments(latest.alignments, plan.staged.baseAlignments);
     if (latest.source !== plan.source || latest.direction !== plan.direction || latest.target !== plan.expectedTarget || stagedAlignmentsChanged) {
       host.failRun({ type: 'failed', key: item.key, code: 'translateTargetChanged', classification: { action: 'stop' }, now: host.clock.now() });
       host.commit({ semantic: x => x, notice: 'sem:translateTargetChanged', remember: false });
@@ -733,7 +732,7 @@ export async function startIncrementalTmTranslateRun(
         for (const unit of appliedReusedUnits) {
           const sourceCore = trimCore(unit.sourceText);
           const targetCore = trimCore(unit.targetText);
-          const key = `${sha256Hex(sourceCore)}:${sha256Hex(targetCore)}`;
+          const key = `${contentHash(sourceCore)}:${contentHash(targetCore)}`;
           checkItems.push({
             id: `tm-${unit.segmentIndex}`,
             key,
@@ -925,7 +924,7 @@ export async function startIncrementalTmTranslateRun(
         draft: updatedDraft,
         structure: nextStructure,
         tmReceipt,
-        baseAlignmentsJson: JSON.stringify(startDraft.alignments),
+        baseAlignments: startDraft.alignments,
         ...(recordTmPromptRefs ? {
           segmentPromptReferences: buildReusedPromptRefs(stagedSourceRevision, stagedTargetRevision),
         } : {}),
@@ -1026,7 +1025,7 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
     const tc = chars(latest.target);
     const region = view.pair.target;
     if (latest.source !== d.source || latest.target !== d.target || latest.direction !== d.direction
-      || JSON.stringify(latest.alignments) !== JSON.stringify(d.alignments)) {
+      || !sameAlignments(latest.alignments, d.alignments)) {
       host.commit({ semantic: x => x, notice: 'sem:segmentChanged', remember: false });
       return;
     }
