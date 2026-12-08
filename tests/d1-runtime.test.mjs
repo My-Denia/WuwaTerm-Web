@@ -37,7 +37,12 @@ test('0000 then 0001 D1 admits mixed traffic, keeps review off the translation c
   // crosses UTC midnight), so capture the clock and only assert equality
   // within a window the burst provably did not leave.
   const clockBefore = await db.prepare('SELECT unixepoch() AS clock').first();
-  const results = await Promise.all(Array.from({ length: 40 }, async (_, i) => {
+  // Sixteen contenders still put more than 2.5x the six-per-minute ceiling on one
+  // singleton row from two workers, which is the property under test. Forty also
+  // queued that many D1 statements behind a single row on a shared runner, so the
+  // denial's classification read passed its 1s deadline and turned into a 503 that
+  // never described this pool (MY-344).
+  const results = await Promise.all(Array.from({ length: 16 }, async (_, i) => {
     const started = performance.now();
     const response = await (i % 2 ? other.fetch.bind(other) : mf.dispatchFetch)('http://site.test/api/' + (i % 2 ? 'terms?q=今汐' : 'meta'));
     const body = await response.text();
