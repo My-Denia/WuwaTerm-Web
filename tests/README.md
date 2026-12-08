@@ -2,7 +2,7 @@
 
 From this repository root, install the locked dependencies with `npm ci`.
 
-CI runs every suite below on each pull request (`Web CI`, job `web`), except
+CI runs every suite below on each pull request (`Web CI`, gated by `web` across `checks` and sharded `browser` jobs), except
 the dev-server form of the browser suite noted below. To reproduce one failing
 test, run `node --test tests/<file>.test.mjs`, narrowed to one test with
 `node --test --test-name-pattern='<name>' tests/<file>.test.mjs`. Put the option
@@ -75,8 +75,8 @@ instead of consuming whatever is left of the test clock and being reported at
 the test declaration line. CI allows one retry: a deterministic failure still
 fails both attempts and keeps the job red, and a test that only passes on retry
 is reported as flaky. Failed and retried attempts keep their trace under
-`.wrangler/browser-results`, which CI publishes as the `browser-results`
-artifact, so a rare stall leaves evidence instead of only a reporter message.
+`.wrangler/browser-results`, which CI publishes as `browser-results-shard-<N>`
+artifacts, so a rare stall leaves evidence instead of only a reporter message.
 
 ## Node requirement
 

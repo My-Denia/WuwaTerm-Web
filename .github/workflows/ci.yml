@@ -12,31 +12,46 @@ concurrency:
   group: web-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 jobs:
-  web:
+  checks:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
-    # The install step below bounds each of its three attempts at 3 min and its
-    # fallback at another 3, so a dead mirror costs about 10 min there instead of
-    # the 10 min a single attempt already spent on 2026-11-11; with the browser
-    # suite that follows, 20 min covers the worst case that still reaches the
-    # fallback. At the previous 15 min ceiling a dead mirror could cancel the job
-    # mid-retry, which is the failure this change exists to remove. A healthy run
-    # still finishes in about 4 min.
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-          cache: npm
-      - run: npm install --global --no-audit npm@11.6.2
-      - run: npm ci --no-audit
+      - uses: ./.github/actions/setup-node-env
       - run: npm test
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run build
       - run: npm run verify:no-client-secret
       - run: npm run test:built
+      - run: npm run build:selfhost
+        env:
+          NEXT_PUBLIC_WUWATERM_BASE_PATH: /private
+      - run: node tests/helpers/private-standalone-smoke.mjs /private
+        env:
+          TASK_STATE_ROOT: ${{ runner.temp }}
+      # Keep the post-selfhost typecheck and vinext build regression gate from PR #7
+      # to verify `build:selfhost` does not pollute root types or build output.
+      - run: npm run typecheck
+      - run: npm run build
+  browser:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    # The install step below bounds each of its three attempts at 3 min and its
+    # fallback at another 3, so a dead mirror costs about 10 min there instead of
+    # the 10 min a single attempt already spent on 2026-11-11; with the sharded
+    # browser suite that follows, 20 min covers the worst case that still
+    # reaches the fallback.
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-node-env
+      - run: npm run build
       # 2026-11-11, run 43033222869: all four attempts of this job died in
       # `npx playwright install --with-deps chromium` while every earlier step
       # passed, and the same step took 19s on the same commit twenty minutes
@@ -75,7 +90,8 @@ jobs:
         env:
           PLAYWRIGHT_CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
         run: bash .github/scripts/install-playwright-chromium.sh
-      - run: npm run test:browser
+      - name: Run browser tests (shard ${{ matrix.shard }}/3)
+        run: npx playwright test --shard=${{ matrix.shard }}/3
         env:
           WUWATERM_BROWSER_BUILT: '1'
       # A browser flake that only passes on retry leaves the job green, so the
@@ -84,19 +100,26 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: browser-results
+          name: browser-results-shard-${{ matrix.shard }}
           path: .wrangler/browser-results
           if-no-files-found: ignore
           retention-days: 7
-      - run: npm run build:selfhost
+  web:
+    if: ${{ !cancelled() && github.event_name != 'schedule' }}
+    needs: [checks, browser]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all parallel web checks to pass
         env:
-          NEXT_PUBLIC_WUWATERM_BASE_PATH: /private
-      - run: node tests/helpers/private-standalone-smoke.mjs /private
-        env:
-          TASK_STATE_ROOT: ${{ runner.temp }}
-      - run: npm run typecheck
-      - run: npm run build
-      - run: npm run typecheck
+          CHECKS_RESULT: ${{ needs.checks.result }}
+          BROWSER_RESULT: ${{ needs.browser.result }}
+        run: |
+          set -euo pipefail
+          echo "checks=${CHECKS_RESULT}"
+          echo "browser=${BROWSER_RESULT}"
+          test "$CHECKS_RESULT" = "success"
+          test "$BROWSER_RESULT" = "success"
   contract:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
@@ -155,10 +178,5 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-          cache: npm
-      - run: npm install --global --no-audit npm@11.6.2
-      - run: npm ci --no-audit
+      - uses: ./.github/actions/setup-node-env
       - run: npm audit --json

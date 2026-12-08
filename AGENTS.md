@@ -29,12 +29,13 @@ full validation push the branch and open a pull request (a draft is enough): `We
 on pushes to `main`, and a push to another branch alone starts nothing. Wait for
 the checks to finish before reporting the work done.
 
-The `Web CI` job `web` runs, with Node 24 and npm 11.6.2: npm ci --no-audit;
-npm test; npm run typecheck; npm run lint; npm run build;
-npm run verify:no-client-secret; npm run test:built;
-WUWATERM_BROWSER_BUILT=1 npm run test:browser; then npm run build:selfhost and
+The `Web CI` workflow gates `web` across `checks` and sharded `browser` jobs,
+with Node 24 and npm 11.6.2: `checks` runs `npm ci --no-audit`, `npm test`,
+`npm run typecheck`, `npm run lint`, `npm run build`,
+`npm run verify:no-client-secret`, `npm run test:built`, `npm run build:selfhost`,
 `node tests/helpers/private-standalone-smoke.mjs /private`, followed by
-typecheck and build again.
+`typecheck` and `build` again; `browser` runs `WUWATERM_BROWSER_BUILT=1`
+`npx playwright test --shard=i/3` after `npm run build`.
 Registry advisory checks (`npm audit --json`) run in the scheduled, manual, and
 Dependabot `audit` CI job; the `Dependency audit` workflow gates the production
 tree on pull requests that change a dependency file.
