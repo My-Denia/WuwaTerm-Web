@@ -4,7 +4,14 @@ const built = process.env.WUWATERM_BROWSER_BUILT === '1';
 
 export default defineConfig({
   testDir: './tests/browser',
-  workers: 1,
+  // The suite is parallel by file, which is all the isolation it needs: every
+  // spec installs its own `**/api/**` routes per test
+  // (`tests/helpers/semantic-routes.mjs`), so no test reaches the D1 pool or the
+  // synthetic upstream of another; each test gets its own browser context; and
+  // the one shared process only serves the built client. Three workers on the
+  // four-core CI runner leave a core for that server, and the serial suite was
+  // 318s of the job's wall clock.
+  workers: process.env.CI ? 3 : 2,
   // One retry covers a non-deterministic host stall only. It cannot hide a
   // product regression: a deterministic failure fails both attempts and the job
   // stays red, and a test that passes only on retry is reported as flaky. The
