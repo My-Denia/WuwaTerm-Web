@@ -38,7 +38,7 @@ import { emptyStructure, structurePlan, type StructureFinding, type StructureSta
 import { scalarOffset } from './workbench-model.ts';
 import type {
   Decision, Draft, ParagraphCut, Region, SemanticDecisionCommand, SemanticDecisionResult,
-  SemanticState, TermCandidateRef, TermFindingRef, TermOccurrenceAction,
+  SemanticState, Span, TermCandidateRef, TermFindingRef, TermOccurrenceAction,
 } from './workbench-model.ts';
 import { chars, slice, sliceEquals, type WorkbenchHost } from './workbench-store.ts';
 import { runFailure } from './workbench-transport.ts';
