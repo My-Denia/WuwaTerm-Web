@@ -57,24 +57,35 @@ test('independent Node processes admit only one request against the same durable
     env: { ...source, NODE_NO_WARNINGS: '1' }, stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
   }));
   const results = children.map(child => new Promise((resolve, reject) => {
-    let ready = false;
     child.on('error', reject);
-    child.on('exit', code => { if (code !== 0) reject(new Error('contender failed')); });
-    child.on('message', message => {
-      if (message === 'ready') { ready = true; return; }
-      if (ready) resolve(message);
-    });
+    child.on('exit', code => reject(new Error(`contender exited ${code} before reporting`)));
+    child.on('message', message => { if (message !== 'ready') resolve(message); });
   }));
   await Promise.all(children.map(child => new Promise((resolve, reject) => {
     child.on('message', message => { if (message === 'ready') resolve(); });
     child.on('exit', () => reject(new Error('contender exited before start')));
   })));
   for (const child of children) child.send('go');
-  const statuses = await Promise.all(results);
-  assert.equal(statuses.filter(status => status === 200).length, 1);
-  assert.ok(statuses.every(status => [200, 429, 503].includes(status)));
+  const outcomes = await Promise.all(results);
+  const report = JSON.stringify(outcomes);
+  // A terms admission answers with one of these and nothing else; a refusal is
+  // either the cap this burst consumes, the minute gate, or unavailability.
+  const answers = outcomes.map(outcome => `${outcome.status}/${outcome.reason}`);
+  assert.ok(answers.every(answer => ['200/null', '429/terms_pool_exhausted', '429/shared_pool_busy', '503/shared_pool_unavailable'].includes(answer)),
+    `unexpected admission answer: ${report}`);
+  // Two admissions in one burst would be a double spend, never a flake.
+  assert.ok(outcomes.filter(outcome => outcome.status === 200).length <= 1, `two contenders were admitted: ${report}`);
   const snapshot = await (await poolStatus(environment)).json();
+  // Every admission is charged before the caller is told, so exactly one charge
+  // is the property under test: none is admitted twice and none is admitted free.
   assert.equal(snapshot.terms.used, 1);
+  // A burst that charged an admission but told nobody must show the deadline:
+  // shared-pool.js `bounded()` charges a reservation it still reports as refused
+  // once its dispatch passes ACQUIRE_TIMEOUT_MS ("no refund or retry"), so a
+  // loaded runner can answer all five with a refusal and still be correct.
+  if (outcomes.every(outcome => outcome.status !== 200)) {
+    assert.ok(outcomes.some(outcome => outcome.elapsedMs >= 1_000), `one charge without an admission report: ${report}`);
+  }
   environment.DB.close();
 });
 
