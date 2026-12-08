@@ -484,9 +484,14 @@ One atomic conditional SQLite UPSERT checks and increments all applicable
 counters. No read-then-write race or partial multi-counter reservation.
 Database clock determines the windows. Admission precedes exactly one BFF
 fetch. There is no automatic retry or refund on error, cancellation, ambiguous
-DB response or upstream timeout. Missing/invalid settings, missing D1, failed
-queries and acquisition exceeding 1s fail closed, with no upstream call.
-Rejected requests do not count as admitted requests.
+DB response or upstream timeout. Missing/invalid settings, missing D1, a failed
+reservation query and acquisition exceeding 1s fail closed, with no upstream
+call. Rejected requests do not count as admitted requests.
+
+A reservation that answers "no" has already proved the database is live, so the
+read that only classifies that refusal cannot turn it into unavailability: when
+that read itself fails, the refusal is `429 shared_pool_busy` with a one-second
+retry, never `503 shared_pool_unavailable`.
 
 Public beta ceilings reserve headroom against the upstream
 device contract, including adjacent fixed-window bursts and dispatch delay.
