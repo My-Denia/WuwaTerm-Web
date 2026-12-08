@@ -204,7 +204,8 @@ export type TranslateRunPlan = {
     draft: Draft;
     structure: StructureState;
     tmReceipt: TmRunReceipt;
-    baseAlignmentsJson: string;
+    /** The alignments the run started from; a later change to them ends the staged commit (compared by value, never serialized). */
+    baseAlignments: Draft['alignments'];
     segmentPromptReferences?: Record<number, PromptReferenceRecord>;
   };
 };
