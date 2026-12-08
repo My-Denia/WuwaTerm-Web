@@ -123,6 +123,26 @@ test('second-only contention retries in one second but translation minute exhaus
   assert.equal((await admitRequest(env, 'terms')).ok, true);
 });
 
+test('a failed denial classification stays busy instead of claiming unavailability', async () => {
+  // The reservation answering "no" proves D1 is live, so the read that only names
+  // the refusal is best effort: a throw or a deadline there is the pool being busy.
+  for (const fail of [async () => { throw Error('SYNTHETIC_PRIVATE_DETAIL'); }, async () => { await new Promise(r => setTimeout(r, 1100)); }]) {
+    const db = createPool(); const env = fixtureEnvironment(db);
+    assert.equal((await admitRequest(env, 'terms')).ok, true);
+    const original = db.prepare;
+    db.prepare = sql => {
+      const stmt = original(sql);
+      if (sql.includes('INSERT INTO shared_pool')) return stmt;
+      const first = stmt.first; stmt.first = async () => { await fail(); return first(); };
+      return stmt;
+    };
+    const denied = await admitRequest(env, 'terms');
+    assert.equal((await denied.response.json()).reason, 'shared_pool_busy');
+    assert.equal(denied.response.status, 429);
+    assert.equal(denied.response.headers.get('retry-after'), '1');
+  }
+});
+
 test('review admission does not increment translation_used and survives translation exhaustion', async () => {
   const db = createPool(); const env = fixtureEnvironment(db);
   assert.equal((await admitRequest(env, 'review', 0)).ok, true);
