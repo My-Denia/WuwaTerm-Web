@@ -185,11 +185,16 @@ const docScalarCache = new Map<string, string[]>();
 /**
  * The scalars of a whole document text, read-only shared, cached by the text itself (strings are immutable, so a hit is exact). The
  * cache holds one document: its source and its target. A render pass reads both as scalar arrays, and rebuilding them for every pass
- * is a whole-document allocation on each keystroke.
+ * is a whole-document allocation on each keystroke. A hit moves the text to the end, so typing in the target, which makes a new
+ * target text on every keystroke, evicts the target text it replaced and never the source.
  */
 const docScalars = (text: string): readonly string[] => {
   const cached = docScalarCache.get(text);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) {
+    docScalarCache.delete(text);
+    docScalarCache.set(text, cached);
+    return cached;
+  }
   const list = scalars(text);
   if (docScalarCache.size >= SCALAR_DOC_LIMIT) {
     const oldest = docScalarCache.keys().next().value;
@@ -469,7 +474,7 @@ export function sameV3Basis(a: unknown, b: unknown): boolean {
     && a.dictionary.term_count === b.dictionary.term_count && a.dictionary.revision === b.dictionary.revision;
 }
 
-/** The six review-v2 coverage rules (SPEC "Compact term result"), compared value by value: a response check, not a serialization. */
+/** The two review-v2 coverage rules (SPEC "Compact term result"), compared value by value: a response check, not a serialization. */
 const sameRules = (rules: unknown): boolean => Array.isArray(rules) && rules.length === RULES.length && rules.every((rule, i) => rule === RULES[i]);
 
 /**
