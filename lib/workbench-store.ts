@@ -6,7 +6,7 @@ import {
   projectPromptReferences,
   validPromptReferences,
 } from './knowledge-query.js';
-import { workfileParts } from './long-review.ts';
+import { workfileParts, type TargetedReviewState } from './long-review.ts';
 import {
   MAX_V4_CHOICES,
   canonicalManuscript,
@@ -163,6 +163,11 @@ export type WorkbenchSnapshot = {
    */
   structure: StructureState;
   /**
+   * Targeted review targets (Core ADR 0024 stage 2, `POST /v1/reviews/targets`): session state only. Keyed by segment content
+   * hashes, never persisted to manuscripts, undo history or browser storage.
+   */
+  targetedReview: TargetedReviewState;
+  /**
    * Non-text TM incremental reuse receipt for the most recent multi-segment translation run (ADR 0023):
    * counts and provenance only, never segment text, never written to manuscripts or browser storage.
    */
@@ -242,6 +247,7 @@ export type WorkbenchRuntimeState = {
   capabilitiesAbort: AbortController | null;
   capabilitiesPromise: Promise<string[]> | null;
   structureAbort: AbortController | null;
+  targetedAbort: AbortController | null;
   tmPrepareAbort: AbortController | null;
   tmPrepareGeneration: number;
   runGeneration: number;

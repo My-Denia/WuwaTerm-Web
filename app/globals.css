@@ -207,7 +207,10 @@ footer div { display:flex; gap:20px; }
 .layer-note { color:var(--muted); font-size:13px; line-height:1.7; margin:0 0 10px; }
 .layer-overview { align-items:center; }
 .overview-note { display:inline-flex; align-items:center; min-height:40px; padding:0 4px; font-size:12px; color:var(--muted); }
-.structure-status p { margin:6px 0; font-size:13px; line-height:1.7; }
+.structure-status p,.targeted-status p { margin:6px 0; font-size:13px; line-height:1.7; }
+.repair-preview { margin-top:6px; }
+.repair-preview-card { margin-top:6px; padding:10px 12px; border:1px solid var(--line); border-radius:6px; }
+.repair-preview-card p { margin:4px 0; }
 .structure-segment { border-top:1px solid var(--line); padding:10px 0; }
 .structure-segment .result-summary { margin:0 0 6px; overflow-wrap:anywhere; }
 .structure-layout { color:var(--caution-text); }

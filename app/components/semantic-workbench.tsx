@@ -17,6 +17,7 @@ import {
   CAPABILITY_SEMANTIC_REVIEW, CAPABILITY_TRANSLATION_CONTEXT, SEMANTIC_CATEGORIES,
 } from '../../lib/semantic-review.js';
 import { PromptReferencesPanel } from './prompt-references-panel';
+import { RepairPreviewBox } from './review-layers';
 import { isHandled, issueStatus, semanticSegmentViews } from '../../lib/semantic-state.js';
 import { pairShape, singleBreaks, splitLayout } from '../../lib/manual-split.ts';
 import { categoryLabel, labelJoiner } from '../../lib/dictionary-labels';
@@ -480,6 +481,9 @@ export function SemanticWorkbench(props: Props) {
             {live && rendering(c) !== occ.translation && <button type="button" className="text-button" title={fill(s.occReplaceAria, { n: occ.segmentNumber, term: rendering(c) })} onClick={() => doc.applyTermOccurrenceAction({ type: 'replace', docTarget: occ.docTarget, candidate: c })}>{fill(s.occReplace, { term: rendering(c) })}</button>}
             <button type="button" className="text-button" onClick={() => onPromoteToTermbase({ source: pairSource, target: pairTarget, direction })}>{inTermbase ? m.termbase.alreadyInTermbase : m.termbase.promoteButton}</button>
           </div>
+          {live && rendering(c) !== occ.translation && occ.docTarget && (
+            <RepairPreviewBox doc={doc} snapshot={snapshot} lang={lang} pool={pool} segmentIndex={occ.segmentIndex} targetSpan={occ.docTarget} replacement={rendering(c)} />
+          )}
         </div>;
       })}
       <div className="finding-actions">
@@ -807,7 +811,7 @@ export function SemanticWorkbench(props: Props) {
             onClick={() => setLowOpen(!lowOpen)}>{fill(lowOpen ? s.layers.l2LowHide : s.layers.l2LowShow, { n: lowRows.length })}</button>}
           {visible.length === 0 && <p>{s.emptyFiltered}</p>}
         </div>
-        {active && <IssueCard s={s} m={m} row={active} source={source} target={target} direction={direction} view={issueRegion} rows={rows} choice={choice} setChoice={setChoice}
+        {active && <IssueCard doc={doc} snapshot={snapshot} lang={lang} pool={pool} s={s} m={m} row={active} source={source} target={target} direction={direction} view={issueRegion} rows={rows} choice={choice} setChoice={setChoice}
           adjusting={adjusting} setAdjusting={setAdjusting} decide={(kind, text) => void decide(active, kind, text)} undo={() => undoDecision(active)}
           canUndo={doc.canUndoSemanticDecision(active.placed.id)}
           position={fill(s.position, { i: activeIndex < 0 ? 1 : activeIndex + 1, n: visible.length })} prev={() => move(-1)} next={() => move(1)} locate={locateActive}
@@ -879,7 +883,8 @@ function SplitHelper({ s, locale, source, target, view, splitAt, merge, linesAsP
 }
 
 type Row = { placed: Placed; status: string; decision: Decision | null; reference: Decision | null; segment: number | null; imported: boolean };
-function IssueCard({ s, m, row, source, target, direction, view, rows, choice, setChoice, adjusting, setAdjusting, decide, undo, canUndo, position, prev, next, locate, locateSide, activeMark, onReview, termbaseEntries, onPromoteToTermbase }: {
+function IssueCard({ doc, snapshot, lang, pool, s, m, row, source, target, direction, view, rows, choice, setChoice, adjusting, setAdjusting, decide, undo, canUndo, position, prev, next, locate, locateSide, activeMark, onReview, termbaseEntries, onPromoteToTermbase }: {
+  doc: WorkbenchController; snapshot: WorkbenchSnapshot; lang: UiLanguage; pool: PoolView;
   s: SemanticMessages; m: ReturnType<typeof msg>; row: Row; source: string; target: string; direction: TermbaseDirection; view: PairView | null; rows: Row[];
   choice: 'suggestion' | 'alternative'; setChoice: (c: 'suggestion' | 'alternative') => void;
   adjusting: { placedId: string; text: string } | null; setAdjusting: (a: { placedId: string; text: string } | null) => void;
@@ -930,12 +935,18 @@ function IssueCard({ s, m, row, source, target, direction, view, rows, choice, s
         </div>}
         <p className="review-excerpt"><strong>{choice === 'alternative' && alternative ? s.alternative : s.suggestion}</strong> {placed.live.suggestion_span ? <><del>{placed.live.suggestion_span.text}</del> → </> : null}<ins>{replacement}</ins></p>
         {s.termEffects[effect] && <p className="term-effect">{s.termEffects[effect]}</p>}
+        {!handled && !placed.stale && suggestionLive && placed.live.suggestion_span && row.segment !== null && (
+          <RepairPreviewBox doc={doc} snapshot={snapshot} lang={lang} pool={pool} segmentIndex={row.segment} targetSpan={placed.live.suggestion_span} replacement={replacement} />
+        )}
       </div> : <p className="semantic-withheld">{s.noSuggestion}</p>}
     {editing && range && <div className="semantic-adjust">
       <p><strong>{s.adjustRange}</strong> <span className="review-excerpt">{range.text}</span></p>
       <label htmlFor={`adjust-${placed.id}`}>{s.adjustText}</label>
       <textarea id={`adjust-${placed.id}`} rows={3} value={editing.text} onChange={e => setAdjusting({ placedId: placed.id, text: e.target.value })} />
       <p className="review-excerpt">{s.adjustPreview}：<del>{range.text}</del> → <ins>{editing.text}</ins></p>
+      {row.segment !== null && editing.text.trim() && editing.text !== range.text && (
+        <RepairPreviewBox doc={doc} snapshot={snapshot} lang={lang} pool={pool} segmentIndex={row.segment} targetSpan={range} replacement={editing.text} onApplied={() => setAdjusting(null)} />
+      )}
       <div className="actions">
         <button type="button" className="primary-button" disabled={!editing.text.trim() || editing.text === range.text} onClick={() => decide('adjusted', editing.text)}>{s.adjustApply}</button>
         <button type="button" className="secondary-button" onClick={() => setAdjusting(null)}>{s.adjustCancel}</button>

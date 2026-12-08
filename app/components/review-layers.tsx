@@ -3,17 +3,31 @@
 // Layer 1 (deterministic structure checks) and layer 3 (reserved style suggestions) of the layered review. Layer 2 is the semantic
 // track in semantic-workbench.tsx. Nothing here is saved: the structure results live in the controller's session state, and the
 // layer 3 switch is component state only (no browser storage).
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
+import {
+  canApplyRepairPreview,
+  focusedTermOrder,
+  hasTargetedRepairCapability,
+  hasTargetedReviewCapability,
+  isLong,
+  prioritizeTargetedSegments,
+  sessionReviewFeatures,
+  targetedReviewPlan,
+  termPlan,
+  type RepairPreviewResult,
+} from '../../lib/long-review';
 import { compactScalarContext } from '../../lib/review-navigation.js';
 import { highlightSegments } from '../../lib/review-report.js';
+import { CAPABILITY_SEMANTIC_REVIEW } from '../../lib/semantic-review.js';
+import { semanticSegmentViews } from '../../lib/semantic-state.js';
 import { CAPABILITY_STRUCTURE_CHECK } from '../../lib/structure-check.js';
 import { structurePlan, structureSummary, structureViews, type StructureView } from '../../lib/structure-layer';
 import { fill, failureDetails, msg } from '../../lib/messages';
 import { semanticMsg } from '../../lib/semantic-messages';
 import type { PoolView } from '../../lib/runtime-store';
 import type { UiLanguage } from '../../lib/ui-language';
-import type { WorkbenchController, WorkbenchSnapshot } from '../../lib/workbench-controller';
-import type { Span } from '../../lib/workbench-model';
+import { isRunActive, type WorkbenchController, type WorkbenchSnapshot } from '../../lib/workbench-controller';
+import type { PairView, Span } from '../../lib/workbench-model';
 
 /** Segments with findings listed at most; the rest are counted. */
 const SEGMENTS_SHOWN = 60;
@@ -93,6 +107,237 @@ export function StructureLayer({ doc, snapshot, lang, pool, locate }: {
     {shown.map(renderView)}
     {flagged.length > shown.length && <p className="track-note">{fill(semanticMsg(lang).longTermsMore, { n: flagged.length - shown.length })}</p>}
   </section>;
+}
+
+/** Targeted review prioritization (`targeted-review-v1`): deterministic focus list for multi-segment review. Session-only. */
+export function TargetedReviewLayer({ doc, snapshot, lang, pool, locate }: {
+  doc: WorkbenchController;
+  snapshot: WorkbenchSnapshot;
+  lang: UiLanguage;
+  pool: PoolView;
+  locate: (side: 'source' | 'target', span: Span) => void;
+}) {
+  const { draft, targetedReview, capabilities, semantic, basis, run, pairTranslating } = snapshot;
+  const l = semanticMsg(lang).layers;
+  const sm = semanticMsg(lang);
+  const m = msg(lang);
+  const enabled = hasTargetedReviewCapability(capabilities);
+  const plan = useMemo(() => (enabled ? targetedReviewPlan(draft) : { items: [], batches: [], skipped: [] }), [enabled, draft]);
+  const summary = useMemo(
+    () => (enabled ? prioritizeTargetedSegments(draft, targetedReview) : { flagged: [], checked: 0, unchecked: 0 }),
+    [enabled, draft, targetedReview],
+  );
+  const long = useMemo(() => isLong(draft), [draft]);
+  const semanticOn = Boolean(capabilities?.includes(CAPABILITY_SEMANTIC_REVIEW));
+  const reviewFeatures = useMemo(() => sessionReviewFeatures(capabilities), [capabilities]);
+  const focusedTermIndices = useMemo(() => {
+    if (!enabled || !long || !summary.flagged.length) return [];
+    const tPlan = termPlan(semantic.long, { draft, basis, features: reviewFeatures });
+    return focusedTermOrder(tPlan.order, summary.flagged);
+  }, [enabled, long, summary.flagged, semantic.long, draft, basis, reviewFeatures]);
+  const focusedSemanticViews = useMemo(() => {
+    if (!enabled || !semanticOn || !summary.flagged.length) return [];
+    const { items } = semanticSegmentViews(draft, semantic, basis, reviewFeatures) as { items: PairView[] };
+    const byIndex = new Map<number, PairView>(items.filter(v => v.pair.status === 'ready').map(v => [v.pair.index, v]));
+    return summary.flagged.flatMap(flag => {
+      const view = byIndex.get(flag.index);
+      return view ? [view] : [];
+    });
+  }, [enabled, semanticOn, summary.flagged, draft, semantic, basis, reviewFeatures]);
+  if (!enabled) return null;
+
+  const running = targetedReview.phase === 'running';
+  const runActive = isRunActive(run, pairTranslating);
+  const poolData = pool.kind === 'success' ? pool.data : null;
+  const reviewsClosed = poolData !== null && poolData.reviews.remaining === 0;
+  const translationClosed = poolData !== null && (!poolData.translation_enabled || poolData.translations.remaining === 0 || poolData.characters.remaining === 0);
+  const shown = summary.flagged.slice(0, SEGMENTS_SHOWN);
+  const reason = targetedReview.error
+    ? ((m.rMsg as Record<string, string>)[targetedReview.error.reason]
+      ?? (m.tMsg as Record<string, string>)[targetedReview.error.reason]
+      ?? m.rMsg.fallback)
+    : '';
+  const details = targetedReview.error
+    ? failureDetails(lang, { kind: 'review', reason: targetedReview.error.reason, requestId: targetedReview.error.requestId })
+    : [];
+  const sourceChars = Array.from(draft.source);
+
+  return <section className="layer-panel layer-targeted" aria-labelledby="targeted-review-title" data-layer="targeted" data-phase={targetedReview.phase}>
+    <div className="track-head">
+      <h3 id="targeted-review-title">{l.trTitle}</h3>
+      <p className="track-note">{l.trNote}</p>
+    </div>
+    {plan.items.length === 0 ? <p className="track-note">{l.trNone}</p> : <>
+      <p className="run-estimate">{fill(l.trCost, { n: plan.batches.length })}</p>
+      <div className="actions">
+        <button type="button" className="secondary-button" disabled={running || reviewsClosed || plan.batches.length === 0} onClick={() => void doc.runTargetedReview()}>
+          {running ? l.trRunning : fill(summary.checked ? l.trRerun : l.trRun, { n: plan.items.length - plan.skipped.length })}
+        </button>
+        {long && focusedTermIndices.length > 0 && (
+          <button type="button" className="secondary-button" disabled={runActive || reviewsClosed} onClick={() => doc.startTermRun(focusedTermIndices)}>
+            {fill(l.trFocusTerm, { n: focusedTermIndices.length })}
+          </button>
+        )}
+        {semanticOn && focusedSemanticViews.length > 0 && (
+          <button type="button" className="secondary-button" disabled={runActive || translationClosed} onClick={() => doc.startSemanticRun(focusedSemanticViews, lang)}>
+            {fill(l.trFocusSemantic, { n: focusedSemanticViews.length })}
+          </button>
+        )}
+      </div>
+    </>}
+    <div className="targeted-status" role="status" aria-live="polite">
+      {targetedReview.phase === 'failed' && <p className="review-stale">{fill(l.trFailed, { reason })}{details.length ? ` ${details.join(' ')}` : ''}</p>}
+      {summary.checked > 0 && (summary.flagged.length === 0
+        ? <p className="review-current">{fill(l.trClean, { checked: summary.checked })}</p>
+        : <p>{fill(l.trSummary, { checked: summary.checked, n: summary.flagged.length })}</p>)}
+      {summary.checked > 0 && summary.unchecked > 0 && <p className="track-note">{fill(l.trUnchecked, { n: summary.unchecked })}</p>}
+      {plan.skipped.length > 0 && <p className="track-note">{fill(l.trSkipped, { n: plan.skipped.length })}</p>}
+    </div>
+    {shown.map(flag => {
+      const span: Span = {
+        start: flag.sourceStart,
+        end: flag.sourceEnd,
+        text: sourceChars.slice(flag.sourceStart, flag.sourceEnd).join(''),
+      };
+      return <article className="structure-segment targeted-segment" key={flag.index} data-segment={flag.index} data-priority={flag.priority}>
+        <p className="result-summary">
+          <strong>{fill(sm.segmentLabel, { n: flag.index + 1 })}</strong>
+          {' · '}
+          <span className="rule-badge" data-priority={flag.priority}>{fill(l.trPriority, { p: flag.priority })}</span>
+          {' '}
+          {flag.reasons.map(code => (
+            <span key={code} className="rule-badge" data-reason={code}>{l.trReasons[code] ?? code}</span>
+          ))}
+        </p>
+        <div className="finding-actions">
+          <button type="button" className="text-button" onClick={() => locate('source', span)}>{m.review.jumpSource}</button>
+          {long && <button type="button" className="text-button" onClick={() => doc.selectLongSegment(flag.index)}>{l.trSelectSegment}</button>}
+        </div>
+      </article>;
+    })}
+    {summary.flagged.length > shown.length && <p className="track-note">{fill(sm.longTermsMore, { n: summary.flagged.length - shown.length })}</p>}
+  </section>;
+}
+
+/**
+ * Constrained repair preview (`targeted-repair-v1`): calls `/api/reviews/repair-preview`, displays `safe_to_apply`,
+ * verdict, `term_effect`, and `new_layer1_issues`, and applies to the in-memory edit buffer only on explicit confirmation.
+ */
+export function RepairPreviewBox({ doc, snapshot, lang, pool, segmentIndex, targetSpan, replacement, onApplied }: {
+  doc: WorkbenchController;
+  snapshot: WorkbenchSnapshot;
+  lang: UiLanguage;
+  pool: PoolView;
+  segmentIndex: number;
+  targetSpan: Span;
+  replacement: string;
+  onApplied?: () => void;
+}) {
+  const [loading, setLoading] = useState(false);
+  const [preview, setPreview] = useState<RepairPreviewResult | null>(null);
+  const [error, setError] = useState<{ reason: string; requestId?: string } | null>(null);
+  const enabled = hasTargetedRepairCapability(snapshot.capabilities);
+  if (!enabled) return null;
+
+  const l = semanticMsg(lang).layers;
+  const sm = semanticMsg(lang);
+  const m = msg(lang);
+  const reviewsClosed = pool.kind === 'success' && pool.data.reviews.remaining === 0;
+  const currentCore = doc.segmentTargetCore(segmentIndex);
+  const currentMatches = preview !== null
+    && preview.segmentIndex === segmentIndex
+    && preview.replacement === replacement
+    && preview.targetSpan.start === targetSpan.start
+    && preview.targetSpan.end === targetSpan.end
+    && preview.targetSpan.text === targetSpan.text
+    && currentCore !== null
+    && currentCore === preview.targetCoreBefore;
+  const activePreview = currentMatches ? preview : null;
+  const stalePreview = preview !== null && !currentMatches && preview.segmentIndex === segmentIndex && preview.replacement === replacement;
+  const canConfirm = activePreview !== null && canApplyRepairPreview(activePreview, currentCore);
+
+  async function runPreview() {
+    setLoading(true);
+    setError(null);
+    const out = await doc.previewTargetedRepair({ segmentIndex, targetSpan, replacement });
+    setLoading(false);
+    if (!out.ok) {
+      setPreview(null);
+      setError({ reason: out.reason, ...(out.requestId ? { requestId: out.requestId } : {}) });
+      return;
+    }
+    setPreview(out.preview);
+  }
+
+  function confirmApply() {
+    if (!activePreview) return;
+    const outcome = doc.applyPreviewedRepair(activePreview);
+    if (outcome.applied) {
+      setPreview(null);
+      setError(null);
+      onApplied?.();
+    }
+  }
+
+  const errorText = error
+    ? ((m.rMsg as Record<string, string>)[error.reason] ?? (m.tMsg as Record<string, string>)[error.reason] ?? m.rMsg.fallback)
+    : '';
+  const errorDetails = error
+    ? failureDetails(lang, { kind: 'review', reason: error.reason, requestId: error.requestId })
+    : [];
+  const termEffectText = activePreview
+    ? (activePreview.termEffect === 'none'
+      ? l.rpTermNone
+      : (sm.termEffects[activePreview.termEffect] || activePreview.termEffect))
+    : '';
+
+  return <div className="repair-preview" data-repair-preview="true">
+    <div className="finding-actions">
+      <button type="button" className="text-button" disabled={loading || reviewsClosed || !replacement.trim()} onClick={() => void runPreview()}>
+        {loading ? l.rpRunning : l.rpButton}
+      </button>
+      {activePreview && (
+        <button type="button" className="text-button" onClick={() => { setPreview(null); setError(null); }}>{l.rpClose}</button>
+      )}
+    </div>
+    {error && <p className="review-stale" role="status">{fill(l.rpFailed, { reason: errorText })}{errorDetails.length ? ` ${errorDetails.join(' ')}` : ''}</p>}
+    {stalePreview && <p className="track-note" role="status">{l.rpStale}</p>}
+    {activePreview && (
+      <div
+        className="repair-preview-card"
+        role="status"
+        aria-live="polite"
+        data-safe={activePreview.safeToApply ? 'true' : 'false'}
+        data-verdict={activePreview.verdict}
+        data-term-effect={activePreview.termEffect}
+      >
+        <p className={activePreview.safeToApply ? 'review-current' : 'review-stale'}>
+          <strong>{activePreview.safeToApply ? l.rpSafe : l.rpBlocked}</strong>
+        </p>
+        <p className="review-excerpt"><del>{activePreview.targetSpan.text}</del> → <ins>{activePreview.replacement}</ins></p>
+        <p className="track-note">{l.rpTermLabel}{termEffectText}</p>
+        <p className="track-note">
+          {l.rpLayer1Label}
+          {activePreview.newLayer1Issues.length === 0
+            ? l.rpLayer1None
+            : activePreview.newLayer1Issues.map(rule => l.rules[rule] ?? rule).join(lang === 'en' ? ', ' : '、')}
+        </p>
+        {activePreview.resolvedRules.length > 0 && (
+          <p className="track-note">
+            {l.rpResolvedLabel}
+            {activePreview.resolvedRules.map(rule => l.rules[rule] ?? rule).join(lang === 'en' ? ', ' : '、')}
+          </p>
+        )}
+        {activePreview.attributionCleared && <p className="track-note">{l.rpAttributionCleared}</p>}
+        <p className="track-note">{l.rpNoPersistNote}</p>
+        <div className="actions">
+          <button type="button" className="primary-button" disabled={!canConfirm} onClick={confirmApply}>
+            {l.rpConfirmApply}
+          </button>
+        </div>
+      </div>
+    )}
+  </div>;
 }
 
 /** Layer 3: a reserved place for style suggestions. Off by default; switching it on sends nothing and stores nothing. */

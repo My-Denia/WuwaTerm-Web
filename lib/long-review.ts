@@ -11,6 +11,15 @@ import { scalarToUtf16 } from './review-report.js';
 import { diffSplice, mapRegion, shiftSpan } from './semantic-run.js';
 import { GAP_SEGMENTATION_VERSION, SEGMENT_LIMIT, SEGMENTATION_VERSION, guardPairForRequest, pairSegmentsWithGaps } from './segmentation.ts';
 import { sha256Hex } from './sha256.js';
+import {
+  CAPABILITY_TARGETED_REPAIR,
+  CAPABILITY_TARGETED_REVIEW,
+  SAFE_REPAIR_TERM_EFFECTS,
+  TARGETED_REPAIR_LIMITS,
+  TARGETED_REPAIR_VERSION,
+  TARGETED_REVIEW_LIMITS,
+  targetedReviewBatches,
+} from './targeted-review.js';
 import type {
   Alignment, Basis, ChoiceKind, ChoiceView, Direction, Draft, DraftEditSplices, Pair,
   ReasonValue, RecordStatus, RecordView, Report, Resolution, ScalarOffset, SegmentIndex,
@@ -1866,4 +1875,296 @@ export function reviseSegmentTarget(
   if (start < 0 || start > end || end > chars.length || sliceOf(chars, start, end) !== expected) return { error: 'core_mismatch' };
   if (text === expected) return { error: 'noop' };
   return { target: sliceOf(chars, 0, start) + text + sliceOf(chars, end, chars.length) };
+}
+
+// ---- targeted review (POST /v1/reviews/targets) & repair preview (POST /v1/reviews/repair-preview) ----
+
+export type TargetedReviewReason =
+  | 'structure'
+  | 'numeric_attribution'
+  | 'negation_polarity'
+  | 'term_ambiguity'
+  | 'extreme_length_ratio';
+
+export type TargetedSegmentFlag = {
+  index: SegmentIndex;
+  key: string;
+  priority: number;
+  reasons: TargetedReviewReason[];
+  sourceStart: ScalarOffset;
+  sourceEnd: ScalarOffset;
+  targetStart: ScalarOffset;
+  targetEnd: ScalarOffset;
+};
+
+/**
+ * Session-only state for `targeted-review-v1`: results are keyed by `sourceHash:targetHash` so editing a segment
+ * clears its flag automatically. Never serialized to manuscripts, undo history, or browser storage.
+ */
+export type TargetedReviewState = {
+  phase: 'idle' | 'running' | 'done' | 'failed';
+  results: Record<string, { priority: number; reasons: TargetedReviewReason[] }>;
+  checkedKeys: Record<string, true>;
+  skipped: number;
+  error: { reason: string; requestId?: string } | null;
+};
+
+export type RepairPreviewVerdict = 'safe' | 'blocked';
+
+export type RepairPreviewRequestBody = {
+  repair_version: typeof TARGETED_REPAIR_VERSION;
+  segment_id: string;
+  source: string;
+  target: string;
+  direction: Direction;
+  edit: {
+    target_span: { start: number; end: number; text: string };
+    replacement: string;
+  };
+};
+
+export type RepairPreviewResult = {
+  segmentIndex: SegmentIndex;
+  targetCoreBefore: string;
+  targetSpan: Span;
+  replacement: string;
+  repairedTarget: string;
+  targetRevisionBefore: string;
+  targetRevisionAfter: string;
+  termEffect: string;
+  resolvedRules: string[];
+  newLayer1Issues: string[];
+  attributionCleared: boolean;
+  safeToApply: boolean;
+  verdict: RepairPreviewVerdict;
+  requestId: string;
+};
+
+const TARGETED_KEY = (sourceHash: string, targetHash: string) => `${sourceHash}:${targetHash}`;
+const ISOLATED_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u;
+
+export function hasTargetedReviewCapability(capabilities: readonly string[] | null | undefined): boolean {
+  return Boolean(capabilities?.includes(CAPABILITY_TARGETED_REVIEW));
+}
+
+export function hasTargetedRepairCapability(capabilities: readonly string[] | null | undefined): boolean {
+  return Boolean(capabilities?.includes(CAPABILITY_TARGETED_REPAIR));
+}
+
+export function emptyTargetedReview(): TargetedReviewState {
+  return { phase: 'idle', results: {}, checkedKeys: {}, skipped: 0, error: null };
+}
+
+/**
+ * Plan deterministic `POST /v1/reviews/targets` batches for a draft's checkable segments (ready or untranslated with
+ * non-blank source). Pure and stateless; returns `items`, `batches`, and `skipped`.
+ */
+export function targetedReviewPlan(draft: Draft) {
+  const items = segmentInputs(draft).items.flatMap((item, index) => (
+    (item.pair.status === 'ready' || item.pair.status === 'untranslated') && item.sourceCore.trim()
+      ? [{
+          id: `s${index}`,
+          index: segmentIndex(index),
+          key: TARGETED_KEY(item.sourceHash, item.targetHash),
+          source: item.sourceCore,
+          target: item.targetCore,
+        }]
+      : []
+  ));
+  const { batches, skipped } = targetedReviewBatches(
+    items.map(({ id, source, target }) => ({ id, source, target })),
+    draft.direction,
+    TARGETED_REVIEW_LIMITS.batchBytes,
+  );
+  return { items, batches, skipped };
+}
+
+/**
+ * Resolve current targeted-review flags against the live draft segments, sorted by `(priority, index)`.
+ * Any segment edited after the scan no longer matches its content-hash key and automatically counts as unchecked.
+ */
+export function prioritizeTargetedSegments(
+  draft: Draft,
+  state: TargetedReviewState,
+): { flagged: TargetedSegmentFlag[]; checked: number; unchecked: number } {
+  const { items } = segmentInputs(draft);
+  const flagged: TargetedSegmentFlag[] = [];
+  let checked = 0;
+  let unchecked = 0;
+  items.forEach((item, index) => {
+    const checkable = (item.pair.status === 'ready' || item.pair.status === 'untranslated') && Boolean(item.sourceCore.trim());
+    if (!checkable) return;
+    const key = TARGETED_KEY(item.sourceHash, item.targetHash);
+    if (state.checkedKeys[key]) checked += 1;
+    else unchecked += 1;
+    const hit = state.results[key];
+    if (hit) {
+      flagged.push({
+        index: segmentIndex(index),
+        key,
+        priority: hit.priority,
+        reasons: hit.reasons,
+        sourceStart: item.range.source_start,
+        sourceEnd: item.range.source_end,
+        targetStart: item.range.target_start,
+        targetEnd: item.range.target_end,
+      });
+    }
+  });
+  flagged.sort((a, b) => a.priority - b.priority || a.index - b.index);
+  return { flagged, checked, unchecked };
+}
+
+/** Reorder a planned segment index list so flagged segments run first in `(priority, index)` order. */
+export function prioritizedTermOrder(
+  order: readonly SegmentIndex[],
+  flagged: readonly Pick<TargetedSegmentFlag, 'index' | 'priority'>[],
+): SegmentIndex[] {
+  if (!flagged.length || order.length <= 1) return [...order];
+  const allowed = new Set<number>(order);
+  const first = [...flagged]
+    .filter(item => allowed.has(item.index))
+    .sort((a, b) => a.priority - b.priority || a.index - b.index)
+    .map(item => item.index);
+  if (!first.length) return [...order];
+  const seen = new Set<number>(first);
+  return [...first, ...order.filter(index => !seen.has(index))];
+}
+
+/** Narrow a planned segment index list to only the flagged segments, ordered by `(priority, index)`. */
+export function focusedTermOrder(
+  order: readonly SegmentIndex[],
+  flagged: readonly Pick<TargetedSegmentFlag, 'index' | 'priority'>[],
+): SegmentIndex[] {
+  if (!flagged.length || !order.length) return [];
+  const allowed = new Set<number>(order);
+  return [...flagged]
+    .filter(item => allowed.has(item.index))
+    .sort((a, b) => a.priority - b.priority || a.index - b.index)
+    .map(item => item.index);
+}
+
+/**
+ * Build a bounded `POST /v1/reviews/repair-preview` request from a whole-document target span and candidate
+ * replacement inside `segmentIdx`. Fails closed before network when the span is stale or exceeds Core limits.
+ */
+export function buildRepairPreviewRequest(
+  draft: Draft,
+  segmentIdx: number,
+  wholeTargetSpan: Span,
+  replacement: string,
+): {
+  ok: true;
+  request: RepairPreviewRequestBody;
+  segmentIndex: SegmentIndex;
+  targetCoreBefore: string;
+} | {
+  ok: false;
+  error: 'segment_missing' | 'span_outside_segment' | 'span_mismatch' | 'input_too_long' | 'invalid_replacement';
+} {
+  if (typeof replacement !== 'string' || ISOLATED_SURROGATE.test(replacement)) {
+    return { ok: false, error: 'invalid_replacement' };
+  }
+  const item = segmentInputs(draft).items[segmentIdx];
+  if (!item) return { ok: false, error: 'segment_missing' };
+  const sourceLen = scalars(item.sourceCore).length;
+  const targetChars = scalars(item.targetCore);
+  if (sourceLen > TARGETED_REPAIR_LIMITS.side || targetChars.length > TARGETED_REPAIR_LIMITS.side) {
+    return { ok: false, error: 'input_too_long' };
+  }
+  const coreStart = wholeTargetSpan.start - item.range.target_start;
+  const coreEnd = wholeTargetSpan.end - item.range.target_start;
+  if (!Number.isSafeInteger(coreStart) || !Number.isSafeInteger(coreEnd)
+    || coreStart < 0 || coreEnd < coreStart || coreEnd > targetChars.length) {
+    return { ok: false, error: 'span_outside_segment' };
+  }
+  if (sliceOf(targetChars, coreStart, coreEnd) !== wholeTargetSpan.text) {
+    return { ok: false, error: 'span_mismatch' };
+  }
+  const replacementLen = scalars(replacement).length;
+  if (coreEnd - coreStart > TARGETED_REPAIR_LIMITS.span
+    || replacementLen > TARGETED_REPAIR_LIMITS.replacement
+    || targetChars.length - (coreEnd - coreStart) + replacementLen > TARGETED_REPAIR_LIMITS.side) {
+    return { ok: false, error: 'input_too_long' };
+  }
+  return {
+    ok: true,
+    segmentIndex: segmentIndex(segmentIdx),
+    targetCoreBefore: item.targetCore,
+    request: {
+      repair_version: TARGETED_REPAIR_VERSION,
+      segment_id: `s${segmentIdx}`,
+      source: item.sourceCore,
+      target: item.targetCore,
+      direction: draft.direction,
+      edit: {
+        target_span: { start: coreStart, end: coreEnd, text: wholeTargetSpan.text },
+        replacement,
+      },
+    },
+  };
+}
+
+/**
+ * Summarize a validated `POST /v1/reviews/repair-preview` response into a UI-ready verdict object.
+ * Fails closed: `safeToApply` requires zero introduced Layer 1 issues and a safe `term_effect`.
+ */
+export function summarizeRepairPreview(
+  response: {
+    request_id: string;
+    repaired_target: string;
+    target_revision_before: string;
+    target_revision_after: string;
+    term_effect: string;
+    structure_delta: { resolved_rules: readonly string[]; introduced_rules: readonly string[] };
+    attribution_cleared: boolean;
+    safe_to_apply: boolean;
+  },
+  meta: {
+    segmentIndex: SegmentIndex;
+    targetCoreBefore: string;
+    targetSpan: Span;
+    replacement: string;
+  },
+): RepairPreviewResult {
+  const newLayer1Issues = [...response.structure_delta.introduced_rules];
+  const resolvedRules = [...response.structure_delta.resolved_rules];
+  const safeToApply = Boolean(
+    response.safe_to_apply
+    && newLayer1Issues.length === 0
+    && (SAFE_REPAIR_TERM_EFFECTS as readonly string[]).includes(response.term_effect),
+  );
+  return {
+    segmentIndex: meta.segmentIndex,
+    targetCoreBefore: meta.targetCoreBefore,
+    targetSpan: orderSpan(meta.targetSpan),
+    replacement: meta.replacement,
+    repairedTarget: response.repaired_target,
+    targetRevisionBefore: response.target_revision_before,
+    targetRevisionAfter: response.target_revision_after,
+    termEffect: response.term_effect,
+    resolvedRules,
+    newLayer1Issues,
+    attributionCleared: Boolean(response.attribution_cleared),
+    safeToApply,
+    verdict: safeToApply ? 'safe' : 'blocked',
+    requestId: response.request_id,
+  };
+}
+
+/**
+ * Whether a previewed repair may be applied on explicit user confirmation: requires `safeToApply` and an unchanged
+ * segment target buffer since the preview was computed.
+ */
+export function canApplyRepairPreview(
+  preview: Pick<RepairPreviewResult, 'safeToApply' | 'verdict' | 'targetCoreBefore'> | null | undefined,
+  currentTargetCore: string | null,
+): boolean {
+  return Boolean(
+    preview
+    && preview.safeToApply
+    && preview.verdict === 'safe'
+    && currentTargetCore !== null
+    && currentTargetCore === preview.targetCoreBefore,
+  );
 }
