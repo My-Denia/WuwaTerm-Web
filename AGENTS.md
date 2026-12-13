@@ -45,8 +45,9 @@ label checks. Keep strict response filtering and record both repository SHAs.
 Do not send test Telegram messages or use live production quota for tests.
 Do not commit credentials, private endpoints, identifiable logs, generated
 term databases or upstream game data. Inspect every outgoing diff.
-Repository work does not authorize production deployment, resource rebinding,
-credential changes or database migrations. Preserve the existing hosting binding.
+Deleting production data, changing credentials and spending remain the
+owner's decision. Before changing existing hosting configuration or applying
+a database migration, read the exact current state and keep a rollback record.
 
 ## Review guidelines
 
