@@ -60,9 +60,19 @@ const ANCHOR_SEGMENT_WINDOW = 8;
 const QUOTED_SPAN_RE = /[《「『“]([^《》「」『』“”\n]{1,40})[》」』”]/gu;
 const LATIN_NAME_RE = /[A-Z][A-Za-z0-9'’-]{1,}/gu;
 const CAP_MULTIWORD_RE = /\b[A-Z][A-Za-z0-9'’.-]*(?:\s+(?:(?:of|the|and|in|on|at|to|for|de|la|du)\s+){0,2}[A-Z][A-Za-z0-9'’.-]*){1,4}\b/gu;
-// Parenthetical bilingual form where BOTH sides have explicit boundaries:
-// capitalized multi-word Latin proper noun followed by parenthesized CJK (`Black Shores (黑海岸)`).
-const LATIN_THEN_PAREN_CJK_RE = /\b([A-Z][A-Za-z0-9'’.-]*(?:\s+(?:(?:of|the|and|in|on|at|to|for|de|la|du)\s+){0,2}[A-Z][A-Za-z0-9'’.-]*){1,4})\s*[（(]([\p{Script=Han}][\p{Script=Han}\p{N}·\-]{0,15})[)）]/gu;
+// Bracketed bilingual names, positively bounded forms only (mirrors Core
+// `document_anchor.py`): a whole-line standalone `name（译名）` line, and a Latin
+// proper name annotated with a pure-CJK name in parentheses. Mid-sentence CJK
+// left sides have no reliable word boundary and are never harvested.
+// Positional capture groups only: the ES2017 target rejects named groups.
+const WHOLE_LINE_BRACKET_PARTS_RE = /^([^（(，。；：、,.!?！？「『“”"']{1,30}?)[ \t]*[（(]([^（）()，。；：、,.!?！？「『“”"']{1,30})[）)]$/u;
+// The Latin side keeps strict-Title-Case connectors (of/the/in/on/to/for/and)
+// so `City of Echoes（回音城）` annotates the full name, never just its tail
+// word; `isStrictLatinName` re-validates the captured shape. The consumed
+// prefix enforces the same left boundary as Core's lookbehind.
+const ANNOTATED_LATIN_BRACKET_RE = /(?:^|[^A-Za-z0-9])([A-Z][A-Za-z0-9'’\-]*(?:[ \t]+(?:[A-Z][A-Za-z0-9'’\-]*|of|the|in|on|to|for|and)){0,5})[ \t]*[（(]([\u4e00-\u9fff]{1,12})[）)]/gu;
+const STRICT_TITLE_CONNECTORS: ReadonlySet<string> = new Set(['of', 'the', 'in', 'on', 'to', 'for', 'and']);
+const LATIN_TOKEN_RE = /[A-Za-z][A-Za-z0-9'’\-]*/gu;
 
 const PROMPT_REF_PRIORITY: Readonly<Record<string, number>> = {
   locked_term: 0,
@@ -228,10 +238,70 @@ function isProperQuotedSpan(span: string, isLatinSide: boolean): boolean {
   return true;
 }
 
-function extractQuotedProperSpans(text: string, isLatinSide: boolean): string[] {
+/**
+ * Strict Title Case proper-name shape for a Latin span (mirrors Core
+ * `_is_strict_latin_name`): every content word capitalized, no contractions,
+ * first/last words never function words, and only small connectors
+ * (of/the/in/on/to/for/and) may appear lowercase in the middle.
+ */
+function isStrictLatinName(span: string, minTokens = 1): boolean {
+  if (/[\u4e00-\u9fff]/u.test(span)) return false;
+  const tokens = span.match(LATIN_TOKEN_RE) ?? [];
+  if (tokens.length < minTokens || tokens.length > 6) return false;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i]!;
+    if (token.includes("'") || token.includes('’')) return false;
+    const folded = token.toLowerCase();
+    if (i === 0 || i === tokens.length - 1) {
+      if (!/^[A-Z]/u.test(token) || ENGLISH_FUNCTION_WORDS.has(folded)) return false;
+    } else if (STRICT_TITLE_CONNECTORS.has(folded)) {
+      continue;
+    } else if (!/^[A-Z]/u.test(token) || ENGLISH_FUNCTION_WORDS.has(folded)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+type QuoteSpan = { text: string; kind: 'book' | 'other'; standalone: boolean };
+
+function extractQuotedProperSpans(text: string, isLatinSide: boolean): QuoteSpan[] {
+  const chars = Array.from(text);
   return extractQuotedSpans(text)
-    .map(span => span.text)
-    .filter(span => isProperQuotedSpan(span, isLatinSide));
+    .filter(span => isProperQuotedSpan(span.text, isLatinSide))
+    .map((span) => {
+      // `extractQuotedSpans` coords point at the trimmed inner text, so walk
+      // outward over padding to the real delimiters: `《 无冠者 》` is still a
+      // book title (mirrors Core's span kinds).
+      let open = span.start - 1;
+      while (open >= 0 && (chars[open] === ' ' || chars[open] === '\t')) open -= 1;
+      let close = span.end;
+      while (close < chars.length && (chars[close] === ' ' || chars[close] === '\t')) close += 1;
+      // Only 《...》 is positive title evidence on its own; 「」/『』/“”/"" are
+      // ordinary quotes (mirrors Core's book/other span kinds).
+      const kind = chars[open] === '《' && chars[close] === '》' ? 'book' as const : 'other' as const;
+      const remainder = (
+        chars.slice(0, open >= 0 ? open : span.start).join('')
+        + chars.slice(close + 1).join('')
+      ).replace(/^[\s，。；！？.!?;：:]+/u, '').replace(/[\s，。；！？.!?;：:]+$/u, '');
+      return { text: span.text, kind, standalone: remainder === '' };
+    });
+}
+
+/**
+ * Pair-level quote evidence (mirrors Core): a 《》 title on either side, or an
+ * English side that is a >=2-word strict Title Case name. Single-word ordinary
+ * quotes (`"Run"`, `"Suoming"`) and dialogue quotes never pair. A pair of
+ * ordinary quotes where either side is a standalone whole-line quote is
+ * dialogue, not a name mention (Core `_span_base_clean`); a 《》 title on
+ * either side keeps its whole-line harvest.
+ */
+function hasQuoteEvidence(src: QuoteSpan, tgt: QuoteSpan): boolean {
+  if (src.kind === 'other' && tgt.kind === 'other' && (src.standalone || tgt.standalone)) return false;
+  return src.kind === 'book'
+    || tgt.kind === 'book'
+    || isStrictLatinName(src.text, 2)
+    || isStrictLatinName(tgt.text, 2);
 }
 
 function normalizeCapMultiWord(raw: string): string | null {
@@ -277,11 +347,11 @@ function isConciseNonSentencePhrase(text: string, maxScalars: number): boolean {
   return scalarCount(trimmed) <= maxScalars;
 }
 
-function uniqueStrings(list: readonly string[]): string[] {
+function uniqueQuoteSpans(list: readonly QuoteSpan[]): QuoteSpan[] {
   const seen = new Set<string>();
-  const out: string[] = [];
+  const out: QuoteSpan[] = [];
   for (const item of list) {
-    const key = item.toLowerCase();
+    const key = item.text.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(item);
@@ -345,32 +415,32 @@ function extractSegmentCandidates(
   // 3. Quoted and book-title proper nouns (`《》`, `「」`, `『』`, `“”`, `""`).
   // Eliminate already-known renderings first so ZH/EN modifier order inversions never cross-pair,
   // and pair strictly within aligned lines (never falling back to cross-line pairing).
-  const pairQuotedLists = (rawSrcList: readonly string[], rawTgtList: readonly string[]) => {
-    const srcUnique = uniqueStrings(rawSrcList);
-    const tgtUnique = uniqueStrings(rawTgtList);
+  const pairQuotedLists = (rawSrcList: readonly QuoteSpan[], rawTgtList: readonly QuoteSpan[]) => {
+    const srcUnique = uniqueQuoteSpans(rawSrcList);
+    const tgtUnique = uniqueQuoteSpans(rawTgtList);
     if (srcUnique.length === 0 || tgtUnique.length === 0) return;
-    const remainingSrc: string[] = [];
+    const remainingSrc: QuoteSpan[] = [];
     const consumedTargets = new Set<string>();
     for (const s of srcUnique) {
-      const knownTgt = localKnown.get(s.toLowerCase());
+      const knownTgt = localKnown.get(s.text.toLowerCase());
       if (knownTgt) {
-        const hit = tgtUnique.find(t => t.toLowerCase() === knownTgt.toLowerCase());
+        const hit = tgtUnique.find(t => t.text.toLowerCase() === knownTgt.toLowerCase());
         if (hit) {
-          consumedTargets.add(hit.toLowerCase());
+          consumedTargets.add(hit.text.toLowerCase());
           continue;
         }
       }
-      const verbatim = tgtUnique.find(t => t.toLowerCase() === s.toLowerCase() && !consumedTargets.has(t.toLowerCase()));
+      const verbatim = tgtUnique.find(t => t.text.toLowerCase() === s.text.toLowerCase() && !consumedTargets.has(t.text.toLowerCase()));
       if (verbatim) {
-        record(s, verbatim);
-        consumedTargets.add(verbatim.toLowerCase());
+        if (hasQuoteEvidence(s, verbatim)) record(s.text, verbatim.text);
+        consumedTargets.add(verbatim.text.toLowerCase());
         continue;
       }
       remainingSrc.push(s);
     }
-    const remainingTgt = tgtUnique.filter(t => !consumedTargets.has(t.toLowerCase()));
-    if (remainingSrc.length === 1 && remainingTgt.length === 1) {
-      record(remainingSrc[0]!, remainingTgt[0]!);
+    const remainingTgt = tgtUnique.filter(t => !consumedTargets.has(t.text.toLowerCase()));
+    if (remainingSrc.length === 1 && remainingTgt.length === 1 && hasQuoteEvidence(remainingSrc[0]!, remainingTgt[0]!)) {
+      record(remainingSrc[0]!.text, remainingTgt[0]!.text);
     }
   };
 
@@ -404,23 +474,84 @@ function extractSegmentCandidates(
     }
   }
 
-  // 4b. Inline bilingual parenthetical forms with explicit boundaries on both sides (`Black Shores (黑海岸)`).
-  // Never guess unbounded CJK prefixes before `（Latin）`.
-  for (const match of targetText.matchAll(LATIN_THEN_PAREN_CJK_RE)) {
-    const latin = normalizeCapMultiWord(match[1]!);
-    const cjk = match[2]!.trim();
-    if (!latin || !cjk) continue;
-    if (scalarCount(cjk) > maxSide || scalarCount(latin) > maxSide) continue;
-    if (direction === 'en' && surfaceMatchInText(sourceText, cjk)) {
-      record(cjk, latin);
-    } else if (direction === 'zh' && surfaceMatchInText(sourceText, latin)) {
-      record(latin, cjk);
+  // 4b. Bracketed bilingual names, positively bounded forms only (mirrors Core):
+  // a whole-line standalone `name（译名）` on both aligned lines (one side retained
+  // verbatim anchors the pair), or a Latin proper name annotated with a pure-CJK
+  // name. Mid-sentence CJK brackets are never harvested, and never guess
+  // unbounded CJK prefixes before `（Latin）`.
+  const wholeLineSideOk = (token: string): boolean => {
+    if (!token) return false;
+    const latinTokens = token.match(LATIN_TOKEN_RE) ?? [];
+    if (latinTokens.length > 0) return isStrictLatinName(latinTokens.join(' '));
+    const len = scalarCount(token);
+    return len >= 1 && len <= 6;
+  };
+  const wholeLineBracket = (line: string): [string, string] | null => {
+    const candidate = line.trim().replace(LIST_MARKER_RE, '');
+    const match = WHOLE_LINE_BRACKET_PARTS_RE.exec(candidate);
+    if (!match) return null;
+    const left = match[1]!.trim();
+    const right = match[2]!.trim();
+    if (!wholeLineSideOk(left) || !wholeLineSideOk(right)) return null;
+    return left && right ? [left, right] : null;
+  };
+  const annotatedBrackets = (line: string): Array<[string, string]> => {
+    const out: Array<[string, string]> = [];
+    for (const match of line.matchAll(ANNOTATED_LATIN_BRACKET_RE)) {
+      const latin = match[1]!;
+      if (isStrictLatinName(latin)) out.push([latin, match[2]!]);
+    }
+    return out;
+  };
+  if (sameLineCount) {
+    for (let i = 0; i < srcLines.length; i += 1) {
+      const srcLineText = srcLines[i]!.text;
+      const tgtLineText = tgtLines[i]!.text;
+      const srcWhole = wholeLineBracket(srcLineText);
+      const tgtWhole = wholeLineBracket(tgtLineText);
+      if (srcWhole && tgtWhole) {
+        const [srcLeft, srcRight] = srcWhole;
+        const [tgtLeft, tgtRight] = tgtWhole;
+        if (srcLeft === tgtLeft && srcRight !== tgtRight) record(srcRight, tgtRight);
+        else if (srcRight === tgtRight && srcLeft !== tgtLeft) record(srcLeft, tgtLeft);
+        else if (srcLeft === tgtRight && srcRight === tgtLeft) record(srcLeft, tgtLeft);
+        continue;
+      }
+      const srcAnnotations = annotatedBrackets(srcLineText);
+      const tgtAnnotations = annotatedBrackets(tgtLineText);
+      const matchedLatin = new Set(
+        srcAnnotations.map(([latin]) => latin).filter(latin => tgtAnnotations.some(([tgtLatin]) => tgtLatin === latin)),
+      );
+      for (const [srcLatin, srcCjk] of srcAnnotations) {
+        if (!matchedLatin.has(srcLatin)) continue;
+        for (const [tgtLatin, tgtCjk] of tgtAnnotations) {
+          if (tgtLatin === srcLatin && tgtCjk !== srcCjk) record(srcCjk, tgtCjk);
+        }
+      }
+      if (srcAnnotations.length > 0 && tgtAnnotations.length === 0) {
+        for (const [latin, cjk] of srcAnnotations) {
+          if (surfaceMatchInText(tgtLineText, cjk)) record(latin, cjk);
+          else if (surfaceMatchInText(tgtLineText, latin)) record(cjk, latin);
+        }
+      } else if (tgtAnnotations.length > 0 && srcAnnotations.length === 0) {
+        for (const [latin, cjk] of tgtAnnotations) {
+          if (surfaceMatchInText(srcLineText, cjk)) record(cjk, latin);
+          else if (surfaceMatchInText(srcLineText, latin)) record(latin, cjk);
+        }
+      }
     }
   }
 
   // 4c. Capitalized multi-word proper nouns preserved verbatim in target prose (excluding parenthetical source glosses).
+  // A noun annotated with a parenthetical gloss on either side is owned by
+  // the bracket step above, not by verbatim preservation (no self-pairs).
+  const annotatedLatins = new Set([
+    ...annotatedBrackets(sourceText).map(([latin]) => latin),
+    ...annotatedBrackets(targetText).map(([latin]) => latin),
+  ]);
   const targetWithoutParens = targetText.replace(/[（(][^()（）\n]*[)）]/gu, ' ');
   for (const noun of extractCapMultiWordNouns(sourceText)) {
+    if (annotatedLatins.has(noun)) continue;
     const tgtHit = surfaceMatchInText(targetWithoutParens, noun);
     if (tgtHit && scalarCount(tgtHit) <= maxSide) {
       record(noun, tgtHit);

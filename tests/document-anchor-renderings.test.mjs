@@ -82,13 +82,17 @@ test('extractEstablishedRenderings extracts verified prompt_references (includin
     { direction: 'en' },
   );
 
+  // `“鸣式”` / `"Threnodian"` no longer harvests: a single-word ordinary quote
+  // is dialogue, never an established name (Core `established-renderings-v1`
+  // cases `single_word_ordinary_quote_rejected` / `standalone_dialogue_quote_rejected`).
+  // The freed cap slot lets segment 1's reversed-order `瑝珑 -> Huanglong` resolve here too.
   assert.deepEqual(extracted, [
     { source: '心', target: 'Hsin' },
     { source: '秧秧', target: 'Yangyang' },
     { source: '黑海岸', target: 'Black Shores' },
-    { source: '鸣式', target: 'Threnodian' },
     { source: '乘霄山', target: 'Mt. Firmament' },
     { source: 'Black Shores Archive', target: 'Black Shores Archive' },
+    { source: '瑝珑', target: 'Huanglong' },
   ]);
 
   // Verify reversed-order quote elimination resolves 瑝珑 -> Huanglong unambiguously when within cap.
@@ -143,6 +147,51 @@ test('extractEstablishedRenderings extracts verified prompt_references (includin
       { direction: 'zh' },
     ),
     [{ source: 'Black Shores', target: '黑海岸' }],
+  );
+  // Annotated Latin names keep strict-Title-Case connectors: the full name
+  // harvests, never just its tail word, and never as a verbatim self-pair.
+  assert.deepEqual(
+    extractEstablishedRenderings(
+      [
+        {
+          source: 'we went to City of Echoes.',
+          target: '我们去了 City of Echoes（回音城）。',
+        },
+      ],
+      { direction: 'zh' },
+    ),
+    [{ source: 'City of Echoes', target: '回音城' }],
+  );
+
+  // Regression: padding inside book-title marks (`《 无冠者 》`) keeps 《》
+  // evidence, because span coords point at the trimmed inner text.
+  assert.deepEqual(
+    extractEstablishedRenderings(
+      [
+        {
+          source: '他提到了《 无冠者 》。',
+          target: 'He mentioned "Crownless".',
+        },
+      ],
+      { direction: 'en' },
+    ),
+    [{ source: '无冠者', target: 'Crownless' }],
+  );
+
+  // Regression: a standalone whole-line ordinary quote is dialogue on both
+  // sides, never an established name -- even as a strict two-word Title Case
+  // span. (A 《》 title keeps its whole-line harvest; see oversizeSide below.)
+  assert.deepEqual(
+    extractEstablishedRenderings(
+      [
+        {
+          source: '“赶快离开”',
+          target: '"Leave Quickly"',
+        },
+      ],
+      { direction: 'en' },
+    ),
+    [],
   );
 
   // 2. Cap strictly at <= 6 pairs; when >6 candidates exist, currentSource relevance keeps matching pairs inside cap.
