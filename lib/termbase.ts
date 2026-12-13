@@ -304,10 +304,13 @@ export type PromoteCandidate = {
   direction: TermbaseDirection;
   kind?: TermbaseKind;
   note?: string;
+  /** When true, updates an existing same-source entry (same direction, normalized source) in place so the new target takes effect. */
+  replaceSameSource?: boolean;
 };
 
 export type PromoteResult =
   | { status: 'added'; entry: TermbaseEntry; entries: TermbaseEntry[] }
+  | { status: 'updated'; entry: TermbaseEntry; previousTarget: string; entries: TermbaseEntry[] }
   | { status: 'duplicate'; entry: TermbaseEntry }
   | { status: 'incomplete'; source: string; target: string; direction: TermbaseDirection; kind: TermbaseKind }
   | { status: 'invalid'; error: 'field_too_long' | 'field_invalid' | 'list_full' | 'list_too_large'; field?: 'source' | 'target' | 'note'; max?: number };
@@ -323,9 +326,21 @@ export function findMatchingTermbaseEntry(
   return entries.find(e => e.direction === candidate.direction && e.source === source && e.target === target) ?? null;
 }
 
+/** Finds the first entry in `entries` sharing the same `direction` and normalized `source` surface. */
+export function findSameSourceTermbaseEntry(
+  entries: readonly TermbaseEntry[],
+  candidate: { source: string; direction: TermbaseDirection },
+): TermbaseEntry | null {
+  const normalized = candidate.source.trim().toLowerCase();
+  if (!normalized) return null;
+  return entries.find(e => e.direction === candidate.direction && e.source.trim().toLowerCase() === normalized) ?? null;
+}
+
 /**
  * Promote a reviewed/edited pair into the in-memory personal termbase without mutating any document text or homographs.
  * Defaults `kind` to `'preferred_term'`, enforces the same strict v1 limits and size cap, and reports duplicates cleanly.
+ * When `candidate.replaceSameSource` is true and a same-source entry exists with a different target, updates it in place
+ * so `selectUserGlossaryReferences` immediately uses the new rendering.
  */
 export function promoteTermbaseEntry(
   entries: readonly TermbaseEntry[],
@@ -360,11 +375,39 @@ export function promoteTermbaseEntry(
   const existing = findMatchingTermbaseEntry(entries, { source, target, direction });
   if (existing) return { status: 'duplicate', entry: existing };
 
+  const stamp = termbaseNow(now);
+  const sameSource = candidate.replaceSameSource
+    ? findSameSourceTermbaseEntry(entries, { source, direction })
+    : null;
+
+  if (sameSource) {
+    const updatedNote = note || sameSource.note;
+    const updatedEntry: TermbaseEntry = {
+      ...sameSource,
+      source,
+      target,
+      kind,
+      note: updatedNote,
+      updated_at: stamp,
+    };
+    const next = entries.map(item => (item.id === sameSource.id ? updatedEntry : item));
+    try {
+      serializeTermbase({ format: TERMBASE_FORMAT, schema_version: 1, updated_at: stamp, entries: next });
+    } catch (error) {
+      if (error instanceof TermbaseError && error.code === 'termbase_too_large') {
+        return { status: 'invalid', error: 'list_too_large' };
+      }
+      return { status: 'invalid', error: 'field_invalid', field: 'source' };
+    }
+    const validated = validateTermbase({ format: TERMBASE_FORMAT, schema_version: 1, updated_at: stamp, entries: next });
+    const persisted = validated.entries.find(e => e.id === sameSource.id) ?? updatedEntry;
+    return { status: 'updated', entry: persisted, previousTarget: sameSource.target, entries: validated.entries };
+  }
+
   if (entries.length >= MAX_TERMBASE_ENTRIES) {
     return { status: 'invalid', error: 'list_full' };
   }
 
-  const stamp = termbaseNow(now);
   const entry: TermbaseEntry = {
     id: nextEntryId(entries),
     source,

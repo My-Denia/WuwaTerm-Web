@@ -2,6 +2,22 @@
 // Pure and deterministic: mirrors Core's `extract_document_anchor` and `bounded_anchor_parts`,
 // plus optional established (source, target) renderings from earlier segments in the manuscript.
 import { USER_MEMORY_CONTEXT_LIMITS } from './knowledge-query.js';
+import {
+  ENGLISH_FUNCTION_WORDS,
+  HAS_HAN_RE,
+  HEADING_RE,
+  LIST_MARKER_RE,
+  PURE_NUMBER_OR_PUNCT_RE,
+  SENTENCE_PUNCT_RE,
+  cleanControlText,
+  clipScalars,
+  extractHeadingSpan,
+  extractQuotedSpans,
+  extractSpeakerSpan,
+  scalarCount,
+  splitNonEmptyLines,
+  surfaceMatchInText,
+} from './text-surface-helpers.ts';
 
 export type DocumentAnchorRenderingPayload = {
   source: string;
@@ -15,48 +31,45 @@ export type DocumentAnchorPayload = {
   established_renderings?: DocumentAnchorRenderingPayload[];
 };
 
+export type EstablishedRenderingPromptRef = {
+  kind: string;
+  source: string;
+  zh: string;
+  en: string;
+};
+
+export type EstablishedRenderingSegment = {
+  source: string;
+  target: string;
+  promptReferences?: readonly EstablishedRenderingPromptRef[] | null;
+};
+
+export type ExtractEstablishedRenderingsOptions = {
+  direction: 'en' | 'zh';
+  /** Explicit human-confirmed renderings that take priority (first-wins). */
+  explicit?: readonly DocumentAnchorRenderingPayload[];
+  /** Optional current segment source text used to keep relevant renderings within the 6-pair cap. */
+  currentSource?: string;
+  /** Optional cap override, clamped to `USER_MEMORY_CONTEXT_LIMITS.documentAnchorEstablishedRenderings` (6). */
+  maxPairs?: number;
+  /** Optional total scalar budget, clamped to `USER_MEMORY_CONTEXT_LIMITS.documentAnchorTotal` (420). */
+  maxTotalScalars?: number;
+};
+
 const ANCHOR_SEGMENT_WINDOW = 8;
-const HEADING_RE = /^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$/;
 const QUOTED_SPAN_RE = /[《「『“]([^《》「」『』“”\n]{1,40})[》」』”]/gu;
 const LATIN_NAME_RE = /[A-Z][A-Za-z0-9'’-]{1,}/gu;
-const LIST_MARKER_RE = /^[ \t]*(?:[-*+>]|[0-9]+[.)])[ \t]+/;
-const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/gu;
+const CAP_MULTIWORD_RE = /\b[A-Z][A-Za-z0-9'’.-]*(?:\s+(?:(?:of|the|and|in|on|at|to|for|de|la|du)\s+){0,2}[A-Z][A-Za-z0-9'’.-]*){1,4}\b/gu;
+// Parenthetical bilingual form where BOTH sides have explicit boundaries:
+// capitalized multi-word Latin proper noun followed by parenthesized CJK (`Black Shores (黑海岸)`).
+const LATIN_THEN_PAREN_CJK_RE = /\b([A-Z][A-Za-z0-9'’.-]*(?:\s+(?:(?:of|the|and|in|on|at|to|for|de|la|du)\s+){0,2}[A-Z][A-Za-z0-9'’.-]*){1,4})\s*[（(]([\p{Script=Han}][\p{Script=Han}\p{N}·\-]{0,15})[)）]/gu;
 
-const ENGLISH_FUNCTION_WORDS = new Set([
-  'a', 'about', 'across', 'after', 'again', 'against', 'all', 'along',
-  'also', 'although', 'among', 'an', 'and', 'another', 'any', 'are',
-  'around', 'as', 'at', 'be', 'because', 'before', 'behind', 'being',
-  'below', 'beside', 'between', 'beyond', 'both', 'but', 'by', 'can',
-  'could', 'despite', 'did', 'do', 'does', 'during', 'each', 'either',
-  'else', 'even', 'every', 'except', 'far', 'few', 'for', 'from',
-  'further', 'had', 'has', 'have', 'he', 'her', 'here', 'hers',
-  'herself', 'him', 'himself', 'his', 'how', 'however', 'i', 'if',
-  'in', 'inside', 'into', 'is', 'it', 'its', 'itself', 'just', 'may',
-  'me', 'might', 'more', 'most', 'much', 'must', 'my', 'myself',
-  'neither', 'no', 'nor', 'not', 'now', 'of', 'off', 'on', 'once',
-  'only', 'or', 'other', 'our', 'ours', 'ourselves', 'out', 'outside',
-  'over', 'own', 'same', 'she', 'should', 'since', 'so', 'some',
-  'still', 'such', 'than', 'that', 'the', 'their', 'theirs', 'them',
-  'themselves', 'then', 'there', 'these', 'they', 'this', 'those',
-  'though', 'through', 'thus', 'to', 'today', 'too', 'toward', 'towards',
-  'under', 'unless', 'until', 'up', 'upon', 'us', 'very', 'was', 'we',
-  'were', 'what', 'when', 'where', 'whether', 'which', 'while', 'who',
-  'whom', 'why', 'will', 'with', 'within', 'without', 'would', 'yet',
-  'you', 'your', 'yours', 'yourself', 'yourselves',
-]);
-
-function cleanText(text: string): string {
-  return text.replace(LONE_SURROGATE, '').replaceAll('\u0000', '');
-}
-
-function clipScalars(text: string, limit: number): string {
-  const chars = Array.from(text);
-  return chars.length <= limit ? text : chars.slice(0, limit).join('');
-}
-
-function scalarCount(text: string): number {
-  return Array.from(text).length;
-}
+const PROMPT_REF_PRIORITY: Readonly<Record<string, number>> = {
+  locked_term: 0,
+  user_glossary: 1,
+  dictionary_reference: 2,
+  domain_knowledge: 3,
+};
 
 function headingOf(line: string): string | null {
   const match = HEADING_RE.exec(line);
@@ -155,14 +168,14 @@ export function extractDocumentAnchor(
 
   const rawEntities = activeEntitiesOf(preceding);
 
-  const topic = clipScalars(cleanText(rawTopic).trim(), USER_MEMORY_CONTEXT_LIMITS.documentAnchorTopic);
-  const sectionHeading = clipScalars(cleanText(rawHeading).trim(), USER_MEMORY_CONTEXT_LIMITS.documentAnchorHeading);
+  const topic = clipScalars(cleanControlText(rawTopic).trim(), USER_MEMORY_CONTEXT_LIMITS.documentAnchorTopic);
+  const sectionHeading = clipScalars(cleanControlText(rawHeading).trim(), USER_MEMORY_CONTEXT_LIMITS.documentAnchorHeading);
   let used = scalarCount(topic) + scalarCount(sectionHeading);
 
   const activeEntities: string[] = [];
   for (const item of rawEntities) {
     if (activeEntities.length >= USER_MEMORY_CONTEXT_LIMITS.documentAnchorEntities) break;
-    const entity = clipScalars(cleanText(item), USER_MEMORY_CONTEXT_LIMITS.documentAnchorEntity).trim();
+    const entity = clipScalars(cleanControlText(item), USER_MEMORY_CONTEXT_LIMITS.documentAnchorEntity).trim();
     if (!entity || activeEntities.includes(entity)) continue;
     const len = scalarCount(entity);
     if (used + len > USER_MEMORY_CONTEXT_LIMITS.documentAnchorBase) break;
@@ -174,8 +187,8 @@ export function extractDocumentAnchor(
   const seenRenderings = new Set<string>();
   for (const item of establishedRenderings) {
     if (renderings.length >= USER_MEMORY_CONTEXT_LIMITS.documentAnchorEstablishedRenderings) break;
-    const source = clipScalars(cleanText(item.source), USER_MEMORY_CONTEXT_LIMITS.documentAnchorRenderingSide).trim();
-    const target = clipScalars(cleanText(item.target), USER_MEMORY_CONTEXT_LIMITS.documentAnchorRenderingSide).trim();
+    const source = clipScalars(cleanControlText(item.source), USER_MEMORY_CONTEXT_LIMITS.documentAnchorRenderingSide).trim();
+    const target = clipScalars(cleanControlText(item.target), USER_MEMORY_CONTEXT_LIMITS.documentAnchorRenderingSide).trim();
     if (!source || !target) continue;
     const key = `${source.toLowerCase()}\u0000${target.toLowerCase()}`;
     if (seenRenderings.has(key)) continue;
@@ -196,4 +209,302 @@ export function extractDocumentAnchor(
     active_entities: activeEntities,
     ...(renderings.length > 0 ? { established_renderings: renderings } : {}),
   };
+}
+
+function isProperQuotedSpan(span: string, isLatinSide: boolean): boolean {
+  const trimmed = span.trim();
+  if (!trimmed || PURE_NUMBER_OR_PUNCT_RE.test(trimmed) || SENTENCE_PUNCT_RE.test(trimmed)) return false;
+  if (trimmed.endsWith('.') || trimmed.includes(', ') || trimmed.includes('，')) return false;
+  const len = scalarCount(trimmed);
+  if (len > USER_MEMORY_CONTEXT_LIMITS.documentAnchorRenderingSide) return false;
+  if (isLatinSide) {
+    if (len < 2 || len > 50) return false;
+    const words = trimmed.split(/\s+/u).filter(Boolean);
+    if (words.length > 6) return false;
+    if (words.length === 1 && ENGLISH_FUNCTION_WORDS.has(words[0]!.toLowerCase())) return false;
+  } else if (len < 1 || len > 24) {
+    return false;
+  }
+  return true;
+}
+
+function extractQuotedProperSpans(text: string, isLatinSide: boolean): string[] {
+  return extractQuotedSpans(text)
+    .map(span => span.text)
+    .filter(span => isProperQuotedSpan(span, isLatinSide));
+}
+
+function normalizeCapMultiWord(raw: string): string | null {
+  const words = raw.trim().split(/\s+/u).filter(Boolean);
+  while (words.length > 0 && ENGLISH_FUNCTION_WORDS.has(words[0]!.toLowerCase())) {
+    words.shift();
+  }
+  while (words.length > 0 && ENGLISH_FUNCTION_WORDS.has(words[words.length - 1]!.toLowerCase())) {
+    words.pop();
+  }
+  if (words.length < 2 || words.length > 5) return null;
+  let contentCapCount = 0;
+  for (const word of words) {
+    if (ENGLISH_FUNCTION_WORDS.has(word.toLowerCase())) continue;
+    if (!/^[A-Z]/u.test(word)) return null;
+    contentCapCount += 1;
+  }
+  if (contentCapCount < 2) return null;
+  const joined = words.join(' ');
+  const len = scalarCount(joined);
+  if (len < 4 || len > USER_MEMORY_CONTEXT_LIMITS.documentAnchorRenderingSide) return null;
+  return joined;
+}
+
+function extractCapMultiWordNouns(text: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const match of text.matchAll(CAP_MULTIWORD_RE)) {
+    const normalized = normalizeCapMultiWord(match[0]!);
+    if (!normalized) continue;
+    const key = normalized.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(normalized);
+  }
+  return out;
+}
+
+function isConciseNonSentencePhrase(text: string, maxScalars: number): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || PURE_NUMBER_OR_PUNCT_RE.test(trimmed) || SENTENCE_PUNCT_RE.test(trimmed)) return false;
+  if (trimmed.endsWith('.') || trimmed.includes('，') || trimmed.includes(', ')) return false;
+  return scalarCount(trimmed) <= maxScalars;
+}
+
+function uniqueStrings(list: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of list) {
+    const key = item.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
+function extractSegmentCandidates(
+  segment: EstablishedRenderingSegment,
+  direction: 'en' | 'zh',
+  knownBySource: ReadonlyMap<string, string>,
+): DocumentAnchorRenderingPayload[] {
+  const sourceText = cleanControlText(segment.source ?? '');
+  const targetText = cleanControlText(segment.target ?? '');
+  if (!sourceText.trim() || !targetText.trim()) return [];
+
+  const out: DocumentAnchorRenderingPayload[] = [];
+  const localKnown = new Map<string, string>(knownBySource);
+  const maxSide = USER_MEMORY_CONTEXT_LIMITS.documentAnchorRenderingSide;
+  const record = (source: string, target: string) => {
+    out.push({ source, target });
+    const key = source.toLowerCase();
+    if (!localKnown.has(key)) localKnown.set(key, target);
+  };
+
+  // 1. Verified `prompt_references` from Core responses (highest confidence; covers single-char names like 心 -> Hsin).
+  if (Array.isArray(segment.promptReferences) && segment.promptReferences.length > 0) {
+    const rankedRefs = segment.promptReferences
+      .map((ref, idx) => ({ ref, idx, prio: PROMPT_REF_PRIORITY[ref.kind] }))
+      .filter((item): item is { ref: EstablishedRenderingPromptRef; idx: number; prio: number } => item.prio !== undefined)
+      .sort((a, b) => a.prio - b.prio || a.idx - b.idx);
+
+    for (const { ref } of rankedRefs) {
+      const rawSrc = cleanControlText(ref.source || (direction === 'en' ? ref.zh : ref.en)).trim();
+      const rawTgt = cleanControlText(direction === 'en' ? ref.en : ref.zh).trim();
+      if (!rawSrc || !rawTgt) continue;
+      if (scalarCount(rawSrc) > maxSide || scalarCount(rawTgt) > maxSide) continue;
+      if (surfaceMatchInText(sourceText, rawSrc) && surfaceMatchInText(targetText, rawTgt)) {
+        record(rawSrc, rawTgt);
+      }
+    }
+  }
+
+  const srcIsLatin = direction === 'zh';
+  const tgtIsLatin = direction === 'en';
+  const srcLines = splitNonEmptyLines(sourceText);
+  const tgtLines = splitNonEmptyLines(targetText);
+  const sameLineCount = srcLines.length > 0 && srcLines.length === tgtLines.length;
+
+  // 2. Line-aligned speaker tags (e.g. `秧秧：...` <-> `Yangyang: ...`).
+  if (sameLineCount) {
+    for (let i = 0; i < srcLines.length; i += 1) {
+      const srcSpeaker = extractSpeakerSpan(srcLines[i]!, { stripListMarker: true, isLatinSide: srcIsLatin });
+      const tgtSpeaker = extractSpeakerSpan(tgtLines[i]!, { stripListMarker: true, isLatinSide: tgtIsLatin });
+      if (srcSpeaker && tgtSpeaker && scalarCount(srcSpeaker.text) <= maxSide && scalarCount(tgtSpeaker.text) <= maxSide) {
+        record(srcSpeaker.text, tgtSpeaker.text);
+      }
+    }
+  }
+
+  // 3. Quoted and book-title proper nouns (`《》`, `「」`, `『』`, `“”`, `""`).
+  // Eliminate already-known renderings first so ZH/EN modifier order inversions never cross-pair,
+  // and pair strictly within aligned lines (never falling back to cross-line pairing).
+  const pairQuotedLists = (rawSrcList: readonly string[], rawTgtList: readonly string[]) => {
+    const srcUnique = uniqueStrings(rawSrcList);
+    const tgtUnique = uniqueStrings(rawTgtList);
+    if (srcUnique.length === 0 || tgtUnique.length === 0) return;
+    const remainingSrc: string[] = [];
+    const consumedTargets = new Set<string>();
+    for (const s of srcUnique) {
+      const knownTgt = localKnown.get(s.toLowerCase());
+      if (knownTgt) {
+        const hit = tgtUnique.find(t => t.toLowerCase() === knownTgt.toLowerCase());
+        if (hit) {
+          consumedTargets.add(hit.toLowerCase());
+          continue;
+        }
+      }
+      const verbatim = tgtUnique.find(t => t.toLowerCase() === s.toLowerCase() && !consumedTargets.has(t.toLowerCase()));
+      if (verbatim) {
+        record(s, verbatim);
+        consumedTargets.add(verbatim.toLowerCase());
+        continue;
+      }
+      remainingSrc.push(s);
+    }
+    const remainingTgt = tgtUnique.filter(t => !consumedTargets.has(t.toLowerCase()));
+    if (remainingSrc.length === 1 && remainingTgt.length === 1) {
+      record(remainingSrc[0]!, remainingTgt[0]!);
+    }
+  };
+
+  if (sameLineCount) {
+    for (let i = 0; i < srcLines.length; i += 1) {
+      pairQuotedLists(
+        extractQuotedProperSpans(srcLines[i]!.text, srcIsLatin),
+        extractQuotedProperSpans(tgtLines[i]!.text, tgtIsLatin),
+      );
+    }
+  }
+
+  // 4. Capitalized multi-word proper nouns:
+  // 4a. Heading-aligned short proper nouns (`## 乘霄山` <-> `## Mt. Firmament`).
+  if (sameLineCount) {
+    for (let i = 0; i < srcLines.length; i += 1) {
+      const srcHeading = extractHeadingSpan(srcLines[i]!)?.text ?? null;
+      const tgtHeading = extractHeadingSpan(tgtLines[i]!)?.text ?? null;
+      if (!srcHeading || !tgtHeading) continue;
+      if (direction === 'en') {
+        const cap = normalizeCapMultiWord(tgtHeading);
+        if (cap && cap === tgtHeading && isConciseNonSentencePhrase(srcHeading, 16) && HAS_HAN_RE.test(srcHeading)) {
+          record(srcHeading, tgtHeading);
+        }
+      } else {
+        const cap = normalizeCapMultiWord(srcHeading);
+        if (cap && cap === srcHeading && isConciseNonSentencePhrase(tgtHeading, 16) && HAS_HAN_RE.test(tgtHeading)) {
+          record(srcHeading, tgtHeading);
+        }
+      }
+    }
+  }
+
+  // 4b. Inline bilingual parenthetical forms with explicit boundaries on both sides (`Black Shores (黑海岸)`).
+  // Never guess unbounded CJK prefixes before `（Latin）`.
+  for (const match of targetText.matchAll(LATIN_THEN_PAREN_CJK_RE)) {
+    const latin = normalizeCapMultiWord(match[1]!);
+    const cjk = match[2]!.trim();
+    if (!latin || !cjk) continue;
+    if (scalarCount(cjk) > maxSide || scalarCount(latin) > maxSide) continue;
+    if (direction === 'en' && surfaceMatchInText(sourceText, cjk)) {
+      record(cjk, latin);
+    } else if (direction === 'zh' && surfaceMatchInText(sourceText, latin)) {
+      record(latin, cjk);
+    }
+  }
+
+  // 4c. Capitalized multi-word proper nouns preserved verbatim in target prose (excluding parenthetical source glosses).
+  const targetWithoutParens = targetText.replace(/[（(][^()（）\n]*[)）]/gu, ' ');
+  for (const noun of extractCapMultiWordNouns(sourceText)) {
+    const tgtHit = surfaceMatchInText(targetWithoutParens, noun);
+    if (tgtHit && scalarCount(tgtHit) <= maxSide) {
+      record(noun, tgtHit);
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Pure, deterministic incremental extraction of `document_anchor.established_renderings` from
+ * earlier completed/confirmed segments (and optional explicit human choices).
+ *
+ * Enforces first-wins deduplication by normalized source surface so an established rendering from
+ * an earlier segment cannot drift later, and strictly caps output to at most 6 pairs, <= 60 scalars
+ * per side, and <= 420 total scalars.
+ */
+export function extractEstablishedRenderings(
+  segments: readonly EstablishedRenderingSegment[],
+  options: ExtractEstablishedRenderingsOptions,
+): DocumentAnchorRenderingPayload[] {
+  const maxPairs = Math.max(
+    0,
+    Math.min(
+      USER_MEMORY_CONTEXT_LIMITS.documentAnchorEstablishedRenderings,
+      Math.trunc(options.maxPairs ?? USER_MEMORY_CONTEXT_LIMITS.documentAnchorEstablishedRenderings),
+    ),
+  );
+  const maxTotal = Math.max(
+    0,
+    Math.min(
+      USER_MEMORY_CONTEXT_LIMITS.documentAnchorTotal,
+      Math.trunc(options.maxTotalScalars ?? USER_MEMORY_CONTEXT_LIMITS.documentAnchorTotal),
+    ),
+  );
+  if (maxPairs === 0 || maxTotal === 0) return [];
+
+  const maxSide = USER_MEMORY_CONTEXT_LIMITS.documentAnchorRenderingSide;
+  const deduped: DocumentAnchorRenderingPayload[] = [];
+  const seenSources = new Map<string, string>();
+
+  const pushPair = (rawSource: string, rawTarget: string, clipOversize: boolean) => {
+    const cleanedSource = cleanControlText(rawSource).trim();
+    const cleanedTarget = cleanControlText(rawTarget).trim();
+    if (!cleanedSource || !cleanedTarget) return;
+    if (!clipOversize && (scalarCount(cleanedSource) > maxSide || scalarCount(cleanedTarget) > maxSide)) {
+      return;
+    }
+    const source = clipScalars(cleanedSource, maxSide).trim();
+    const target = clipScalars(cleanedTarget, maxSide).trim();
+    if (!source || !target) return;
+    const key = source.toLowerCase();
+    if (seenSources.has(key)) return;
+    seenSources.set(key, target);
+    deduped.push({ source, target });
+  };
+
+  if (options.explicit) {
+    for (const item of options.explicit) {
+      pushPair(item.source, item.target, true);
+    }
+  }
+
+  for (const segment of segments) {
+    for (const item of extractSegmentCandidates(segment, options.direction, seenSources)) {
+      pushPair(item.source, item.target, false);
+    }
+  }
+
+  const ordered = options.currentSource && deduped.length > maxPairs
+    ? [
+        ...deduped.filter(pair => surfaceMatchInText(options.currentSource!, pair.source) !== null),
+        ...deduped.filter(pair => surfaceMatchInText(options.currentSource!, pair.source) === null),
+      ]
+    : deduped;
+
+  const out: DocumentAnchorRenderingPayload[] = [];
+  let usedScalars = 0;
+  for (const pair of ordered) {
+    if (out.length >= maxPairs) break;
+    const pairLen = scalarCount(pair.source) + scalarCount(pair.target);
+    if (usedScalars + pairLen > maxTotal) continue;
+    out.push(pair);
+    usedScalars += pairLen;
+  }
+  return out;
 }

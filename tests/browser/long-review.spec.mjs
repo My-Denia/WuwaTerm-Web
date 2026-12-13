@@ -53,8 +53,8 @@ test('a saved long manuscript reopens with its results, choices and position; an
   await page.locator('[data-group-filter="all"]').click();
   await findingIn(page, 1).getByRole('button', { name: M.review.adopt, exact: true }).click();
   await findingIn(page, 2).getByRole('button', { name: M.review.notTerm, exact: true }).click();
-  // SPEC Writing "Choices": adding a choice to a done record makes it stale.
-  expect(await termStates(page)).toEqual(['current', 'stale', 'stale', 'current']);
+  // SPEC Writing "Choices": adding a choice to a done record makes it stale (poll waits for SemanticWorkbench's deferred view commit).
+  await expect.poll(() => termStates(page)).toEqual(['current', 'stale', 'stale', 'current']);
   // Step 6, first bullet: source hash, direction and basis unchanged, so one request each carries the confirmed choice.
   await run(page, rec, 6);
   expect(rec.reviews[4].resolutions).toEqual([ADOPTED]);
@@ -302,7 +302,7 @@ test('segment checks send alignments by the SPEC rule, and automatic corresponde
   await page.locator('.alignment-panel summary').click();
   await page.getByRole('button', { name: M.review.alignmentClear, exact: true }).click();
   // [] is a real input that differs from omitting the key: the alignment input changed, so both results are stale.
-  expect(await termStates(page)).toEqual(['stale', 'stale']);
+  await expect.poll(() => termStates(page)).toEqual(['stale', 'stale']);
   await run(page, rec, 4);
   expect(rec.reviews.slice(2).map(b => b.alignments)).toEqual([[], []]);
   await page.getByRole('button', { name: S.useAutoAlignment, exact: true }).click();

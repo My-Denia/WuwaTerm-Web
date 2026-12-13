@@ -443,6 +443,12 @@ footer div { display:flex; gap:20px; }
 .my-memory-segment-nav { display:flex; flex-wrap:wrap; gap:8px; }
 .my-memory-segment-nav .text-button { min-height:28px; padding:0 2px; font-size:12px; }
 .my-memory-confirm-btn { width:100%; }
+.my-memory-promote-bar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px 10px; margin-top:10px; padding:8px 10px; border:1px solid var(--line-strong); border-radius:8px; background:var(--raised); font-size:12px; line-height:1.5; overflow-wrap:anywhere; }
+.my-memory-promote-btn { flex:1 1 auto; text-align:left; font-size:12px; padding:6px 10px; }
+.my-memory-promote-dismiss { flex:0 0 auto; min-height:28px; padding:0 4px; font-size:12px; color:var(--muted); }
+.my-memory-promote-done { border-color:var(--ok-line); background:var(--ok-bg); color:var(--ok-text); }
+.my-memory-promote-error { border-color:var(--warn-line); background:var(--warn-bg); color:var(--warn-text); }
+.my-memory-promote-text { margin:0; }
 .my-memory-status-strip { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
 .my-memory-status-pill { display:inline-flex; align-items:center; max-width:100%; padding:2px 8px; border:1px solid var(--line); border-radius:8px; background:var(--raised); color:var(--muted); font-size:11px; line-height:1.5; overflow-wrap:anywhere; }
 .my-memory-dict-status[data-dict-state="verified"],.my-memory-dict-status[data-dict-state="legacy"] { border-color:var(--ok-line); background:var(--ok-bg); color:var(--ok-text); }

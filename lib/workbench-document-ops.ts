@@ -223,6 +223,10 @@ export function applyMemorySuggestion(host: WorkbenchHost, activeIndex: number, 
   );
   const { sourceRevision: nextSourceRevision, targetRevision: nextTargetRevision } = nextDraftRevisions(state, nextDraft);
   const segmentSourceText = sourceSegments[activeIndex]?.text ?? draft.source;
+  host.recordTranslationBaseline(draft.direction, segmentSourceText, {
+    targetText: suggestionText,
+    promptReferences: null,
+  });
   host.commit({
     draft: nextDraft,
     ...(outcome.splice ? { splices: { target: outcome.splice } } : {}),
@@ -787,6 +791,21 @@ export async function translateInReviewDocument(host: WorkbenchHost, options: { 
       },
       ...(documentPromptReference ? { documentPromptReference } : {}),
     });
+    const refItems = resolvedReferences?.items ?? null;
+    host.recordTranslationBaseline(nextDirection, source, {
+      targetText: translated,
+      promptReferences: refItems,
+    });
+    const srcParas = segmentParagraphs(source);
+    const tgtParas = segmentParagraphs(translated);
+    if (srcParas.length > 1 && srcParas.length === tgtParas.length) {
+      for (let i = 0; i < srcParas.length; i += 1) {
+        host.recordTranslationBaseline(nextDirection, srcParas[i]!.text, {
+          targetText: tgtParas[i]!.text,
+          promptReferences: refItems,
+        });
+      }
+    }
     host.onPoolRefresh();
   } catch (cause) {
     if (!host.rt.disposed && !abort.signal.aborted && host.rt.docGeneration === mine) {

@@ -11,10 +11,12 @@ import {
   tmDisplayMatchBasis,
 } from '../../../lib/tm-live-provenance';
 import { describeTmSegmentAlignment, resolveActiveSegment, type TmSegmentCursor } from '../../../lib/tm-segment';
+import type { TmLexicalTermReference } from '../../../lib/tm-term-promote';
 import {
   TranslationMemoryError,
   type TmConfirmCandidate,
   type TmConfirmResult,
+  type TmDirection,
   type TmEntry,
   type TmErrorCode,
   type TmFile,
@@ -300,6 +302,77 @@ export function useTmWorkspace(options: {
     return outcome;
   }
 
+  const getTermPromoteContext = useCallback((direction: TmDirection, segmentSource: string): {
+    beforeTarget: string | null;
+    promptReferences: TmLexicalTermReference[];
+  } => {
+    const trimmedSource = segmentSource.trim();
+    if (!trimmedSource) return { beforeTarget: null, promptReferences: [] };
+    const snap = doc.getSnapshot();
+    const baseline = doc.getTranslationBaseline(direction, trimmedSource);
+    const refs: TmLexicalTermReference[] = [];
+    const pushRefs = (items: readonly TmLexicalTermReference[] | null | undefined) => {
+      if (!items) return;
+      for (const item of items) refs.push(item);
+    };
+
+    pushRefs(baseline?.promptReferences);
+    if (snap.documentPromptReference?.sourceText.trim() === trimmedSource) {
+      pushRefs(snap.documentPromptReference.references?.items);
+    }
+    for (const rec of Object.values(snap.segmentPromptReferences)) {
+      if (rec.sourceText.trim() === trimmedSource) {
+        pushRefs(rec.references?.items);
+      }
+    }
+
+    let beforeTarget: string | null = baseline?.targetText ?? null;
+    const latestReport = snap.reports.at(-1) ?? null;
+    if (latestReport && latestReport.direction === direction && latestReport.source.trim() === trimmedSource) {
+      if (beforeTarget === null && latestReport.target.trim()) {
+        beforeTarget = latestReport.target;
+      }
+      for (const finding of latestReport.report.findings) {
+        if (finding.target_span?.text && finding.source_span?.text) {
+          refs.push({
+            source: finding.source_span.text,
+            zh: direction === 'en' ? finding.source_span.text : finding.target_span.text,
+            en: direction === 'en' ? finding.target_span.text : finding.source_span.text,
+            kind: 'dictionary_reference',
+          });
+        }
+      }
+    }
+    if (beforeTarget === null) {
+      for (let i = snap.semantic.results.length - 1; i >= 0; i -= 1) {
+        const res = snap.semantic.results[i];
+        if (res && res.sentSource.trim() === trimmedSource && res.sentTarget.trim()) {
+          beforeTarget = res.sentTarget;
+          break;
+        }
+      }
+    }
+    return { beforeTarget, promptReferences: refs };
+  }, [doc]);
+
+  const getDocumentEpoch = useCallback(() => doc.getSnapshot().documentEpoch, [doc]);
+
+  const recordConfirmedTmBaseline = useCallback((
+    direction: TmDirection,
+    segmentSource: string,
+    confirmedTarget: string,
+    expectedEpoch?: number,
+  ) => {
+    if (expectedEpoch !== undefined && doc.getSnapshot().documentEpoch !== expectedEpoch) {
+      return;
+    }
+    const existing = doc.getTranslationBaseline(direction, segmentSource);
+    doc.recordTranslationBaseline(direction, segmentSource, {
+      targetText: confirmedTarget,
+      promptReferences: existing?.promptReferences ?? null,
+    });
+  }, [doc]);
+
   return {
     tmEntries,
     setTmEntries,
@@ -316,5 +389,8 @@ export function useTmWorkspace(options: {
     getConfirmTmBasis,
     tmPersistence,
     applyMemorySuggestion,
+    getTermPromoteContext,
+    getDocumentEpoch,
+    recordConfirmedTmBaseline,
   };
 }
