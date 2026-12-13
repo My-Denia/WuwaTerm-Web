@@ -104,7 +104,13 @@ test('Web CI path classifier routes docs, app, contract, self-host and unknown c
     public: false, checks: false, browser: false, selfhost: false, contract: false,
   });
   assert.deepEqual(classify(['app/page.tsx']), {
-    public: true, checks: true, browser: true, selfhost: false, contract: false,
+    public: true, checks: true, browser: true, selfhost: true, contract: false,
+  });
+  assert.deepEqual(classify(['lib/wuwaterm-proxy.js']), {
+    public: true, checks: true, browser: true, selfhost: true, contract: true,
+  });
+  assert.deepEqual(classify([]), {
+    public: true, checks: true, browser: true, selfhost: true, contract: true,
   });
   assert.deepEqual(classify(['contracts/backend-ref.txt']), {
     public: true, checks: true, browser: false, selfhost: false, contract: true,

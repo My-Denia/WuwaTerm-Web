@@ -1,15 +1,20 @@
 // Falsifiable isolation checks for the two CI builds.
 //
-// public:   the vinext artifact in dist/ exists, no self-host output
-//           (.next-selfhost/) sits next to it, and no client-emitted file
-//           carries the self-host `/private` base path. Secret scanning
-//           itself is `npm run verify:no-client-secret`, run alongside.
+// public:   the vinext artifact in dist/ exists and no self-host output
+//           (.next-selfhost/) sits next to it. Secret and base-path
+//           scanning of the client bundle (including `/private`) is
+//           `npm run verify:no-client-secret`, run alongside in the
+//           same job before upload.
 // selfhost: the Next standalone output exists under .next-selfhost/,
 //           the public dist/ and vinext .next/ trees were not created,
-//           and no client-emitted self-host file carries a server-only
-//           environment name or a synthetic secret canary. The
-//           `/private` base path is expected here and is not a finding;
-//           the standalone smoke test proves it is actually applied.
+//           no client-emitted self-host file is a source map, and none
+//           carries a server-only environment name (including
+//           WUWATERM_WEB_EDGE_SECRET) or a synthetic secret canary.
+//           The `/private` base path is expected here and is not a
+//           finding; the standalone smoke test proves it is applied.
+//
+// Client-secret needles are imported from verify-no-client-secret.mjs
+// so both checks share one definition.
 //
 // Usage: node scripts/check-ci-artifact-isolation.mjs <public|selfhost> [root]
 import assert from 'node:assert/strict';
@@ -17,23 +22,14 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { extname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { requireBuiltArtifact } from './check-built-artifact.mjs';
+import { serverEnvNames, syntheticCanaries } from './verify-no-client-secret.mjs';
 
 const mode = process.argv[2];
-const root = process.argv[3]
-  ? join(process.argv[3])
-  : fileURLToPath(new URL('../', import.meta.url));
+const root = process.argv[3] ?? fileURLToPath(new URL('../', import.meta.url));
 
-const serverEnvNames = [
-  'WUWATERM_API_BASE_URL',
-  'WUWATERM_API_ALLOWED_HOST',
-  'WUWATERM_SITE_DEVICE_TOKEN',
-];
-const syntheticCanaries = [
-  'SYNTHETIC_DEVICE_SENTINEL_74A1C9',
-  'SYNTHETIC_PRODUCT_TOKEN_61E8',
-  'not-a-real-service.invalid',
-  'api.wuwaterm-test.net',
-];
+// `/private` is the configured self-host base path, so it is expected
+// in this output; every other shared canary applies unchanged.
+const clientCanaries = syntheticCanaries.filter((canary) => canary !== '/private');
 const scanExtensions = new Set(['.html', '.js', '.css', '.json']);
 
 function* walk(directory) {
@@ -44,7 +40,7 @@ function* walk(directory) {
   }
 }
 
-function scan(roots, needles, label) {
+function scanClientFiles(roots, needles, label) {
   let scanned = 0;
   for (const emittedRoot of roots) {
     const absolute = join(root, emittedRoot);
@@ -66,8 +62,7 @@ if (mode === 'public') {
   requireBuiltArtifact(root);
   assert.equal(existsSync(join(root, '.next-selfhost')), false,
     'public build polluted by self-host output (.next-selfhost present)');
-  const scanned = scan(['dist/client', 'dist/assets'], ['/private'], 'public isolation');
-  console.log(`check-ci-artifact-isolation public PASS (${scanned} client artifacts scanned, no /private, no .next-selfhost)`);
+  console.log('check-ci-artifact-isolation public PASS (dist present, no .next-selfhost; client secrets and /private covered by verify:no-client-secret)');
 } else if (mode === 'selfhost') {
   const standalone = join(root, '.next-selfhost', 'standalone');
   assert.equal(existsSync(join(standalone, 'server.js')), true,
@@ -76,12 +71,17 @@ if (mode === 'public') {
     'self-host build polluted the public dist/ output');
   assert.equal(existsSync(join(root, '.next')), false,
     'self-host build polluted the vinext .next/ output (distDir must stay .next-selfhost)');
-  const scanned = scan(
+  const staticRoot = join(standalone, '.next-selfhost', 'static');
+  assert.equal(existsSync(staticRoot), true, 'self-host client static output missing');
+  for (const file of walk(staticRoot)) {
+    assert.notEqual(extname(file), '.map', `${relative(root, file)} is an unexpected client source map`);
+  }
+  const scanned = scanClientFiles(
     ['.next-selfhost/standalone/.next-selfhost/static'],
-    [...serverEnvNames, ...syntheticCanaries],
+    [...serverEnvNames, ...clientCanaries],
     'selfhost isolation',
   );
-  console.log(`check-ci-artifact-isolation selfhost PASS (${scanned} client artifacts scanned, no server env names, no dist/ or .next/)`);
+  console.log(`check-ci-artifact-isolation selfhost PASS (${scanned} client artifacts scanned, no server env names, no source maps, no dist/ or .next/)`);
 } else {
   console.error('usage: check-ci-artifact-isolation.mjs <public|selfhost> [root]');
   process.exitCode = 2;

@@ -31,11 +31,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/checkout@v7
-        if: github.event_name == 'pull_request'
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          path: .ci-base
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
@@ -48,11 +43,11 @@ jobs:
         run: |
           set -euo pipefail
           classifier=.github/scripts/classify-ci-changes.mjs
-          if [ "$EVENT_NAME" = "pull_request" ] && [ -f .ci-base/.github/scripts/classify-ci-changes.mjs ]; then
-            classifier=.ci-base/.github/scripts/classify-ci-changes.mjs
-          fi
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            git diff --name-only "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed-paths.txt"
+            git diff --no-renames --name-only "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed-paths.txt"
+            if git show "$BASE_SHA:.github/scripts/classify-ci-changes.mjs" > "$RUNNER_TEMP/classify-ci-changes.mjs" 2>/dev/null; then
+              classifier="$RUNNER_TEMP/classify-ci-changes.mjs"
+            fi
             node "$classifier" --files "$RUNNER_TEMP/changed-paths.txt" >> "$GITHUB_OUTPUT"
           else
             node "$classifier" --all >> "$GITHUB_OUTPUT"
@@ -274,17 +269,21 @@ jobs:
           require() {
             name="$1"; required="$2"; result="$3"
             echo "${name} required=${required} result=${result}"
-            if [ "$required" = "true" ]; then
-              if [ "$result" != "success" ]; then
-                echo "::error::${name} was routed but ended as ${result}"
-                exit 1
-              fi
-            else
-              case "$result" in
-                success|skipped) ;;
-                *) echo "::error::${name} was not routed but ended as ${result}"; exit 1 ;;
-              esac
-            fi
+            case "$required" in
+              true)
+                if [ "$result" != "success" ]; then
+                  echo "::error::${name} was routed but ended as ${result}"
+                  exit 1
+                fi ;;
+              false)
+                case "$result" in
+                  success|skipped) ;;
+                  *) echo "::error::${name} was not routed but ended as ${result}"; exit 1 ;;
+                esac ;;
+              *)
+                echo "::error::${name} routing output is '${required}', expected true or false"
+                exit 1 ;;
+            esac
           }
           require build-public "$PUBLIC_REQUIRED" "$BUILD_PUBLIC_RESULT"
           require checks "$CHECKS_REQUIRED" "$CHECKS_RESULT"

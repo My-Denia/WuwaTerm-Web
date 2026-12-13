@@ -33,10 +33,15 @@ The `Web CI` workflow gates `web` across the routed jobs (`changes`,
 `build-public`, `checks`, `selfhost`, sharded `browser`, `contract`),
 with Node 24 and npm 11.6.2. Routing, by changed path with fail-wide
 defaults, is in `.github/scripts/classify-ci-changes.mjs`: docs-only
-pull requests run none of the build jobs; app and test changes run the
-single public build plus `checks` and `browser`; self-host, proxy,
-build-config and dependency changes also run `selfhost`; contract,
-API/BFF and dependency changes also run `contract`. Pushes to `main`
+pull requests run none of the build jobs; app (`app/**`), `lib/**`,
+`public/**` and test changes run the single public build plus `checks`
+and `browser`, and also `selfhost` because both builds compile that
+surface (pure `contracts/**`, `tests/contracts/**`, `tests/built/**`
+and `tests/browser/**` changes skip `selfhost`); `lib/**` including
+`lib/runtime/**`, `tests/helpers/**`, `tests/fixtures/**` and
+`tests/legacy/**` also run `contract` because the cross-repository
+contract job imports and executes them, as do contract data, API/BFF
+and dependency changes. Pushes to `main`
 and manual runs always take the full set. `build-public` runs
 `npm run build` once, verifies the client bundle, checks public/self-host
 output isolation (`scripts/check-ci-artifact-isolation.mjs`) and uploads

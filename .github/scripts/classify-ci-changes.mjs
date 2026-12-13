@@ -40,10 +40,13 @@ function classify(path) {
     // The same-origin proxy runs in both builds and fronts the BFF.
     enable(Object.keys(ALL));
   } else if (p.startsWith('lib/generated/') || p.startsWith('app/api/')) {
-    // Shared contract types and BFF routes.
-    enable(['public', 'checks', 'browser', 'contract']);
+    // Shared contract types and BFF routes. Both ship in the self-host
+    // build too, so the standalone smoke must cover them.
+    enable(['public', 'checks', 'browser', 'selfhost', 'contract']);
   } else if (p.startsWith('lib/runtime/')) {
-    enable(['selfhost', 'checks']);
+    // The Node runtime is self-host only, but the contract job imports
+    // and executes parts of lib/ directly.
+    enable(['selfhost', 'checks', 'contract']);
   } else if (p === 'instrumentation.ts') {
     enable(['public', 'checks', 'selfhost']);
   } else if (
@@ -52,13 +55,27 @@ function classify(path) {
     p === 'tests/node-runtime.test.mjs' ||
     p === 'tests/private-auth.test.mjs'
   ) {
-    enable(['selfhost', 'checks']);
+    enable(['selfhost', 'checks', 'contract']);
   } else if (p.startsWith('tests/built/')) {
     enable(['public', 'checks']);
-  } else if (p.startsWith('tests/browser/') || p.startsWith('tests/')) {
+  } else if (p.startsWith('tests/browser/')) {
     enable(['public', 'checks', 'browser']);
-  } else if (p.startsWith('app/') || p.startsWith('lib/') || p.startsWith('public/')) {
+  } else if (p.startsWith('tests/helpers/') || p.startsWith('tests/fixtures/')) {
+    // Shared test support: the contract job executes fixtures and
+    // helpers against the pinned backend and Windows trees.
+    enable(['public', 'checks', 'browser', 'contract']);
+  } else if (p.startsWith('tests/legacy/')) {
+    enable(['public', 'checks', 'contract']);
+  } else if (p.startsWith('tests/')) {
     enable(['public', 'checks', 'browser']);
+  } else if (p.startsWith('lib/')) {
+    // lib/ is imported by the app, the BFF, the contract tests and the
+    // self-host runtime alike.
+    enable(['public', 'checks', 'browser', 'selfhost', 'contract']);
+  } else if (p.startsWith('app/') || p.startsWith('public/')) {
+    // Shipped in both builds; the self-host webpack build and smoke
+    // cover this surface.
+    enable(['public', 'checks', 'browser', 'selfhost']);
   } else {
     // Unknown path: run everything rather than guessing it is inert.
     enable(Object.keys(ALL));
