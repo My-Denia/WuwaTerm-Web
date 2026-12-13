@@ -381,7 +381,6 @@ export function promoteTermbaseEntry(
     : null;
 
   if (sameSource) {
-    const normalizedSource = source.toLowerCase();
     const updatedNote = note || sameSource.note;
     const updatedEntry: TermbaseEntry = {
       ...sameSource,
@@ -391,17 +390,7 @@ export function promoteTermbaseEntry(
       note: updatedNote,
       updated_at: stamp,
     };
-    const next: TermbaseEntry[] = [];
-    for (const item of entries) {
-      if (item.id === sameSource.id) {
-        next.push(updatedEntry);
-        continue;
-      }
-      if (item.direction === direction && item.source.trim().toLowerCase() === normalizedSource) {
-        continue;
-      }
-      next.push(item);
-    }
+    const next = entries.map(item => (item.id === sameSource.id ? updatedEntry : item));
     try {
       serializeTermbase({ format: TERMBASE_FORMAT, schema_version: 1, updated_at: stamp, entries: next });
     } catch (error) {

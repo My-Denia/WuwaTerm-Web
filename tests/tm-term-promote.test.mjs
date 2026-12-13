@@ -120,9 +120,13 @@ test('extractTmLexicalTermCandidate extracts single lexical edits from prompt re
     action: 'add',
   });
 
-  // Positive 6 (Blocker 4): Existing termbase entry refined to a new rendering proposes an in-place update
-  // so `selectUserGlossaryReferences` immediately returns the new target instead of the stale old one.
-  const existingMainCarry = [existingEntry({ source: '主C', target: 'Main Carry' })];
+  // Positive 6: Existing termbase entry refined to a new rendering proposes an in-place update
+  // of the first matching entry so `selectUserGlossaryReferences` immediately returns the new target
+  // while preserving any secondary same-source entries and their notes intact.
+  const existingMainCarry = [
+    existingEntry({ id: 'tb-001', source: '主C', target: 'Main Carry', note: 'primary role' }),
+    existingEntry({ id: 'tb-002', source: '主C', target: 'Main Attacker', note: 'alt phrasing' }),
+  ];
   const fromRefinedEntry = extractTmLexicalTermCandidate({
     sourceText: '今汐作为主C出场。',
     beforeTarget: 'Jinhsi enters as Main Carry.',
@@ -146,7 +150,8 @@ test('extractTmLexicalTermCandidate extracts single lexical edits from prompt re
   );
   assert.equal(updatedTermbase.status, 'updated');
   assert.equal(updatedTermbase.previousTarget, 'Main Carry');
-  assert.equal(updatedTermbase.entries.length, 1);
+  assert.equal(updatedTermbase.entries.length, 2);
+  assert.deepEqual(updatedTermbase.entries[1], existingMainCarry[1]);
   assert.deepEqual(selectUserGlossaryReferences(updatedTermbase.entries, '今汐作为主C出场。', 'en'), [
     {
       id: 'tb-001',
@@ -154,7 +159,7 @@ test('extractTmLexicalTermCandidate extracts single lexical edits from prompt re
       target: 'Main DPS',
       direction: 'en',
       kind: 'preferred_term',
-      note: '',
+      note: 'primary role',
     },
   ]);
 
