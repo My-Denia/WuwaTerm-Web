@@ -16,8 +16,8 @@ import type { StructureBatchResult, StructureBatchSegmentInput } from './wasm/in
 /** Pinned static asset path and manifest metadata for `wuwaterm_text_kernel_wasm.wasm`. */
 export const STRUCTURE_KERNEL_WASM_PATH = '/wasm/wuwaterm_text_kernel_wasm.wasm';
 export const STRUCTURE_KERNEL_VERSION = '0.1.0';
-export const STRUCTURE_KERNEL_SOURCE_COMMIT = '8ab1b19189e8d542f565768090ee792c892e344f';
-export const STRUCTURE_KERNEL_WASM_SHA256 = '42ef76df8f14bab16e13dfcab258b573939befe3ada90a926df9f6632cde0051';
+export const STRUCTURE_KERNEL_SOURCE_COMMIT = 'ce6c97d2a0bfc1a0ab38373970025e939c6c6778';
+export const STRUCTURE_KERNEL_WASM_SHA256 = '439c30d169a81cf31dab828071e3e85df52e6f44efa721acad957883234a3b0c';
 export const STRUCTURE_KERNEL_TIMEOUT_MS = 10_000;
 
 export type LocalStructureFailureReason =
