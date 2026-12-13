@@ -76,6 +76,12 @@ git clone https://github.com/My-Denia/WuwaTerm.git /path/to/backend
 git -C /path/to/backend checkout --detach "$(cat contracts/backend-ref.txt)"
 git clone https://github.com/My-Denia/WuwaTerm-Windows.git /path/to/windows
 git -C /path/to/windows checkout --detach "$(cat contracts/windows-ref.txt)"
+# Core v0.23.0+ requires the native _wuwaterm_text_kernel extension (no
+# pure-Python fallback); build and install its wheel first. This needs a
+# Rust toolchain (cargo) on PATH, exactly as in the contract CI job:
+python -m pip install maturin==1.16.0
+WUWATERM_KERNEL_SOURCE_COMMIT="$(cat contracts/backend-ref.txt)" maturin build --locked --release --manifest-path /path/to/backend/crates/wuwaterm-text-kernel-py/Cargo.toml --interpreter python --out /tmp/wuwaterm-native-wheel
+python -m pip install --force-reinstall /tmp/wuwaterm-native-wheel/*.whl
 python -m pip install -e '/path/to/backend[dev]'
 WUWATERM_BACKEND_ROOT=/path/to/backend WUWATERM_WINDOWS_ROOT=/path/to/windows npm run test:contract
 cd /path/to/backend

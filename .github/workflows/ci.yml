@@ -234,7 +234,51 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+      # Core v0.23.0+ has no pure-Python text-kernel fallback: the runtime
+      # requires the _wuwaterm_text_kernel extension. Build it from the
+      # pinned backend checkout (same maturin shape as Core CI's
+      # native-wheel job) before installing the backend; a pin without
+      # the abi3 kernel source skips the build and keeps working.
+      - name: Check for the abi3 native kernel source
+        id: kernel-check
+        run: |
+          set -euo pipefail
+          if [ -f backend/crates/wuwaterm-text-kernel-py/Cargo.toml ] && grep -q 'abi3-py311' backend/crates/wuwaterm-text-kernel-py/Cargo.toml; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Set up Rust
+        if: steps.kernel-check.outputs.present == 'true'
+        uses: dtolnay/rust-toolchain@1.98.1
+      - name: Install maturin
+        if: steps.kernel-check.outputs.present == 'true'
+        run: python -m pip install --upgrade pip "maturin==1.16.0"
+      - name: Build and install the native text kernel wheel
+        if: steps.kernel-check.outputs.present == 'true'
+        env:
+          WUWATERM_KERNEL_SOURCE_COMMIT: ${{ steps.backend.outputs.revision }}
+        run: |
+          set -euo pipefail
+          maturin build --locked --release \
+            --manifest-path backend/crates/wuwaterm-text-kernel-py/Cargo.toml \
+            --interpreter python --out dist-native-wheel
+          wheels=(dist-native-wheel/*.whl)
+          test "${#wheels[@]}" -eq 1
+          python -m pip install --force-reinstall "${wheels[0]}"
       - run: python -m pip install -e './backend[dev]'
+      - name: Verify the native text kernel loads
+        if: steps.kernel-check.outputs.present == 'true'
+        env:
+          SOURCE_COMMIT: ${{ steps.backend.outputs.revision }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          import _wuwaterm_text_kernel as kernel
+          import wuwaterm
+          assert kernel.SOURCE_COMMIT == os.environ["SOURCE_COMMIT"], kernel.SOURCE_COMMIT
+          PY
       - run: npm run test:contract
         env:
           WUWATERM_BACKEND_ROOT: ${{ github.workspace }}/backend

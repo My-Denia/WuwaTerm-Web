@@ -1,6 +1,6 @@
 // Explicit in-memory Translation Memory, portable format `wuwaterm-tm-v1` (ADR 0023 / MY-491).
 //
-// Pure and in memory only: strict reader, canonical writer, confirmation helper, and 4-tier matcher.
+// Pure and in memory only: strict reader, canonical writer, confirmation helper, lookup index, and 4-tier matcher.
 // Never touches browser storage (localStorage / sessionStorage / IndexedDB), network, or `.wuwaterm` manuscripts.
 import { sha256Hex } from './sha256.js';
 
@@ -743,52 +743,79 @@ export function recheckTmMatchFreshness(
   );
 }
 
+/** One TM occurrence in a lookup index, with its lookup keys precomputed once. */
+export type TmLookupIndexEntry = {
+  entry: TmEntry;
+  /** Position in the indexed list; the final, always-unique tie-breaker. */
+  order: number;
+  normalizedSource: string;
+  numericMaskedSource: string;
+};
+
 /**
- * Matches confirmed TM entries against `source` in `direction`, ranked by:
- * `context_exact` > `exact` > `numeric_variant` > `normalized_exact`,
- * then `use_count` desc, then parsed `updated_at` instant desc.
+ * Direction-scoped buckets over a fixed TM entry list, keyed by raw source,
+ * normalized source, and numeric-masked source. Build once for a batch of
+ * lookups and reuse it for every query in the batch, so each entry is
+ * normalized and masked once instead of once per query. The index is a
+ * snapshot of the list it was built from: rebuild it after entries change.
  */
-export function matchTranslationMemory(
-  entries: readonly TmEntry[],
-  source: string,
-  direction: TmDirection,
-  options: TmMatchOptions = {},
-): TmMatch[] {
-  if (!entries.length || !source) return [];
+export type TmLookupIndex = {
+  size: number;
+  byExactSource: ReadonlyMap<string, readonly TmLookupIndexEntry[]>;
+  byNormalizedSource: ReadonlyMap<string, readonly TmLookupIndexEntry[]>;
+  byNumericMaskedSource: ReadonlyMap<string, readonly TmLookupIndexEntry[]>;
+};
+
+type TmLookupQuery = {
+  norm: string;
+  masked: string;
+  prevHash: string | null;
+  nextHash: string | null;
+  allowContextExact: boolean;
+  currentTermsDbRevision: string | null;
+  currentGameVersion: string | null;
+  limit: number;
+};
+
+function prepareTmLookup(source: string, options: TmMatchOptions): TmLookupQuery | null {
   const norm = normalizeSource(source);
   if (!norm || source.includes('\u0000') || LONE_SURROGATE.test(source) || scalarLength(source) > TM_LIMITS.source.max) {
-    return [];
+    return null;
   }
   const rawLimit = options.limit ?? 5;
   const limit = Math.max(1, Math.min(MAX_LOOKUP_LIMIT, Math.trunc(rawLimit)));
   const neighbourTooLong = (value: string | null | undefined): boolean =>
     typeof value === 'string' && value.trim().length > 0 && scalarLength(value) > TM_LIMITS.source.max;
   const allowContextExact = !neighbourTooLong(options.prevSource) && !neighbourTooLong(options.nextSource);
-  const prevHash = allowContextExact ? contextHash(options.prevSource) : null;
-  const nextHash = allowContextExact ? contextHash(options.nextSource) : null;
-  const currentTerms = options.currentTermsDbRevision ?? null;
-  const currentGame = options.currentGameVersion ?? null;
-  const masked = numericMask(source);
+  return {
+    norm,
+    masked: numericMask(source),
+    prevHash: allowContextExact ? contextHash(options.prevSource) : null,
+    nextHash: allowContextExact ? contextHash(options.nextSource) : null,
+    allowContextExact,
+    currentTermsDbRevision: options.currentTermsDbRevision ?? null,
+    currentGameVersion: options.currentGameVersion ?? null,
+    limit,
+  };
+}
 
-  const candidates: { match: TmMatch; order: number }[] = [];
-  for (let idx = 0; idx < entries.length; idx += 1) {
-    const entry = entries[idx]!;
-    if (entry.direction !== direction) continue;
-    let kind: TmMatchKind | null = null;
-    if (entry.source_text === source) {
-      kind = exactKind(entry, prevHash, nextHash, allowContextExact);
-    } else if (normalizeSource(entry.source_text) === norm) {
-      kind = TM_MATCH_NORMALIZED_EXACT;
-    } else if (numericMask(entry.source_text) === masked) {
-      kind = TM_MATCH_NUMERIC_VARIANT;
-    }
-    if (kind === null) continue;
-    candidates.push({
-      match: buildMatch(entry, kind, currentTerms, currentGame),
-      order: idx,
-    });
+/** Classifies one entry against a prepared query, in exact > normalized > numeric priority. */
+function classifyTmEntry(
+  entry: TmEntry,
+  normalizedSource: string,
+  numericMaskedSource: string,
+  source: string,
+  query: TmLookupQuery,
+): TmMatchKind | null {
+  if (entry.source_text === source) {
+    return exactKind(entry, query.prevHash, query.nextHash, query.allowContextExact);
   }
+  if (normalizedSource === query.norm) return TM_MATCH_NORMALIZED_EXACT;
+  if (numericMaskedSource === query.masked) return TM_MATCH_NUMERIC_VARIANT;
+  return null;
+}
 
+function rankTmCandidates(candidates: { match: TmMatch; order: number }[], limit: number): TmMatch[] {
   candidates.sort((a, b) => {
     const rankDiff = RANK[a.match.matchKind] - RANK[b.match.matchKind];
     if (rankDiff !== 0) return rankDiff;
@@ -798,6 +825,103 @@ export function matchTranslationMemory(
     if (timeDiff !== 0) return timeDiff;
     return a.order - b.order;
   });
-
   return candidates.slice(0, limit).map(item => item.match);
+}
+
+/** Builds the one-time lookup index over `entries`; see `TmLookupIndex`. */
+export function buildTmLookupIndex(entries: readonly TmEntry[]): TmLookupIndex {
+  const byExactSource = new Map<string, TmLookupIndexEntry[]>();
+  const byNormalizedSource = new Map<string, TmLookupIndexEntry[]>();
+  const byNumericMaskedSource = new Map<string, TmLookupIndexEntry[]>();
+  const add = (buckets: Map<string, TmLookupIndexEntry[]>, key: string, record: TmLookupIndexEntry) => {
+    const bucket = buckets.get(key);
+    if (bucket) bucket.push(record);
+    else buckets.set(key, [record]);
+  };
+  entries.forEach((entry, order) => {
+    const record: TmLookupIndexEntry = {
+      entry,
+      order,
+      normalizedSource: normalizeSource(entry.source_text),
+      numericMaskedSource: numericMask(entry.source_text),
+    };
+    const prefix = `${entry.direction}\u0000`;
+    add(byExactSource, `${prefix}${entry.source_text}`, record);
+    add(byNormalizedSource, `${prefix}${record.normalizedSource}`, record);
+    add(byNumericMaskedSource, `${prefix}${record.numericMaskedSource}`, record);
+  });
+  return { size: entries.length, byExactSource, byNormalizedSource, byNumericMaskedSource };
+}
+
+/**
+ * Matches against a prebuilt `TmLookupIndex`. Returns exactly the hits
+ * `matchTranslationMemory` returns for the indexed entries, in the same
+ * order: `context_exact` > `exact` > `numeric_variant` > `normalized_exact`,
+ * then `use_count` desc, then parsed `updated_at` instant desc, then list order.
+ */
+export function matchTmLookupIndex(
+  index: TmLookupIndex,
+  source: string,
+  direction: TmDirection,
+  options: TmMatchOptions = {},
+): TmMatch[] {
+  if (!index.size || !source) return [];
+  const query = prepareTmLookup(source, options);
+  if (!query) return [];
+  const prefix = `${direction}\u0000`;
+  const candidates: { match: TmMatch; order: number }[] = [];
+  const seen = new Set<number>();
+  const visit = (bucket: readonly TmLookupIndexEntry[] | undefined) => {
+    if (!bucket) return;
+    for (const record of bucket) {
+      if (seen.has(record.order)) continue;
+      seen.add(record.order);
+      const kind = classifyTmEntry(record.entry, record.normalizedSource, record.numericMaskedSource, source, query);
+      if (kind === null) continue;
+      candidates.push({
+        match: buildMatch(record.entry, kind, query.currentTermsDbRevision, query.currentGameVersion),
+        order: record.order,
+      });
+    }
+  };
+  visit(index.byExactSource.get(`${prefix}${source}`));
+  visit(index.byNormalizedSource.get(`${prefix}${query.norm}`));
+  visit(index.byNumericMaskedSource.get(`${prefix}${query.masked}`));
+  return rankTmCandidates(candidates, query.limit);
+}
+
+/**
+ * Matches confirmed TM entries against `source` in `direction`, ranked by:
+ * `context_exact` > `exact` > `numeric_variant` > `normalized_exact`,
+ * then `use_count` desc, then parsed `updated_at` instant desc.
+ * For a batch of lookups over the same entries, build a `TmLookupIndex`
+ * once and use `matchTmLookupIndex` instead.
+ */
+export function matchTranslationMemory(
+  entries: readonly TmEntry[],
+  source: string,
+  direction: TmDirection,
+  options: TmMatchOptions = {},
+): TmMatch[] {
+  if (!entries.length || !source) return [];
+  const query = prepareTmLookup(source, options);
+  if (!query) return [];
+  const candidates: { match: TmMatch; order: number }[] = [];
+  for (let idx = 0; idx < entries.length; idx += 1) {
+    const entry = entries[idx]!;
+    if (entry.direction !== direction) continue;
+    const kind = classifyTmEntry(
+      entry,
+      normalizeSource(entry.source_text),
+      numericMask(entry.source_text),
+      source,
+      query,
+    );
+    if (kind === null) continue;
+    candidates.push({
+      match: buildMatch(entry, kind, query.currentTermsDbRevision, query.currentGameVersion),
+      order: idx,
+    });
+  }
+  return rankTmCandidates(candidates, query.limit);
 }
