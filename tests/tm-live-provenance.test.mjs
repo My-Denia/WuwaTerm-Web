@@ -8,8 +8,9 @@ import {
   TM_FRESHNESS_VERIFIED,
   TM_STALE_GAME_VERSION,
   TM_STALE_PROVENANCE_UNKNOWN,
+  buildTmLookupIndex,
   confirmTranslationMemoryEntry,
-  matchTranslationMemory,
+  matchTmLookupIndex,
 } from '../lib/translation-memory.ts';
 import {
   isDictionaryFresh,
@@ -139,12 +140,12 @@ test('failed or expired meta keeps lastKnown game_version for known_stale drift 
     const basis = tmServiceBasis(meta, liveSnapshot(), { now: NOW });
     assert.deepEqual(basis, { currentTermsDbRevision: null, currentGameVersion: '3.7.0' });
 
-    const sameGameMatch = matchTranslationMemory([entrySameGame], '同版本句', 'en', basis)[0];
+    const sameGameMatch = matchTmLookupIndex(buildTmLookupIndex([entrySameGame]), '同版本句', 'en', basis)[0];
     assert.equal(sameGameMatch.freshness, TM_FRESHNESS_UNKNOWN);
     assert.deepEqual(sameGameMatch.staleReasons, [TM_STALE_PROVENANCE_UNKNOWN]);
     assert.equal(sameGameMatch.needsRecheck, true);
 
-    const oldGameMatch = matchTranslationMemory([entryOldGame], '旧版本句', 'en', basis)[0];
+    const oldGameMatch = matchTmLookupIndex(buildTmLookupIndex([entryOldGame]), '旧版本句', 'en', basis)[0];
     assert.equal(oldGameMatch.freshness, TM_FRESHNESS_STALE);
     assert.deepEqual(oldGameMatch.staleReasons, [TM_STALE_GAME_VERSION, TM_STALE_PROVENANCE_UNKNOWN]);
     assert.equal(oldGameMatch.needsRecheck, true);
@@ -157,8 +158,8 @@ test('a dictionary change under the saved review reads as provenance_unknown, wh
   const basis = tmServiceBasis(meta, saved, { now: NOW });
   assert.deepEqual(basis, { currentTermsDbRevision: null, currentGameVersion: '3.7.0' });
 
-  const changedGame = matchTranslationMemory(
-    [makeEntry({ source_text: '旧版本句', terms_db_revision: REVISION, game_version: '3.6.0' })],
+  const changedGame = matchTmLookupIndex(
+    buildTmLookupIndex([makeEntry({ source_text: '旧版本句', terms_db_revision: REVISION, game_version: '3.6.0' })]),
     '旧版本句',
     'en',
     basis,
@@ -167,8 +168,8 @@ test('a dictionary change under the saved review reads as provenance_unknown, wh
   assert.deepEqual(changedGame.staleReasons, [TM_STALE_GAME_VERSION, TM_STALE_PROVENANCE_UNKNOWN]);
   assert.equal(changedGame.needsRecheck, true);
 
-  const noRecordedGame = matchTranslationMemory(
-    [makeEntry({ source_text: '无游戏版本句', terms_db_revision: REVISION, game_version: null })],
+  const noRecordedGame = matchTmLookupIndex(
+    buildTmLookupIndex([makeEntry({ source_text: '无游戏版本句', terms_db_revision: REVISION, game_version: null })]),
     '无游戏版本句',
     'en',
     basis,
@@ -267,13 +268,13 @@ test('confirming against a fresh live review and matching /api/meta writes the r
   assert.equal(outcome.entry.terms_db_revision, REVISION);
   assert.equal(outcome.entry.game_version, '3.7.0');
 
-  const fresh = matchTranslationMemory([outcome.entry], '共鸣效率提高 10%', 'en', basis)[0];
+  const fresh = matchTmLookupIndex(buildTmLookupIndex([outcome.entry]), '共鸣效率提高 10%', 'en', basis)[0];
   assert.equal(fresh.freshness, TM_FRESHNESS_VERIFIED);
   assert.deepEqual(fresh.staleReasons, []);
   assert.equal(fresh.needsRecheck, false);
 
   const nextGame = tmServiceBasis(success({ game_version: '3.8.0' }), liveSnapshot(), { now: NOW });
-  const stale = matchTranslationMemory([outcome.entry], '共鸣效率提高 10%', 'en', nextGame)[0];
+  const stale = matchTmLookupIndex(buildTmLookupIndex([outcome.entry]), '共鸣效率提高 10%', 'en', nextGame)[0];
   assert.equal(stale.freshness, TM_FRESHNESS_STALE);
   assert.deepEqual(stale.staleReasons, [TM_STALE_GAME_VERSION]);
   assert.equal(stale.needsRecheck, true);
@@ -603,7 +604,7 @@ test('resolveTmAutoReuseBasisFromRuntime force-refreshes /api/dictionary even wi
   });
 
   // Old entry confirmed under REVISION must NOT be verified_fresh against the refreshed basis.
-  const oldEntryMatch = matchTranslationMemory([makeEntry()], '共鸣效率提高 10%', 'en', basis)[0];
+  const oldEntryMatch = matchTmLookupIndex(buildTmLookupIndex([makeEntry()]), '共鸣效率提高 10%', 'en', basis)[0];
   assert.equal(oldEntryMatch.freshness, TM_FRESHNESS_STALE);
 
   // If /api/dictionary fails during forced re-verification inside TTL, auto-reuse MUST fail closed.

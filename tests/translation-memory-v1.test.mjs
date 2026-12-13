@@ -16,10 +16,11 @@ import {
   TM_SCHEMA_VERSION,
   TM_STALE_PROVENANCE_UNKNOWN,
   TranslationMemoryError,
+  buildTmLookupIndex,
   confirmTranslationMemoryEntry,
   contextHash,
   isTmTimestamp,
-  matchTranslationMemory,
+  matchTmLookupIndex,
   mergeTranslationMemoryEntries,
   numericMask,
   parseTranslationMemoryBytes,
@@ -239,7 +240,7 @@ test('4-tier matching ranks context_exact > exact > numeric_variant > normalized
   ];
 
   // Exact + context_exact + normalized_exact coexistence & rank order:
-  const exactHits = matchTranslationMemory(entries, '攻击力提高 20% 持续 10 秒', 'en', {
+  const exactHits = matchTmLookupIndex(buildTmLookupIndex(entries), '攻击力提高 20% 持续 10 秒', 'en', {
     prevSource: '准备',
     nextSource: '奖励',
   });
@@ -258,7 +259,7 @@ test('4-tier matching ranks context_exact > exact > numeric_variant > normalized
     makeEntry({ source_text: '攻击力提高\r\n25%，持续 12 秒', target_text: 'Normalized target', use_count: 99 }),
     makeEntry({ source_text: '攻击力提高 20%，持续 10 秒', target_text: 'ATK +20% for 10s', terms_db_revision: 'r14', game_version: '3.0' }),
   ];
-  const numericAndNormalized = matchTranslationMemory(mixedEntries, '攻击力提高 25%，持续 12 秒', 'en');
+  const numericAndNormalized = matchTmLookupIndex(buildTmLookupIndex(mixedEntries), '攻击力提高 25%，持续 12 秒', 'en');
   assert.deepEqual(
     numericAndNormalized.map(m => [m.matchKind, m.freshness, m.numericChanged, m.needsRecheck, m.staleReasons]),
     [
@@ -268,7 +269,7 @@ test('4-tier matching ranks context_exact > exact > numeric_variant > normalized
   );
   assert.equal(numericMask('攻击力提高 25%，持续 12 秒'), numericMask('攻击力提高 20%，持续 10 秒'));
   // Full-width digits are NOT matched as ASCII numeric variants.
-  assert.deepEqual(matchTranslationMemory(mixedEntries, '攻击力提高 ２５％，持续 １２ 秒', 'en'), []);
+  assert.deepEqual(matchTmLookupIndex(buildTmLookupIndex(mixedEntries), '攻击力提高 ２５％，持续 １２ 秒', 'en'), []);
 });
 
 test('context_exact requires request context and exact two-sided neighbour match; single-sided change downgrades to exact', () => {
@@ -299,7 +300,7 @@ test('context_exact requires request context and exact two-sided neighbour match
   ];
 
   // Both neighbours match -> context_exact
-  const bothMatch = matchTranslationMemory(entries, '中间句子', 'en', {
+  const bothMatch = matchTmLookupIndex(buildTmLookupIndex(entries), '中间句子', 'en', {
     prevSource: prev,
     nextSource: next,
     currentTermsDbRevision: 'r14',
@@ -315,7 +316,7 @@ test('context_exact requires request context and exact two-sided neighbour match
     { prevSource: '已修改的前置段落', nextSource: next },
     { prevSource: null, nextSource: null },
   ]) {
-    const hits = matchTranslationMemory(entries, '中间句子', 'en', {
+    const hits = matchTmLookupIndex(buildTmLookupIndex(entries), '中间句子', 'en', {
       ...opts,
       currentTermsDbRevision: 'r14',
     });
@@ -324,7 +325,7 @@ test('context_exact requires request context and exact two-sided neighbour match
 
   // Document-edge entry (prev=null, next=H): matches context_exact only when request is also leading with matching next.
   assert.equal(
-    matchTranslationMemory(entries, '首段句子', 'en', {
+    matchTmLookupIndex(buildTmLookupIndex(entries), '首段句子', 'en', {
       prevSource: null,
       nextSource: next,
       currentTermsDbRevision: 'r14',
@@ -332,7 +333,7 @@ test('context_exact requires request context and exact two-sided neighbour match
     'context_exact',
   );
   assert.equal(
-    matchTranslationMemory(entries, '首段句子', 'en', {
+    matchTmLookupIndex(buildTmLookupIndex(entries), '首段句子', 'en', {
       prevSource: '新插入的前一段',
       nextSource: next,
       currentTermsDbRevision: 'r14',
@@ -340,7 +341,7 @@ test('context_exact requires request context and exact two-sided neighbour match
     'exact',
   );
   assert.equal(
-    matchTranslationMemory(entries, '首段句子', 'en', {
+    matchTmLookupIndex(buildTmLookupIndex(entries), '首段句子', 'en', {
       prevSource: null,
       nextSource: null,
       currentTermsDbRevision: 'r14',
@@ -350,7 +351,7 @@ test('context_exact requires request context and exact two-sided neighbour match
 
   // Context-free entry stays exact when request has no context.
   assert.equal(
-    matchTranslationMemory(entries, '孤立句子', 'en', {
+    matchTmLookupIndex(buildTmLookupIndex(entries), '孤立句子', 'en', {
       currentTermsDbRevision: 'r14',
     })[0].matchKind,
     'exact',
@@ -359,8 +360,8 @@ test('context_exact requires request context and exact two-sided neighbour match
   // Neighbour exceeding 2,000 scalars cannot be hashed/certified and is capped at exact.
   const overNeighbour = '邻'.repeat(2001);
   assert.equal(
-    matchTranslationMemory(
-      [
+    matchTmLookupIndex(
+      buildTmLookupIndex([
         makeEntry({
           source_text: '超长邻段测试',
           target_text: 'Overlong neighbour match',
@@ -375,7 +376,7 @@ test('context_exact requires request context and exact two-sided neighbour match
           next_source_hash: sourceHash(next),
           terms_db_revision: 'r14',
         }),
-      ],
+      ]),
       '超长邻段测试',
       'en',
       { prevSource: overNeighbour, nextSource: next, currentTermsDbRevision: 'r14' },
@@ -383,8 +384,8 @@ test('context_exact requires request context and exact two-sided neighbour match
     'exact',
   );
   assert.equal(
-    matchTranslationMemory(
-      [
+    matchTmLookupIndex(
+      buildTmLookupIndex([
         makeEntry({
           source_text: '首段超长邻段',
           target_text: 'Leading with overlong prev',
@@ -392,7 +393,7 @@ test('context_exact requires request context and exact two-sided neighbour match
           next_source_hash: sourceHash(next),
           terms_db_revision: 'r14',
         }),
-      ],
+      ]),
       '首段超长邻段',
       'en',
       { prevSource: overNeighbour, nextSource: next, currentTermsDbRevision: 'r14' },
@@ -409,7 +410,7 @@ test('three-state freshness classifies verified_fresh, known_stale, and provenan
   ];
 
   // verified_fresh: terms match and game versions equal (or both null)
-  const freshBoth = matchTranslationMemory(entries, '挑战成功', 'en', {
+  const freshBoth = matchTmLookupIndex(buildTmLookupIndex(entries), '挑战成功', 'en', {
     currentTermsDbRevision: 'r14',
     currentGameVersion: '3.0',
   });
@@ -417,7 +418,7 @@ test('three-state freshness classifies verified_fresh, known_stale, and provenan
   assert.deepEqual(freshBoth[0].staleReasons, []);
   assert.equal(freshBoth[0].needsRecheck, false);
 
-  const freshBothNullGame = matchTranslationMemory(entries, '仅有词库', 'en', {
+  const freshBothNullGame = matchTmLookupIndex(buildTmLookupIndex(entries), '仅有词库', 'en', {
     currentTermsDbRevision: 'r14',
     currentGameVersion: null,
   });
@@ -426,7 +427,7 @@ test('three-state freshness classifies verified_fresh, known_stale, and provenan
   assert.equal(freshBothNullGame[0].needsRecheck, false);
 
   // known_stale: terms_revision_changed / game_version_changed / numeric_changed
-  const termsChanged = matchTranslationMemory(entries, '挑战成功', 'en', {
+  const termsChanged = matchTmLookupIndex(buildTmLookupIndex(entries), '挑战成功', 'en', {
     currentTermsDbRevision: 'r15',
     currentGameVersion: '3.0',
   });
@@ -434,7 +435,7 @@ test('three-state freshness classifies verified_fresh, known_stale, and provenan
   assert.deepEqual(termsChanged[0].staleReasons, ['terms_revision_changed']);
   assert.equal(termsChanged[0].needsRecheck, true);
 
-  const bothChanged = matchTranslationMemory(entries, '挑战成功', 'en', {
+  const bothChanged = matchTmLookupIndex(buildTmLookupIndex(entries), '挑战成功', 'en', {
     currentTermsDbRevision: 'r15',
     currentGameVersion: '3.1',
   });
@@ -442,7 +443,7 @@ test('three-state freshness classifies verified_fresh, known_stale, and provenan
   assert.deepEqual(bothChanged[0].staleReasons, ['terms_revision_changed', 'game_version_changed']);
   assert.equal(bothChanged[0].needsRecheck, true);
 
-  const termsChangedOneNullGame = matchTranslationMemory(entries, '挑战成功', 'en', {
+  const termsChangedOneNullGame = matchTmLookupIndex(buildTmLookupIndex(entries), '挑战成功', 'en', {
     currentTermsDbRevision: 'r15',
     currentGameVersion: null,
   });
@@ -453,9 +454,9 @@ test('three-state freshness classifies verified_fresh, known_stale, and provenan
   ]);
   assert.equal(termsChangedOneNullGame[0].needsRecheck, true);
 
-  const gameChangedMissingTerms = matchTranslationMemory([
+  const gameChangedMissingTerms = matchTmLookupIndex(buildTmLookupIndex([
     makeEntry({ source_text: '仅游戏版本', target_text: 'Game only', terms_db_revision: null, game_version: '3.0' }),
-  ], '仅游戏版本', 'en', {
+  ]), '仅游戏版本', 'en', {
     currentTermsDbRevision: 'r15',
     currentGameVersion: '3.1',
   });
@@ -467,19 +468,19 @@ test('three-state freshness classifies verified_fresh, known_stale, and provenan
   assert.equal(gameChangedMissingTerms[0].needsRecheck, true);
 
   // provenance_unknown: current revision unknown, entry revision null, or one-sided game_version null
-  const unknownCurrent = matchTranslationMemory(entries, '挑战成功', 'en');
+  const unknownCurrent = matchTmLookupIndex(buildTmLookupIndex(entries), '挑战成功', 'en');
   assert.equal(unknownCurrent[0].freshness, TM_FRESHNESS_UNKNOWN);
   assert.deepEqual(unknownCurrent[0].staleReasons, [TM_STALE_PROVENANCE_UNKNOWN]);
   assert.equal(unknownCurrent[0].needsRecheck, true);
 
-  const missingRecord = matchTranslationMemory(entries, '没有记录', 'en', {
+  const missingRecord = matchTmLookupIndex(buildTmLookupIndex(entries), '没有记录', 'en', {
     currentTermsDbRevision: 'r14',
   });
   assert.equal(missingRecord[0].freshness, TM_FRESHNESS_UNKNOWN);
   assert.deepEqual(missingRecord[0].staleReasons, [TM_STALE_PROVENANCE_UNKNOWN]);
   assert.equal(missingRecord[0].needsRecheck, true);
 
-  const gameNullOnCurrent = matchTranslationMemory(entries, '挑战成功', 'en', {
+  const gameNullOnCurrent = matchTmLookupIndex(buildTmLookupIndex(entries), '挑战成功', 'en', {
     currentTermsDbRevision: 'r14',
     currentGameVersion: null,
   });
@@ -487,7 +488,7 @@ test('three-state freshness classifies verified_fresh, known_stale, and provenan
   assert.deepEqual(gameNullOnCurrent[0].staleReasons, [TM_STALE_PROVENANCE_UNKNOWN]);
   assert.equal(gameNullOnCurrent[0].needsRecheck, true);
 
-  const gameNullOnEntry = matchTranslationMemory(entries, '仅有词库', 'en', {
+  const gameNullOnEntry = matchTmLookupIndex(buildTmLookupIndex(entries), '仅有词库', 'en', {
     currentTermsDbRevision: 'r14',
     currentGameVersion: '3.0',
   });
@@ -496,10 +497,10 @@ test('three-state freshness classifies verified_fresh, known_stale, and provenan
   assert.equal(gameNullOnEntry[0].needsRecheck, true);
 
   // Ordering compares parsed instants (.5Z > Z), not lexicographical strings.
-  const ordered = matchTranslationMemory([
+  const ordered = matchTmLookupIndex(buildTmLookupIndex([
     makeEntry({ source_text: '同一句', target_text: 'earlier', updated_at: '2026-11-27T00:00:00Z' }),
     makeEntry({ source_text: '同一句', target_text: 'later', updated_at: '2026-11-27T00:00:00.5Z' }),
-  ], '同一句', 'en');
+  ]), '同一句', 'en');
   assert.deepEqual(ordered.map(m => m.entry.target_text), ['later', 'earlier']);
 });
 
