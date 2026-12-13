@@ -27,7 +27,7 @@ import type { UiLanguage } from './ui-language.ts';
 import { semanticWorkfileParts } from './workbench-persistence.ts';
 import type {
   Choice, DocumentCheckpoint, DocumentPhase, Draft, DraftEditSplices, ErrorState,
-  LongCtx, LongState, NoticeState, Pair, PairView, PromptReferenceRecord, PromptReferencesData,
+  LongCtx, LongState, NoticeState, Pair, PairView, PromptReferenceItem, PromptReferenceRecord, PromptReferencesData,
   Resolution, RunItem, RunKind, RunState, SemanticActionRecord, SemanticState, SessionBasis, Snapshot, Span,
   TmRunReceipt, TranslationRetrievalMode, Undo,
 } from './workbench-model.ts';
@@ -200,6 +200,12 @@ export type TranslateRunStep =
   | { kind: 'pair'; sourceCoreStart: number; sourceCoreEnd: number }
   | { kind: 'partial_tail'; segment: { start: number; end: number; core_start: number; core_end: number } };
 
+/** Session-only baseline translation recorded per segment (page memory only; never persisted). */
+export type TranslationBaseline = {
+  targetText: string;
+  promptReferences: readonly PromptReferenceItem[] | null;
+};
+
 export type TranslateRunPlan = {
   kind: 'blank' | 'untranslated_pairs' | 'partial_prefix';
   source: string;
@@ -214,6 +220,8 @@ export type TranslateRunPlan = {
   trackTmModelCalls?: boolean;
   /** Freshly resolved server basis captured when an incremental TM run started, used to filter stale few-shot candidates. */
   tmBasis?: TmServiceBasis;
+  /** Prompt references returned for each completed step index in this run, used to accumulate established_renderings. */
+  stepPromptReferences?: Record<number, readonly PromptReferenceItem[]>;
   /**
    * Deferred commit for `sourceDirtyForTranslation` incremental updates: keeps the user's
    * existing target untouched in the editor until the first untranslated segment succeeds.
@@ -291,6 +299,8 @@ export type WorkbenchHost = {
   currentTmEntries(): readonly TmEntry[];
   currentTermbaseEntries(): readonly TermbaseEntry[];
   currentTmServiceBasis(): TmServiceBasis;
+  recordTranslationBaseline(direction: 'en' | 'zh', sourceText: string, baseline: TranslationBaseline): void;
+  getTranslationBaseline(direction: 'en' | 'zh', sourceText: string): TranslationBaseline | null;
   reviewFeatures(): string[] | null;
   longCtx(basis?: SessionBasis): LongCtx;
   requestFeatures(): Promise<string[]>;

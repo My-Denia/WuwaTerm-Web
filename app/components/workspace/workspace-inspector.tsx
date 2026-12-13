@@ -5,9 +5,10 @@ import { fill, msg } from '../../../lib/messages';
 import type { PoolView } from '../../../lib/runtime-store';
 import { semanticMsg } from '../../../lib/semantic-messages';
 import type { structureSummary } from '../../../lib/structure-layer';
-import type { TermbaseDirection, TermbaseEntry } from '../../../lib/termbase';
+import type { PromoteResult, TermbaseDirection, TermbaseEntry, TermbaseKind } from '../../../lib/termbase';
 import type { TmActiveSegment, TmSegmentAlignmentStatus } from '../../../lib/tm-segment';
-import type { TmEntry } from '../../../lib/translation-memory';
+import type { TmLexicalTermReference } from '../../../lib/tm-term-promote';
+import type { TmDirection, TmEntry } from '../../../lib/translation-memory';
 import type { UiLanguage } from '../../../lib/ui-language';
 import type { WorkbenchController, WorkbenchSnapshot } from '../../../lib/workbench-controller';
 import type { Span } from '../../../lib/workbench-model';
@@ -55,6 +56,17 @@ export type SharedToolsProps = {
   onSelectTmSegment: (index: number) => void;
   tmOpen: boolean;
   onTmOpenChange: Dispatch<SetStateAction<boolean>>;
+  getTermPromoteContext: (direction: TmDirection, sourceText: string) => {
+    beforeTarget: string | null;
+    promptReferences: readonly TmLexicalTermReference[];
+  };
+  onConfirmedTmBaseline: (direction: TmDirection, sourceText: string, targetText: string) => void;
+  onPromoteTerm: (candidate: {
+    source: string;
+    target: string;
+    direction: TmDirection;
+    kind: TermbaseKind;
+  }) => PromoteResult;
 };
 
 function LookupPanel({ quick, embedded, tools }: { quick: boolean; embedded?: boolean; tools: SharedToolsProps }) {
@@ -120,6 +132,10 @@ function MemoryPanel({ tools }: { tools: SharedToolsProps }) {
     onSelectSegment={tools.onSelectTmSegment}
     open={tools.tmOpen}
     onOpenChange={tools.onTmOpenChange}
+    termbaseEntries={tools.termbaseEntries}
+    getTermPromoteContext={tools.getTermPromoteContext}
+    onConfirmedBaseline={tools.onConfirmedTmBaseline}
+    onPromoteTerm={tools.onPromoteTerm}
   />;
 }
 

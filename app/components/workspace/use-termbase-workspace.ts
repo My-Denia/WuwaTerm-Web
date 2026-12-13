@@ -5,6 +5,7 @@ import { fill, msg } from '../../../lib/messages';
 import {
   inferDirection,
   promoteTermbaseEntry,
+  type PromoteResult,
   type TermbaseDirection,
   type TermbaseEntry,
   type TermbaseKind,
@@ -47,7 +48,7 @@ export function useTermbaseWorkspace(options: {
     direction?: TermbaseDirection;
     kind?: TermbaseKind;
     note?: string;
-  }) => {
+  }): PromoteResult => {
     const m = msg(lang);
     const targetDirection = candidate.direction ?? effectiveTermbaseDirection;
     const outcome = promoteTermbaseEntry(termbaseEntries, {
@@ -60,11 +61,11 @@ export function useTermbaseWorkspace(options: {
     if (outcome.status === 'added') {
       setTermbaseEntries(outcome.entries);
       emitTermbaseFeedback('notice', fill(m.termbase.notices.promoted, { source: outcome.entry.source, target: outcome.entry.target }));
-      return;
+      return outcome;
     }
     if (outcome.status === 'duplicate') {
       emitTermbaseFeedback('notice', fill(m.termbase.notices.alreadyPresent, { source: outcome.entry.source, target: outcome.entry.target }));
-      return;
+      return outcome;
     }
     if (outcome.status === 'incomplete') {
       termbaseSeq.current += 1;
@@ -80,7 +81,7 @@ export function useTermbaseWorkspace(options: {
         note: candidate.note ?? '',
       });
       emitTermbaseFeedback('notice', outcome.source || outcome.target ? m.termbase.notices.prefilled : m.termbase.notices.selectHint);
-      return;
+      return outcome;
     }
     const fieldName = outcome.field === 'target' ? m.termbase.fieldTarget
       : outcome.field === 'note' ? m.termbase.fieldNote : m.termbase.fieldSource;
@@ -88,6 +89,7 @@ export function useTermbaseWorkspace(options: {
     else if (outcome.error === 'list_too_large') emitTermbaseFeedback('error', m.termbase.errors.listTooLarge);
     else if (outcome.error === 'field_too_long') emitTermbaseFeedback('error', fill(m.termbase.errors.fieldTooLong, { field: fieldName, max: outcome.max ?? 0 }));
     else emitTermbaseFeedback('error', fill(m.termbase.errors.fieldInvalid, { field: fieldName }));
+    return outcome;
   }, [lang, effectiveTermbaseDirection, termbaseEntries, emitTermbaseFeedback, quick, onOpenTermsInspector]);
 
   const promoteSelectionToTermbase = useCallback((

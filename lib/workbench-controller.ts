@@ -99,6 +99,7 @@ import {
   workPresent,
   type CommitInput,
   type QuickTranslation,
+  type TranslationBaseline,
   type UndoEntry,
   type WorkbenchClock,
   type WorkbenchControllerOptions,
@@ -150,6 +151,7 @@ export type {
   PromptReferenceRecord,
   PromptReferencesData,
   QuickTranslation,
+  TranslationBaseline,
   TranslationRetrievalMode,
   WorkbenchClock,
   WorkbenchControllerOptions,
@@ -173,6 +175,7 @@ export class WorkbenchController {
   private readonly disableLocalStructureWorker: boolean;
   private tmEntries: readonly TmEntry[] = [];
   private termbaseEntries: readonly TermbaseEntry[] = [];
+  private readonly translationBaselines = new Map<string, TranslationBaseline>();
 
   private state: WorkbenchSnapshot;
   private readonly listeners = new Set<() => void>();
@@ -280,6 +283,8 @@ export class WorkbenchController {
       currentTmServiceBasis: () => (this.getTmServiceBasisOption
         ? this.getTmServiceBasisOption(this.state.reports.at(-1) ?? null)
         : { currentTermsDbRevision: null, currentGameVersion: null }),
+      recordTranslationBaseline: (direction, sourceText, baseline) => this.recordTranslationBaseline(direction, sourceText, baseline),
+      getTranslationBaseline: (direction, sourceText) => this.getTranslationBaseline(direction, sourceText),
       reviewFeatures: () => this.reviewFeatures(),
       longCtx: basis => this.longCtx(basis),
       requestFeatures: () => this.requestFeatures(),
@@ -351,6 +356,7 @@ export class WorkbenchController {
     this.rt.tmPrepareGeneration += 1;
     this.rt.inflight = null;
     this.rt.translateRun = null;
+    this.translationBaselines.clear();
   }
 
   private setState(update: Partial<WorkbenchSnapshot>): void {
@@ -465,6 +471,7 @@ export class WorkbenchController {
     this.rt.structureWorker = null;
     this.rt.targetedAbort?.abort();
     this.rt.targetedAbort = null;
+    this.translationBaselines.clear();
   }
 
   private pushUndo(): { history: UndoEntry[]; serial: number } {
@@ -625,6 +632,26 @@ export class WorkbenchController {
   setCapabilities(capabilities: string[] | null): void { this.setState({ capabilities }); }
   setTmEntries(entries: readonly TmEntry[]): void { this.tmEntries = entries; }
   setTermbaseEntries(entries: readonly TermbaseEntry[]): void { this.termbaseEntries = entries; }
+  recordTranslationBaseline(direction: 'en' | 'zh', sourceText: string, baseline: TranslationBaseline): void {
+    const trimmedSource = sourceText.trim();
+    const trimmedTarget = baseline.targetText.trim();
+    if (!trimmedSource || !trimmedTarget) return;
+    const key = `${direction}\u0000${trimmedSource}`;
+    if (this.translationBaselines.has(key)) this.translationBaselines.delete(key);
+    this.translationBaselines.set(key, {
+      targetText: baseline.targetText,
+      promptReferences: baseline.promptReferences ? [...baseline.promptReferences] : null,
+    });
+    if (this.translationBaselines.size > 128) {
+      const oldest = this.translationBaselines.keys().next().value;
+      if (oldest !== undefined) this.translationBaselines.delete(oldest);
+    }
+  }
+  getTranslationBaseline(direction: 'en' | 'zh', sourceText: string): TranslationBaseline | null {
+    const trimmedSource = sourceText.trim();
+    if (!trimmedSource) return null;
+    return this.translationBaselines.get(`${direction}\u0000${trimmedSource}`) ?? null;
+  }
   reviewFeatures(): string[] | null { return sessionReviewFeatures(this.state.capabilities); }
   runStructureChecks(): Promise<void> { return longRunStructureChecks(this.host); }
   runTargetedReview(): Promise<void> { return longRunTargetedReview(this.host); }

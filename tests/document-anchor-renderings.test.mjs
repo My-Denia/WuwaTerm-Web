@@ -1,0 +1,403 @@
+// Behavioral tests for incremental cross-segment `document_anchor.established_renderings`
+// extraction, first-wins deduplication, scalar/count clamping, and per-segment propagation
+// across `blank`, `partial_tail`, and `untranslated_pairs` translation flows.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  extractDocumentAnchor,
+  extractEstablishedRenderings,
+} from '../lib/document-anchor.ts';
+import {
+  CAPABILITY_PROMPT_REFERENCES,
+  CAPABILITY_USER_MEMORY_CONTEXT,
+} from '../lib/knowledge-query.js';
+import {
+  CAPABILITY_TRANSLATION_CONTEXT,
+  validTranslationContext,
+} from '../lib/semantic-review.js';
+import { CAPABILITY_STRUCTURE_CHECK } from '../lib/structure-check.js';
+import { createWorkbenchController } from '../lib/workbench-controller.ts';
+
+const REV_A = 'a'.repeat(64);
+
+const json = (body, status = 200) => new Response(JSON.stringify(body), {
+  status,
+  headers: { 'content-type': 'application/json' },
+});
+
+function promptRefsPayload(items) {
+  return {
+    calls: [{ index: 0, attempt_kind: 'initial', outcome: 'response_received', knowledge_revision: null }],
+    items: items.map(item => ({
+      kind: item.kind ?? 'dictionary_reference',
+      source: item.source,
+      zh: item.zh ?? item.source,
+      en: item.en,
+      category: item.category ?? null,
+      entity_id: item.entity_id ?? null,
+      entity_type: item.entity_type ?? null,
+      trust_tier: item.trust_tier ?? null,
+      retrieval_channel: item.retrieval_channel ?? null,
+      gloss: item.gloss ?? null,
+      call_indexes: [0],
+    })),
+    knowledge_revisions: [],
+    truncated: false,
+  };
+}
+
+async function waitRunDone(ctrl) {
+  for (let i = 0; i < 60 && ctrl.getSnapshot().run.phase !== 'done'; i += 1) {
+    await new Promise(r => setTimeout(r, 10));
+  }
+  assert.equal(ctrl.getSnapshot().run.phase, 'done');
+}
+
+test('extractEstablishedRenderings extracts verified prompt_references (including single-char 心), speaker tags, quoted/book-title proper nouns, and capitalized multi-word nouns with first-wins deduplication and 6-pair / 60-scalar / 420-total bounds', () => {
+  // 1. Multi-signal extraction + first-wins deduplication (segment 0 wins over drifted segment 1),
+  //    plus ZH/EN modifier-order inversion safety when eliminating an already-established quoted term.
+  const extracted = extractEstablishedRenderings(
+    [
+      {
+        source: '## 乘霄山\n心：我们先去《黑海岸》查看 Black Shores Archive。\n秧秧：随后调查“鸣式”。',
+        target: '## Mt. Firmament\nHsin: Let us head to "Black Shores" to check Black Shores Archive.\nYangyang: Then investigate "Threnodian".',
+        promptReferences: [
+          { kind: 'dictionary_reference', source: '心', zh: '心', en: 'Hsin' },
+          // Unmatched prompt reference (neither in source nor target) must be ignored.
+          { kind: 'dictionary_reference', source: '未出现词', zh: '未出现词', en: 'Absent Term' },
+          // Memory references are full sentences, never term renderings.
+          { kind: 'memory_reference', source: '心', zh: '心', en: 'Memory Sentence' },
+        ],
+      },
+      {
+        // Later drift for 心 and 黑海岸 must NOT overwrite segment 0's established renderings;
+        // reversed quote order (`《黑海岸》附近的《瑝珑》` -> `"Huanglong" near "Black Shores"`) must still align 瑝珑 -> Huanglong.
+        source: '心：这里不是《黑海岸》，而是《黑海岸》附近的《瑝珑》。',
+        target: 'Heart: This is not "Black Shores", it is "Huanglong" near "Black Shores".',
+        promptReferences: [
+          { kind: 'dictionary_reference', source: '心', zh: '心', en: 'Heart' },
+        ],
+      },
+    ],
+    { direction: 'en' },
+  );
+
+  assert.deepEqual(extracted, [
+    { source: '心', target: 'Hsin' },
+    { source: '秧秧', target: 'Yangyang' },
+    { source: '黑海岸', target: 'Black Shores' },
+    { source: '鸣式', target: 'Threnodian' },
+    { source: '乘霄山', target: 'Mt. Firmament' },
+    { source: 'Black Shores Archive', target: 'Black Shores Archive' },
+  ]);
+
+  // Verify reversed-order quote elimination resolves 瑝珑 -> Huanglong unambiguously when within cap.
+  const reversedResolved = extractEstablishedRenderings(
+    [
+      { source: '我们抵达《黑海岸》。', target: 'We arrived at "Black Shores".' },
+      { source: '情报指向《黑海岸》附近的《瑝珑》。', target: 'Intel points to "Huanglong" near "Black Shores".' },
+    ],
+    { direction: 'en' },
+  );
+  assert.deepEqual(reversedResolved, [
+    { source: '黑海岸', target: 'Black Shores' },
+    { source: '瑝珑', target: 'Huanglong' },
+  ]);
+
+  // 2. Cap strictly at <= 6 pairs; when >6 candidates exist, currentSource relevance keeps matching pairs inside cap.
+  const manySegments = Array.from({ length: 8 }, (_, i) => ({
+    source: `《术语${i}》出现在本段。`,
+    target: `"Term ${i}" appears in this segment.`,
+  }));
+  const cappedDefault = extractEstablishedRenderings(manySegments, { direction: 'en' });
+  assert.equal(cappedDefault.length, 6);
+  assert.equal(cappedDefault[0].source, '术语0');
+  assert.equal(cappedDefault[5].source, '术语5');
+
+  const cappedRelevant = extractEstablishedRenderings(manySegments, {
+    direction: 'en',
+    currentSource: '本段再次提到术语7与术语0。',
+  });
+  assert.equal(cappedRelevant.length, 6);
+  assert.deepEqual(cappedRelevant.slice(0, 2).map(p => p.source), ['术语0', '术语7']);
+
+  // 3. Per-side <= 60 scalars and total anchor <= 420 scalars are strictly enforced.
+  const oversizeSide = extractEstablishedRenderings(
+    [
+      {
+        source: `《${'长'.repeat(65)}》`,
+        target: `"${'L'.repeat(65)}"`,
+      },
+      {
+        source: '《短词》',
+        target: '"Short Term"',
+      },
+    ],
+    { direction: 'en' },
+  );
+  assert.deepEqual(oversizeSide, [{ source: '短词', target: 'Short Term' }]);
+
+  const explicitOversize = Array.from({ length: 6 }, (_, i) => ({
+    source: `S${i}${'甲'.repeat(55)}`,
+    target: `T${i}${'A'.repeat(55)}`,
+  }));
+  const boundedAnchor = extractDocumentAnchor(
+    [`# ${'标'.repeat(100)}\n## ${'节'.repeat(100)}\n段落一`, '段落二'],
+    1,
+    extractEstablishedRenderings([], { direction: 'en', explicit: explicitOversize }),
+  );
+  assert.ok(boundedAnchor);
+  assert.equal(validTranslationContext({ document_anchor: boundedAnchor }), true);
+  assert.ok((boundedAnchor.established_renderings?.length ?? 0) <= 6);
+  for (const pair of boundedAnchor.established_renderings ?? []) {
+    assert.ok(Array.from(pair.source).length <= 60);
+    assert.ok(Array.from(pair.target).length <= 60);
+  }
+  const totalScalars = Array.from(boundedAnchor.topic).length
+    + Array.from(boundedAnchor.section_heading).length
+    + boundedAnchor.active_entities.reduce((n, e) => n + Array.from(e).length, 0)
+    + (boundedAnchor.established_renderings ?? []).reduce((n, p) => n + Array.from(p.source).length + Array.from(p.target).length, 0);
+  assert.ok(totalScalars <= 420, `expected totalScalars <= 420, got ${totalScalars}`);
+});
+
+test('WorkbenchController incrementally propagates document_anchor.established_renderings across blank, partial_tail, and untranslated_pairs flows without altering TM skip or empty-rendering payload shapes', async () => {
+  const padA = '甲'.repeat(1_050);
+  const padB = '乙'.repeat(1_050);
+  const padC = '丙'.repeat(1_050);
+
+  // --- Flow 1: blank multi-segment translation ---
+  {
+    const posted = [];
+    const replies = [
+      {
+        text: 'Hsin: We head to "Black Shores" first.',
+        prompt_references: promptRefsPayload([
+          { kind: 'locked_term', source: '心', zh: '心', en: 'Hsin' },
+        ]),
+      },
+      {
+        // Deliberate drift in segment 1 output ("Heart"): segment 2 must still receive first-wins "心 -> Hsin".
+        text: 'Heart looked back at "Threnodian".',
+        prompt_references: promptRefsPayload([
+          { kind: 'dictionary_reference', source: '心', zh: '心', en: 'Heart' },
+        ]),
+      },
+      {
+        text: 'Hsin sealed the "Threnodian" inside "Black Shores".',
+        prompt_references: promptRefsPayload([]),
+      },
+    ];
+    const ctrl = createWorkbenchController({
+      initialCapabilities: [
+        CAPABILITY_TRANSLATION_CONTEXT,
+        CAPABILITY_USER_MEMORY_CONTEXT,
+        CAPABILITY_PROMPT_REFERENCES,
+      ],
+      initialMode: 'manuscript',
+      post: async (_path, body) => {
+        const idx = posted.length;
+        posted.push(body);
+        const r = replies[idx];
+        const reply = {
+          kind: 'llm',
+          text: r.text,
+          direction: 'en',
+          dictionary_miss: false,
+          request_id: `req-blank-${idx}`,
+          prompt_references: r.prompt_references,
+        };
+        return { response: json(reply), value: reply };
+      },
+    });
+    const seg0 = `心：我们先去《黑海岸》。${padA}`;
+    const seg1 = `心回头看向《鸣式》。${padB}`;
+    const seg2 = `心在《黑海岸》封印了《鸣式》。${padC}`;
+    ctrl.edit({ source: `${seg0}\n\n${seg1}\n\n${seg2}`, target: '', direction: 'en', alignments: null });
+
+    await ctrl.startTranslateRun();
+    await waitRunDone(ctrl);
+
+    assert.equal(posted.length, 3);
+    assert.equal(posted[0].context.document_anchor, undefined);
+    assert.deepEqual(posted[1].context.document_anchor?.established_renderings, [
+      { source: '心', target: 'Hsin' },
+      { source: '黑海岸', target: 'Black Shores' },
+    ]);
+    assert.deepEqual(posted[2].context.document_anchor?.established_renderings, [
+      { source: '心', target: 'Hsin' },
+      { source: '黑海岸', target: 'Black Shores' },
+      { source: '鸣式', target: 'Threnodian' },
+    ]);
+    assert.equal(validTranslationContext(posted[1].context), true);
+    assert.equal(validTranslationContext(posted[2].context), true);
+    ctrl.dispose();
+  }
+
+  // --- Flow 2: partial_tail resume (already-translated prefix paragraph -> tail segments) ---
+  {
+    const posted = [];
+    const ctrl = createWorkbenchController({
+      initialCapabilities: [
+        CAPABILITY_TRANSLATION_CONTEXT,
+        CAPABILITY_USER_MEMORY_CONTEXT,
+        CAPABILITY_PROMPT_REFERENCES,
+      ],
+      initialMode: 'manuscript',
+      post: async (_path, body) => {
+        const idx = posted.length;
+        posted.push(body);
+        const text = idx === 0
+          ? 'Yangyang mentioned "Threnodian" near "Black Shores".'
+          : 'Hsin and Yangyang arrived.';
+        const reply = {
+          kind: 'llm',
+          text,
+          direction: 'en',
+          dictionary_miss: false,
+          request_id: `req-partial-${idx}`,
+          prompt_references: promptRefsPayload([]),
+        };
+        return { response: json(reply), value: reply };
+      },
+    });
+    const seg0 = `心：我们前往《黑海岸》。${padA}`;
+    const seg1 = `秧秧提到了《黑海岸》附近的《鸣式》。${padB}`;
+    const seg2 = `心和秧秧抵达现场。${padC}`;
+    ctrl.edit({
+      source: `${seg0}\n\n${seg1}\n\n${seg2}`,
+      target: 'Hsin: We head to "Black Shores".',
+      direction: 'en',
+      alignments: null,
+    });
+
+    await ctrl.startTranslateRun();
+    await waitRunDone(ctrl);
+
+    assert.equal(posted.length, 2);
+    assert.deepEqual(posted[0].context.document_anchor?.established_renderings, [
+      { source: '心', target: 'Hsin' },
+      { source: '黑海岸', target: 'Black Shores' },
+    ]);
+    assert.deepEqual(posted[1].context.document_anchor?.established_renderings, [
+      { source: '心', target: 'Hsin' },
+      { source: '黑海岸', target: 'Black Shores' },
+      { source: '鸣式', target: 'Threnodian' },
+    ]);
+    assert.equal(validTranslationContext(posted[0].context), true);
+    assert.equal(validTranslationContext(posted[1].context), true);
+    ctrl.dispose();
+  }
+
+  // --- Flow 3: untranslated_pairs with verified_fresh TM auto-reuse (seg 0 skipped via TM, seg 1 & 2 call model with established_renderings) ---
+  {
+    const posted = [];
+    const seg0 = '心：欢迎来到《黑海岸》。';
+    const seg1 = '心继续向前走。';
+    const seg2 = '纯叙述段落没有专名。';
+    const { confirmTranslationMemoryEntry } = await import('../lib/translation-memory.ts');
+    const confirmed = confirmTranslationMemoryEntry([], {
+      sourceText: seg0,
+      targetText: 'Hsin: Welcome to "Black Shores".',
+      direction: 'en',
+      prevSource: null,
+      nextSource: seg1,
+      origin: 'human_confirmed',
+      termsDbRevision: REV_A,
+      gameVersion: '3.7.0',
+    });
+    assert.equal(confirmed.status, 'added');
+
+    const ctrl = createWorkbenchController({
+      initialCapabilities: [
+        CAPABILITY_TRANSLATION_CONTEXT,
+        CAPABILITY_USER_MEMORY_CONTEXT,
+        CAPABILITY_PROMPT_REFERENCES,
+        CAPABILITY_STRUCTURE_CHECK,
+      ],
+      initialMode: 'manuscript',
+      getTmEntries: () => confirmed.entries,
+      resolveTmAutoReuseBasis: async () => ({ currentTermsDbRevision: REV_A, currentGameVersion: '3.7.0' }),
+      getTmServiceBasis: () => ({ currentTermsDbRevision: REV_A, currentGameVersion: '3.7.0' }),
+      disableLocalStructureWorker: true,
+      post: async (path, body) => {
+        if (path === '/api/structure-checks') {
+          const reply = {
+            request_id: 'req-struct-1',
+            check_version: 'structure-check-v1',
+            checks: ['placeholders'],
+            segments: body.segments.map(s => ({
+              segment_id: s.segment_id,
+              findings: [],
+              omitted_findings: 0,
+              layout: {
+                source_lines: 1,
+                target_lines: 1,
+                source_blank_lines: 0,
+                target_blank_lines: 0,
+              },
+            })),
+          };
+          return { response: json(reply), value: reply };
+        }
+        posted.push(body);
+        const reply = {
+          kind: 'llm',
+          text: posted.length === 1 ? 'Hsin kept walking forward.' : 'Plain narration without proper nouns.',
+          direction: 'en',
+          dictionary_miss: false,
+          request_id: `req-tm-pair-${posted.length}`,
+          prompt_references: promptRefsPayload([]),
+        };
+        return { response: json(reply), value: reply };
+      },
+    });
+    ctrl.edit({ source: `${seg0}\n\n${seg1}\n\n${seg2}`, target: '', direction: 'en', alignments: null });
+
+    await ctrl.startTranslateRun();
+    await waitRunDone(ctrl);
+
+    // Only seg0 was skipped via context_exact + verified_fresh TM; seg1 & seg2 still called the model!
+    assert.equal(ctrl.getSnapshot().tmReceipt?.reused, 1);
+    assert.equal(ctrl.getSnapshot().tmReceipt?.modelCalls, 2);
+    assert.equal(posted.length, 2);
+    assert.deepEqual(posted[0].context.document_anchor?.established_renderings, [
+      { source: '心', target: 'Hsin' },
+      { source: '黑海岸', target: 'Black Shores' },
+    ]);
+    assert.equal(validTranslationContext(posted[0].context), true);
+    ctrl.dispose();
+  }
+
+  // --- Flow 4: when earlier segments yield no renderings, document_anchor omits established_renderings ---
+  {
+    const posted = [];
+    const ctrl = createWorkbenchController({
+      initialCapabilities: [CAPABILITY_TRANSLATION_CONTEXT, CAPABILITY_USER_MEMORY_CONTEXT],
+      initialMode: 'manuscript',
+      post: async (_path, body) => {
+        posted.push(body);
+        const reply = {
+          kind: 'llm',
+          text: `Plain sentence number ${posted.length}.`,
+          direction: 'en',
+          dictionary_miss: false,
+          request_id: `req-empty-${posted.length}`,
+        };
+        return { response: json(reply), value: reply };
+      },
+    });
+    ctrl.edit({
+      source: `# 普通标题\n第一段普通描述。${padA}\n\n第二段普通描述。${padB}`,
+      target: '',
+      direction: 'en',
+      alignments: null,
+    });
+    await ctrl.startTranslateRun();
+    await waitRunDone(ctrl);
+
+    assert.equal(posted.length, 2);
+    assert.ok(posted[1].context.document_anchor);
+    assert.equal(Object.hasOwn(posted[1].context.document_anchor, 'established_renderings'), false);
+    ctrl.dispose();
+  }
+});

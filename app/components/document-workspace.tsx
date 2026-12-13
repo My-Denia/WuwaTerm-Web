@@ -387,6 +387,9 @@ export function DocumentWorkspace() {
     tmPersistence: tm.tmPersistence, tmEntries: tm.tmEntries, onTmEntriesChange: tm.setTmEntries,
     onApplyMemorySuggestion: tm.applyMemorySuggestion, onSelectTmSegment: index => tm.setTmCursor({ kind: 'index', index }),
     tmOpen: tm.tmOpen, onTmOpenChange: tm.setTmOpen,
+    getTermPromoteContext: tm.getTermPromoteContext,
+    onConfirmedTmBaseline: tm.recordConfirmedTmBaseline,
+    onPromoteTerm: termbase.promoteToTermbase,
   };
 
   const termTrack = (longTerms: ReactNode): ReactNode => <WorkspaceTermTrack
