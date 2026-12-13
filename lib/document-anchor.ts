@@ -66,12 +66,19 @@ const CAP_MULTIWORD_RE = /\b[A-Z][A-Za-z0-9'’.-]*(?:\s+(?:(?:of|the|and|in|on|
 // left sides have no reliable word boundary and are never harvested.
 // Positional capture groups only: the ES2017 target rejects named groups.
 const WHOLE_LINE_BRACKET_PARTS_RE = /^([^（(，。；：、,.!?！？「『“”"']{1,30}?)[ \t]*[（(]([^（）()，。；：、,.!?！？「『“”"']{1,30})[）)]$/u;
-// The Latin side keeps strict-Title-Case connectors (of/the/in/on/to/for/and)
-// so `City of Echoes（回音城）` annotates the full name, never just its tail
+// The only lowercase words a strict Title Case name may contain, as middle
+// words. One set feeds both the annotated-bracket regex below and
+// `isStrictLatinName` so the two can never drift apart.
+const STRICT_TITLE_CONNECTORS: ReadonlySet<string> = new Set(['of', 'the', 'in', 'on', 'to', 'for', 'and']);
+const STRICT_TITLE_CONNECTOR_RE_SOURCE = [...STRICT_TITLE_CONNECTORS].sort().join('|');
+// The Latin side keeps those connectors as lowercase middle words, so
+// `City of Echoes（回音城）` annotates the full name, never just its tail
 // word; `isStrictLatinName` re-validates the captured shape. The consumed
 // prefix enforces the same left boundary as Core's lookbehind.
-const ANNOTATED_LATIN_BRACKET_RE = /(?:^|[^A-Za-z0-9])([A-Z][A-Za-z0-9'’\-]*(?:[ \t]+(?:[A-Z][A-Za-z0-9'’\-]*|of|the|in|on|to|for|and)){0,5})[ \t]*[（(]([\u4e00-\u9fff]{1,12})[）)]/gu;
-const STRICT_TITLE_CONNECTORS: ReadonlySet<string> = new Set(['of', 'the', 'in', 'on', 'to', 'for', 'and']);
+const ANNOTATED_LATIN_BRACKET_RE = new RegExp(
+  `(?:^|[^A-Za-z0-9])([A-Z][A-Za-z0-9'’\\-]*(?:[ \\t]+(?:[A-Z][A-Za-z0-9'’\\-]*|${STRICT_TITLE_CONNECTOR_RE_SOURCE})){0,5})[ \\t]*[（(]([\\u4e00-\\u9fff]{1,12})[）)]`,
+  'gu',
+);
 const LATIN_TOKEN_RE = /[A-Za-z][A-Za-z0-9'’\-]*/gu;
 
 const PROMPT_REF_PRIORITY: Readonly<Record<string, number>> = {
@@ -499,7 +506,24 @@ function extractSegmentCandidates(
     const out: Array<[string, string]> = [];
     for (const match of line.matchAll(ANNOTATED_LATIN_BRACKET_RE)) {
       const latin = match[1]!;
-      if (isStrictLatinName(latin)) out.push([latin, match[2]!]);
+      // A sentence-initial capitalized function word (`In the Black
+      // Shores（黑海岸）` / `The City of Echoes（回音城）`) is bridged into
+      // the capture by the lowercase connector and would make strict
+      // validation reject the whole name, skipping past the bracket
+      // entirely. Strip leading function-word tokens by offset
+      // (preserving the captured spacing) and validate the remainder;
+      // possessive tokens are never stripped. Callers consume only this
+      // stripped candidate, so the verbatim exclusion set below holds the
+      // exact proper name, never the sentence-initial whole.
+      let start = 0;
+      for (const token of latin.matchAll(LATIN_TOKEN_RE)) {
+        const text = token[0]!;
+        if (text.includes("'") || text.includes('’')) break;
+        if (!ENGLISH_FUNCTION_WORDS.has(text.toLowerCase())) break;
+        start = (token.index ?? 0) + text.length;
+      }
+      const candidate = latin.slice(start).replace(/^[ \t]+|[ \t]+$/gu, '');
+      if (isStrictLatinName(candidate)) out.push([candidate, match[2]!]);
     }
     return out;
   };

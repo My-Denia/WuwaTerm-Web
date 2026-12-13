@@ -162,6 +162,52 @@ test('extractEstablishedRenderings extracts verified prompt_references (includin
     ),
     [{ source: 'City of Echoes', target: '回音城' }],
   );
+  // Sentence-initial capitalized function words bridged by a lowercase
+  // connector must not swallow the following proper name: strip the leading
+  // function words and harvest the exact remaining name (Core PR #523 parity).
+  assert.deepEqual(
+    extractEstablishedRenderings(
+      [{ source: 'In the Black Shores（黑海岸）, we met.', target: '我们在黑海岸相遇了。' }],
+      { direction: 'zh' },
+    ),
+    [{ source: 'Black Shores', target: '黑海岸' }],
+  );
+  assert.deepEqual(
+    extractEstablishedRenderings(
+      [{ source: 'From the Black Shores（黑海岸） we came.', target: '我们来自黑海岸。' }],
+      { direction: 'zh' },
+    ),
+    [{ source: 'Black Shores', target: '黑海岸' }],
+  );
+  assert.deepEqual(
+    extractEstablishedRenderings(
+      [{ source: 'The City of Echoes（回音城） fell silent.', target: '回音城陷入沉寂。' }],
+      { direction: 'zh' },
+    ),
+    [{ source: 'City of Echoes', target: '回音城' }],
+  );
+  assert.deepEqual(
+    extractEstablishedRenderings(
+      [{ source: 'In the City of Echoes（回音城）, we met.', target: '我们在回音城相遇了。' }],
+      { direction: 'zh' },
+    ),
+    [{ source: 'City of Echoes', target: '回音城' }],
+  );
+  // Partial or trailing connectors are not names.
+  assert.deepEqual(
+    extractEstablishedRenderings(
+      [{ source: 'we went to City office.', target: '我们去了 City office（办公室）。' }],
+      { direction: 'zh' },
+    ),
+    [],
+  );
+  assert.deepEqual(
+    extractEstablishedRenderings(
+      [{ source: 'we went to City of.', target: '我们去了 City of（某地）。' }],
+      { direction: 'zh' },
+    ),
+    [],
+  );
 
   // Regression: padding inside book-title marks (`《 无冠者 》`) keeps 《》
   // evidence, because span coords point at the trimmed inner text.
