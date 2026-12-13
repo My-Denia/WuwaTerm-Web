@@ -5,6 +5,7 @@ import { RuntimeStore } from '../lib/runtime-store.ts';
 import { CAPABILITY_DICTIONARY_IDENTITY } from '../lib/semantic-review.js';
 import { structurePlan, structureViews } from '../lib/structure-layer.ts';
 import { scalarOffset } from '../lib/workbench-model.ts';
+import { documentSignature } from '../lib/workbench-store.ts';
 import { proxyDictionaryRequest, proxyTermsRequest } from '../lib/wuwaterm-proxy.js';
 import { createPool, fixtureEnvironment } from './helpers/pool-fixture.mjs';
 
@@ -275,4 +276,87 @@ test('proxyTermsRequest never caches upstream errors or schema-mismatch response
   } finally {
     DB.close();
   }
+});
+
+test('documentSignature detects every draft and resolution change without serializing full manuscript text', () => {
+  const alignA = {
+    source: { start: scalarOffset(0), end: scalarOffset(4), text: '今汐巡查' },
+    target: { start: scalarOffset(0), end: scalarOffset(14), text: 'Jinhsi patrols' },
+  };
+  const alignB = {
+    source: { start: scalarOffset(4), end: scalarOffset(6), text: '声骸' },
+    target: null,
+  };
+  const baseDraft = {
+    source: '今汐巡查声骸',
+    target: 'Jinhsi patrols',
+    direction: 'en',
+    alignments: [alignA, alignB],
+  };
+  const baseRes = [{ mention_id: '0:2:今汐', choice: 'official_pair', candidate_id: 'c1' }];
+
+  // Distinct objects and freshly materialized strings with identical content match exactly.
+  const clonedDraft = {
+    source: ['今汐', '巡查', '声骸'].join(''),
+    target: ['Jinhsi', ' patrols'].join(''),
+    direction: 'en',
+    alignments: [
+      {
+        source: { start: scalarOffset(0), end: scalarOffset(4), text: ['今汐', '巡查'].join('') },
+        target: { start: scalarOffset(0), end: scalarOffset(14), text: ['Jinhsi', ' patrols'].join('') },
+      },
+      {
+        source: { start: scalarOffset(4), end: scalarOffset(6), text: '声骸' },
+        target: null,
+      },
+    ],
+  };
+  const baseSig = documentSignature(baseDraft, baseRes);
+  assert.equal(documentSignature(clonedDraft, [{ mention_id: '0:2:今汐', choice: 'official_pair', candidate_id: 'c1' }]), baseSig);
+
+  // Every field and boundary change must produce a distinct signature.
+  const variants = [
+    documentSignature({ ...baseDraft, source: '今汐巡查声骸。' }, baseRes),
+    documentSignature({ ...baseDraft, target: 'Jinhsi patrols.' }, baseRes),
+    documentSignature({ ...baseDraft, direction: 'zh' }, baseRes),
+    documentSignature({ ...baseDraft, alignments: null }, baseRes),
+    documentSignature({ ...baseDraft, alignments: [] }, baseRes),
+    documentSignature({ ...baseDraft, alignments: [alignB, alignA] }, baseRes),
+    documentSignature({ ...baseDraft, alignments: [{ ...alignA, target: { ...alignA.target, end: scalarOffset(13) } }, alignB] }, baseRes),
+    documentSignature({ ...baseDraft, alignments: [alignA, { ...alignB, target: { start: scalarOffset(0), end: scalarOffset(0), text: '' } }] }, baseRes),
+    documentSignature(baseDraft, []),
+    documentSignature(baseDraft, [{ mention_id: '0:2:今汐', choice: 'not_a_term' }]),
+  ];
+  for (const variant of variants) assert.notEqual(variant, baseSig);
+  assert.equal(new Set([baseSig, ...variants]).size, variants.length + 1);
+
+  // Field boundaries, CRLF vs LF, trailing NUL, astral emoji, and lone surrogates stay distinct.
+  const edgeSigs = [
+    documentSignature({ source: 'a', target: 'bc', direction: 'en', alignments: null }, []),
+    documentSignature({ source: 'ab', target: 'c', direction: 'en', alignments: null }, []),
+    documentSignature({ source: 'a\nb', target: '', direction: 'en', alignments: null }, []),
+    documentSignature({ source: 'a\r\nb', target: '', direction: 'en', alignments: null }, []),
+    documentSignature({ source: 'abc', target: '', direction: 'en', alignments: null }, []),
+    documentSignature({ source: 'abc\0', target: '', direction: 'en', alignments: null }, []),
+    documentSignature({ source: '\uD800', target: '', direction: 'en', alignments: null }, []),
+    documentSignature({ source: '\uD801', target: '', direction: 'en', alignments: null }, []),
+    documentSignature({ source: '\uFFFD', target: '', direction: 'en', alignments: null }, []),
+    documentSignature({ source: '😀', target: '', direction: 'en', alignments: null }, []),
+    documentSignature({ source: '😁', target: '', direction: 'en', alignments: null }, []),
+  ];
+  assert.equal(new Set(edgeSigs).size, edgeSigs.length);
+
+  // 2,000-paragraph long manuscript: compact signature, exact cache hit on clones, detects 1-char mid-document edit.
+  const paragraphs = Array.from({ length: 2000 }, (_, i) => `第${i}段：今汐与声骸共同守望今州城。`);
+  const longSource = paragraphs.join('\n\n');
+  const longTarget = Array.from({ length: 2000 }, (_, i) => `Paragraph ${i}: Jinhsi and Echoes watch over Jinzhou.`).join('\n\n');
+  const longDraft = { source: longSource, target: longTarget, direction: 'en', alignments: null };
+  const sig1 = documentSignature(longDraft, []);
+  const sig2 = documentSignature({ ...longDraft, source: `${longSource}` }, []);
+  assert.equal(sig1, sig2);
+  assert.ok(sig1.length < 256, `expected compact signature, got length ${sig1.length}`);
+
+  paragraphs[1000] = `第1000段：今汐与声骸共同守望今州城！`;
+  const editedSig = documentSignature({ ...longDraft, source: paragraphs.join('\n\n') }, []);
+  assert.notEqual(editedSig, sig1);
 });

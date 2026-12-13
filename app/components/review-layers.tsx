@@ -3,7 +3,8 @@
 // Layer 1 (deterministic structure checks) and layer 3 (reserved style suggestions) of the layered review. Layer 2 is the semantic
 // track in semantic-workbench.tsx. Nothing here is saved: the structure results live in the controller's session state, and the
 // layer 3 switch is component state only (no browser storage).
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { createRawTextMapper, isBmpText, type RawTextMapper } from '../../lib/editor-coords';
 import {
   canApplyRepairPreview,
   focusedTermOrder,
@@ -31,6 +32,24 @@ import type { PairView, Span } from '../../lib/workbench-model';
 
 /** Segments with findings listed at most; the rest are counted. */
 const SEGMENTS_SHOWN = 60;
+const EMPTY_STRUCTURE_PLAN: ReturnType<typeof structurePlan> = { items: [], batches: [], skipped: [] };
+const EMPTY_STRUCTURE_VIEWS: StructureView[] = [];
+const EMPTY_TARGETED_PLAN: ReturnType<typeof targetedReviewPlan> = { items: [], batches: [], skipped: [] };
+const EMPTY_TARGETED_SUMMARY: ReturnType<typeof prioritizeTargetedSegments> = { flagged: [], checked: 0, unchecked: 0 };
+const EMPTY_SEGMENT_INDICES: ReturnType<typeof focusedTermOrder> = [];
+const EMPTY_PAIR_VIEWS: PairView[] = [];
+
+function createScalarSlicer(text: string): (start: number, end: number) => string {
+  if (isBmpText(text)) return (start, end) => (start >= end ? '' : text.slice(start, end));
+  let mapper: RawTextMapper | null = null;
+  return (start, end) => {
+    if (start >= end) return '';
+    mapper ??= createRawTextMapper(text);
+    const from = mapper.scalarToRawUtf16(start);
+    const to = mapper.scalarToRawUtf16(end);
+    return from !== null && to !== null ? text.slice(from, to) : '';
+  };
+}
 
 function Context({ text, span }: { text: string; span: Span }) {
   const compact = highlightSegments(text, span) ? compactScalarContext(text, span) : null;
@@ -38,21 +57,35 @@ function Context({ text, span }: { text: string; span: Span }) {
   return <span className="review-excerpt">{compact.clippedBefore ? '…' : null}{compact.before}<mark>{compact.hit}</mark>{compact.after}{compact.clippedAfter ? '…' : null}</span>;
 }
 
-export function StructureLayer({ doc, snapshot, lang, locate }: {
+export function StructureLayer({ doc, snapshot, lang, locate, active = true }: {
   doc: WorkbenchController;
   snapshot: WorkbenchSnapshot;
   lang: UiLanguage;
   locate: (side: 'source' | 'target', span: Span) => void;
+  active?: boolean;
 }) {
   const { draft, structure, capabilities } = snapshot;
   const l = semanticMsg(lang).layers;
   const m = msg(lang);
-  const plan = useMemo(() => structurePlan(draft), [draft]);
-  const views = useMemo(() => structureViews(draft, structure), [draft, structure]);
-  if (!capabilities?.includes(CAPABILITY_STRUCTURE_CHECK)) return null;
-  const summary = structureSummary(views);
+  const enabled = Boolean(capabilities?.includes(CAPABILITY_STRUCTURE_CHECK));
+  const layerInput = useMemo(() => ({ draft, structure }), [draft, structure]);
+  const deferred = useDeferredValue(layerInput);
+  const compute = active && enabled;
+  const plan = useMemo(
+    () => (compute ? structurePlan(deferred.draft) : EMPTY_STRUCTURE_PLAN),
+    [compute, deferred.draft],
+  );
+  const views = useMemo(
+    () => (compute ? structureViews(deferred.draft, deferred.structure) : EMPTY_STRUCTURE_VIEWS),
+    [compute, deferred.draft, deferred.structure],
+  );
+  const summary = useMemo(() => structureSummary(views), [views]);
+  const flagged = useMemo(
+    () => views.filter(v => v.result && (v.result.findings.length > 0 || v.result.omitted > 0)),
+    [views],
+  );
+  if (!enabled) return null;
   const running = structure.phase === 'running';
-  const flagged = views.filter(v => v.result && (v.result.findings.length > 0 || v.result.omitted > 0));
   const shown = flagged.slice(0, SEGMENTS_SHOWN);
   const reason = structure.error ? ((m.rMsg as Record<string, string>)[structure.error.reason] ?? (m.tMsg as Record<string, string>)[structure.error.reason] ?? m.rMsg.fallback) : '';
   const details = structure.error ? failureDetails(lang, { kind: 'review', reason: structure.error.reason, requestId: structure.error.requestId }) : [];
@@ -72,7 +105,7 @@ export function StructureLayer({ doc, snapshot, lang, locate }: {
             <span className="rule-badge" data-rule={finding.rule_id}>{ruleText(finding.rule_id)}</span>
             {span ? <>
               <span className="excerpt-tag">{side === 'source' ? l.l1SourceLabel : l.l1TargetLabel}</span>
-              <Context text={side === 'source' ? draft.source : draft.target} span={span} />
+              <Context text={side === 'source' ? deferred.draft.source : deferred.draft.target} span={span} />
               <button type="button" className="text-button" onClick={() => locate(side, span)}>{side === 'source' ? m.review.jumpSource : m.review.jumpTarget}</button>
             </> : null}
           </li>;
@@ -108,40 +141,49 @@ export function StructureLayer({ doc, snapshot, lang, locate }: {
 }
 
 /** Targeted review prioritization (`targeted-review-v1`): deterministic focus list for multi-segment review. Session-only. */
-export function TargetedReviewLayer({ doc, snapshot, lang, pool, locate }: {
+export function TargetedReviewLayer({ doc, snapshot, lang, pool, locate, active = true }: {
   doc: WorkbenchController;
   snapshot: WorkbenchSnapshot;
   lang: UiLanguage;
   pool: PoolView;
   locate: (side: 'source' | 'target', span: Span) => void;
+  active?: boolean;
 }) {
   const { draft, targetedReview, capabilities, semantic, basis, run, pairTranslating } = snapshot;
   const l = semanticMsg(lang).layers;
   const sm = semanticMsg(lang);
   const m = msg(lang);
   const enabled = hasTargetedReviewCapability(capabilities);
-  const plan = useMemo(() => (enabled ? targetedReviewPlan(draft) : { items: [], batches: [], skipped: [] }), [enabled, draft]);
-  const summary = useMemo(
-    () => (enabled ? prioritizeTargetedSegments(draft, targetedReview) : { flagged: [], checked: 0, unchecked: 0 }),
-    [enabled, draft, targetedReview],
-  );
-  const long = useMemo(() => isLong(draft), [draft]);
   const semanticOn = Boolean(capabilities?.includes(CAPABILITY_SEMANTIC_REVIEW));
   const reviewFeatures = useMemo(() => sessionReviewFeatures(capabilities), [capabilities]);
+  const layerInput = useMemo(() => ({
+    draft, targetedReview, semantic, basis, reviewFeatures,
+  }), [draft, targetedReview, semantic, basis, reviewFeatures]);
+  const deferred = useDeferredValue(layerInput);
+  const compute = active && enabled;
+  const plan = useMemo(
+    () => (compute ? targetedReviewPlan(deferred.draft) : EMPTY_TARGETED_PLAN),
+    [compute, deferred.draft],
+  );
+  const summary = useMemo(
+    () => (compute ? prioritizeTargetedSegments(deferred.draft, deferred.targetedReview) : EMPTY_TARGETED_SUMMARY),
+    [compute, deferred.draft, deferred.targetedReview],
+  );
+  const long = useMemo(() => (compute ? isLong(deferred.draft) : false), [compute, deferred.draft]);
   const focusedTermIndices = useMemo(() => {
-    if (!enabled || !long || !summary.flagged.length) return [];
-    const tPlan = termPlan(semantic.long, { draft, basis, features: reviewFeatures });
+    if (!compute || !long || !summary.flagged.length) return EMPTY_SEGMENT_INDICES;
+    const tPlan = termPlan(deferred.semantic.long, { draft: deferred.draft, basis: deferred.basis, features: deferred.reviewFeatures });
     return focusedTermOrder(tPlan.order, summary.flagged);
-  }, [enabled, long, summary.flagged, semantic.long, draft, basis, reviewFeatures]);
+  }, [compute, long, summary.flagged, deferred.semantic.long, deferred.draft, deferred.basis, deferred.reviewFeatures]);
   const focusedSemanticViews = useMemo(() => {
-    if (!enabled || !semanticOn || !summary.flagged.length) return [];
-    const { items } = semanticSegmentViews(draft, semantic, basis, reviewFeatures) as { items: PairView[] };
+    if (!compute || !semanticOn || !summary.flagged.length) return EMPTY_PAIR_VIEWS;
+    const { items } = semanticSegmentViews(deferred.draft, deferred.semantic, deferred.basis, deferred.reviewFeatures) as { items: PairView[] };
     const byIndex = new Map<number, PairView>(items.filter(v => v.pair.status === 'ready').map(v => [v.pair.index, v]));
     return summary.flagged.flatMap(flag => {
       const view = byIndex.get(flag.index);
       return view ? [view] : [];
     });
-  }, [enabled, semanticOn, summary.flagged, draft, semantic, basis, reviewFeatures]);
+  }, [compute, semanticOn, summary.flagged, deferred.draft, deferred.semantic, deferred.basis, deferred.reviewFeatures]);
   if (!enabled) return null;
 
   const running = targetedReview.phase === 'running';
@@ -158,7 +200,31 @@ export function TargetedReviewLayer({ doc, snapshot, lang, pool, locate }: {
   const details = targetedReview.error
     ? failureDetails(lang, { kind: 'review', reason: targetedReview.error.reason, requestId: targetedReview.error.requestId })
     : [];
-  const sourceChars = Array.from(draft.source);
+  const sliceSource = createScalarSlicer(deferred.draft.source);
+
+  function startFocusedTermRun() {
+    const live = doc.getSnapshot();
+    const liveFeatures = sessionReviewFeatures(live.capabilities);
+    const liveSummary = prioritizeTargetedSegments(live.draft, live.targetedReview);
+    if (!liveSummary.flagged.length) return;
+    const livePlan = termPlan(live.semantic.long, { draft: live.draft, basis: live.basis, features: liveFeatures });
+    const indices = focusedTermOrder(livePlan.order, liveSummary.flagged);
+    if (indices.length) doc.startTermRun(indices);
+  }
+
+  function startFocusedSemanticRun() {
+    const live = doc.getSnapshot();
+    const liveFeatures = sessionReviewFeatures(live.capabilities);
+    const liveSummary = prioritizeTargetedSegments(live.draft, live.targetedReview);
+    if (!liveSummary.flagged.length) return;
+    const { items } = semanticSegmentViews(live.draft, live.semantic, live.basis, liveFeatures) as { items: PairView[] };
+    const byIndex = new Map<number, PairView>(items.filter(v => v.pair.status === 'ready').map(v => [v.pair.index, v]));
+    const views = liveSummary.flagged.flatMap(flag => {
+      const view = byIndex.get(flag.index);
+      return view ? [view] : [];
+    });
+    if (views.length) doc.startSemanticRun(views, lang);
+  }
 
   return <section className="layer-panel layer-targeted" aria-labelledby="targeted-review-title" data-layer="targeted" data-phase={targetedReview.phase}>
     <div className="track-head">
@@ -172,12 +238,12 @@ export function TargetedReviewLayer({ doc, snapshot, lang, pool, locate }: {
           {running ? l.trRunning : fill(summary.checked ? l.trRerun : l.trRun, { n: plan.items.length - plan.skipped.length })}
         </button>
         {long && focusedTermIndices.length > 0 && (
-          <button type="button" className="secondary-button" disabled={runActive || reviewsClosed} onClick={() => doc.startTermRun(focusedTermIndices)}>
+          <button type="button" className="secondary-button" disabled={runActive || reviewsClosed} onClick={startFocusedTermRun}>
             {fill(l.trFocusTerm, { n: focusedTermIndices.length })}
           </button>
         )}
         {semanticOn && focusedSemanticViews.length > 0 && (
-          <button type="button" className="secondary-button" disabled={runActive || translationClosed} onClick={() => doc.startSemanticRun(focusedSemanticViews, lang)}>
+          <button type="button" className="secondary-button" disabled={runActive || translationClosed} onClick={startFocusedSemanticRun}>
             {fill(l.trFocusSemantic, { n: focusedSemanticViews.length })}
           </button>
         )}
@@ -195,7 +261,7 @@ export function TargetedReviewLayer({ doc, snapshot, lang, pool, locate }: {
       const span: Span = {
         start: flag.sourceStart,
         end: flag.sourceEnd,
-        text: sourceChars.slice(flag.sourceStart, flag.sourceEnd).join(''),
+        text: sliceSource(flag.sourceStart, flag.sourceEnd),
       };
       return <article className="structure-segment targeted-segment" key={flag.index} data-segment={flag.index} data-priority={flag.priority}>
         <p className="result-summary">

@@ -2,13 +2,14 @@
 
 // Semantic review, segmented runs and manual splitting for the review workbench (W2).
 // Thin React view layer over lib/workbench-controller.ts.
-import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
+import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
+import { createRawTextMapper, isBmpText, scalarLength, scalarToRawUtf16, type RawTextMapper } from '../../lib/editor-coords';
 import { SEGMENT_LIMIT } from '../../lib/segmentation.ts';
 import {
   classifyFailure, isQuotaPause, itemDisplayState, runDisplayState, runProgress,
 } from '../../lib/semantic-run.js';
 import {
-  TERM_GROUP_FILTERS, filterTermGroups, groupTermOccurrences, restorableHistory, sessionReviewFeatures, splitAmbiguousSegments,
+  TERM_GROUP_FILTERS, filterTermGroups, groupTermOccurrences, isLong, restorableHistory, sessionReviewFeatures, splitAmbiguousSegments,
   summarizeTermCandidates, termGroupCounts, termPlan, termSegments, uncheckedTermSegments,
 } from '../../lib/long-review.ts';
 import { layerTwoRows, structureViews } from '../../lib/structure-layer';
@@ -69,11 +70,41 @@ type Props = {
   termbaseEntries: readonly TermbaseEntry[];
   onPromoteToTermbase: (item: { source: string; target: string; direction?: TermbaseDirection }) => void;
   onActiveSemanticChange?: (placedId: string | null) => void;
+  active?: boolean;
 };
 
 const chars = (text: string) => Array.from(text);
 const slice = (list: string[], start: number, end: number) => list.slice(start, end).join('');
 const overlaps = (a: Region, b: Region) => a.start < b.end && b.start < a.end;
+
+const EMPTY_PROJECTION: { long: boolean; pairs: Pair[]; items: PairView[] } = { long: false, pairs: [], items: [] };
+const EMPTY_STRUCTURE_VIEWS: ReturnType<typeof structureViews> = [];
+const EMPTY_PLACED_ROWS: ReturnType<typeof layerTwoRows> = [];
+const EMPTY_TERM_ROWS: ReturnType<typeof rowsOf> = [];
+const EMPTY_RESTORABLE: (number | null)[] = [];
+const EMPTY_SPLIT_TERMS: ReturnType<typeof splitAmbiguousSegments> = { judged: [], ambiguous: [] };
+const EMPTY_TERM_GROUPS: TermGroup[] = [];
+const EMPTY_OCCURRENCES: Occurrence[] = [];
+const EMPTY_GROUP_COUNTS: Record<GroupFilter, number> = termGroupCounts([]);
+
+function sliceScalarRange(text: string, start: number, end: number): string {
+  if (start >= end) return '';
+  if (isBmpText(text)) return text.slice(start, end);
+  const from = scalarToRawUtf16(text, start);
+  const to = scalarToRawUtf16(text, end);
+  return text.slice(from ?? text.length, to ?? text.length);
+}
+
+function createSpanMatcher(text: string): (span: Span) => boolean {
+  if (isBmpText(text)) {
+    return (span) => span.start >= 0 && span.end <= text.length && text.slice(span.start, span.end) === span.text;
+  }
+  let mapper: RawTextMapper | null = null;
+  return (span) => {
+    mapper ??= createRawTextMapper(text);
+    return mapper.matchesSpan(span.start, span.end, span.text);
+  };
+}
 
 /** Text with the active issue (and quieter marks for others) highlighted. */
 function Marked({ text, offset, marks, activeRef }: { text: string; offset: number; marks: { span: Span; active: boolean }[]; activeRef: MutableRefObject<HTMLElement | null> }) {
@@ -108,9 +139,8 @@ function Snippet({ text, span, missing }: { text: string; span: Span | null; mis
 }
 
 export function SemanticWorkbench(props: Props) {
-  const { doc, snapshot, lang, pool, locate, termbaseEntries, onPromoteToTermbase, onActiveSemanticChange } = props;
+  const { doc, snapshot, lang, pool, locate, termbaseEntries, onPromoteToTermbase, onActiveSemanticChange, active: panelActive = true } = props;
   const { draft, semantic, capabilities, basis, resetSignal, run, now, pairTranslating, usePrecedents, lastSemanticAction, structure, tmReceipt } = snapshot;
-  const { source, target, direction } = draft;
   const s = semanticMsg(lang);
   const m = msg(lang);
   const locale = numberLocale(lang);
@@ -138,20 +168,100 @@ export function SemanticWorkbench(props: Props) {
   const semanticOn = !!capabilities?.includes(CAPABILITY_SEMANTIC_REVIEW);
   const contextOn = !!capabilities?.includes(CAPABILITY_TRANSLATION_CONTEXT);
   const promptRefsOn = !!capabilities?.includes(CAPABILITY_PROMPT_REFERENCES);
-  const sourceChars = useMemo(() => chars(source), [source]);
   // The session's review features decide whether a stored term result is current (manuscript-v5 SPEC "Review features").
   const features = useMemo(() => sessionReviewFeatures(capabilities), [capabilities]);
-  const projection = useMemo(() => semanticSegmentViews(draft, { results: semantic.results, long: semantic.long }, basis, features) as { long: boolean; pairs: Pair[]; items: PairView[] }, [draft, semantic.results, semantic.long, basis, features]);
+  // Defer heavy draft-dependent inspector projections during rapid typing so keystrokes stay responsive;
+  // all mutating actions read live controller state rather than deferred render derivations.
+  const displayInput = useMemo(() => ({
+    draft,
+    semantic,
+    basis,
+    features,
+    structure,
+    segmentPromptReferences: snapshot.segmentPromptReferences,
+  }), [draft, semantic, basis, features, structure, snapshot.segmentPromptReferences]);
+  const deferred = useDeferredValue(displayInput);
+  const deferredDraft = deferred.draft;
+  const deferredSemantic = deferred.semantic;
+  const deferredBasis = deferred.basis;
+  const deferredFeatures = deferred.features;
+  const deferredStructure = deferred.structure;
+  const deferredSegmentPromptRefs = deferred.segmentPromptReferences;
+  const { source: deferredSource, target: deferredTarget, direction: deferredDirection } = deferredDraft;
+
+  const projection = useMemo(
+    () => (panelActive
+      ? semanticSegmentViews(deferredDraft, { results: deferredSemantic.results, long: deferredSemantic.long }, deferredBasis, deferredFeatures) as { long: boolean; pairs: Pair[]; items: PairView[] }
+      : EMPTY_PROJECTION),
+    [panelActive, deferredDraft, deferredSemantic.results, deferredSemantic.long, deferredBasis, deferredFeatures],
+  );
   const { long, pairs, items: views } = projection;
-  const longCtx: LongCtx = useMemo(() => ({ draft, basis, features }), [draft, basis, features]);
-  const layer1 = useMemo(() => structureViews(draft, structure), [draft, structure]);
+  const longCtx: LongCtx = useMemo(
+    () => ({ draft: deferredDraft, basis: deferredBasis, features: deferredFeatures }),
+    [deferredDraft, deferredBasis, deferredFeatures],
+  );
+  const layer1 = useMemo(
+    () => (panelActive && deferredSemantic.placed.length > 0 ? structureViews(deferredDraft, deferredStructure) : EMPTY_STRUCTURE_VIEWS),
+    [panelActive, deferredSemantic.placed.length, deferredDraft, deferredStructure],
+  );
   const selectedSegment = long ? semantic.long.progress.current : localSegment;
-  const selectSegment = (index: number | null) => {
-    if (long) doc.selectLongSegment(index);
+  const selectSegment = useCallback((index: number | null) => {
+    if (isLong(doc.getSnapshot().draft)) doc.selectLongSegment(index);
     else setLocalSegment(index);
-  };
-  const ready = views.filter(v => v.pair.status === 'ready');
+  }, [doc]);
   const runActive = isRunActive(run);
+
+  const viewSummary = useMemo(() => {
+    const readyList: PairView[] = [];
+    const pendingList: PairView[] = [];
+    const manualList: PairView[] = [];
+    const choicesList: { index: number; view: PairView; choice: NonNullable<PairView['record']>['choices'][number] }[] = [];
+    const countsByTerm = { current: 0, saved: 0, stale: 0, finished: 0 };
+    let reviewed = 0;
+    let recheck = 0;
+    let unchecked = 0;
+    let estimate = 0;
+    let hasNonReady = false;
+    for (let index = 0; index < views.length; index += 1) {
+      const v = views[index];
+      if (v.pair.status === 'ready') {
+        readyList.push(v);
+        if (v.result) {
+          reviewed += 1;
+        } else {
+          pendingList.push(v);
+          if (semanticOn) estimate += Math.max(scalarLength(v.sCore), scalarLength(v.tCore));
+        }
+        if (v.record) {
+          if (v.record.state === 'current') countsByTerm.current += 1;
+          else if (v.record.state === 'saved') countsByTerm.saved += 1;
+          else if (v.record.state === 'stale') countsByTerm.stale += 1;
+          else if (v.record.state === 'pending') unchecked += 1;
+          if (v.record.finished) countsByTerm.finished += 1;
+          if (long && v.record.needsCheck) recheck += 1;
+        }
+      } else {
+        hasNonReady = true;
+        if (v.pair.status === 'needs_manual_split') manualList.push(v);
+      }
+      if (long && v.record?.choices.length) {
+        for (const c of v.record.choices) choicesList.push({ index, view: v, choice: c });
+      }
+    }
+    return {
+      ready: readyList,
+      pendingViews: pendingList,
+      manualViews: manualList,
+      longChoices: choicesList,
+      termCounts: countsByTerm,
+      reviewedCount: reviewed,
+      needsRecheck: recheck,
+      uncheckedSegments: unchecked,
+      estimateChars: estimate,
+      hasNonReady,
+    };
+  }, [views, long, semanticOn]);
+  const { ready, pendingViews, manualViews, longChoices, termCounts, reviewedCount, needsRecheck, uncheckedSegments, estimateChars, hasNonReady } = viewSummary;
 
   // Import, clear or a received draft replaces the manuscript: clear local view selections.
   const [resetSeen, setResetSeen] = useState(resetSignal);
@@ -165,12 +275,15 @@ export function SemanticWorkbench(props: Props) {
     const span = p.live.source_span ?? p.live.target_span;
     const found = span ? views.find(v => (p.live.source_span ? v.pair.source.core_start <= span.start && span.end <= v.pair.source.core_end : v.pair.target.core_start <= span.start && span.end <= v.pair.target.core_end)) : null;
     if (found) return found;
-    const result = semantic.results.find(r => r.id === p.resultId);
+    const result = deferredSemantic.results.find(r => r.id === p.resultId);
     return result ? views.find(v => overlaps(result.region.source, { start: v.pair.source.core_start, end: v.pair.source.core_end })) ?? null : null;
   };
   // Layer 1 wins an overlap (Core ADR 0022): an unhandled issue that a structure finding of its segment already describes is not
   // raised again. Its decisions and the saved manuscript are untouched; only the list leaves it out, and says how many it left out.
-  const placedRows = useMemo(() => layerTwoRows(semantic, views, layer1), [semantic, views, layer1]);
+  const placedRows = useMemo(
+    () => (panelActive && deferredSemantic.placed.length > 0 ? layerTwoRows(deferredSemantic, views, layer1) : EMPTY_PLACED_ROWS),
+    [panelActive, deferredSemantic, views, layer1],
+  );
   const rows = placedRows.filter(r => !r.covered);
   const coveredCount = placedRows.length - rows.length;
   const statusMatch = (status: string, filter: typeof statusFilter) => filter === 'all'
@@ -193,8 +306,14 @@ export function SemanticWorkbench(props: Props) {
   if (active && active.placed.id !== activeId) setActiveId(active.placed.id);
   const choice = active && choiceState.id === active.placed.id ? choiceState.value : 'suggestion';
   const setChoice = (value: 'suggestion' | 'alternative') => setChoiceState({ id: active?.placed.id ?? null, value });
-  useEffect(() => { activeMark.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }, [active?.placed.id, activeView?.pair.index]);
-  useEffect(() => { onActiveSemanticChange?.(active?.placed.id ?? null); }, [active?.placed.id, onActiveSemanticChange]);
+  useEffect(() => {
+    if (!panelActive) return;
+    activeMark.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [panelActive, active?.placed.id, activeView?.pair.index]);
+  useEffect(() => {
+    if (!panelActive) return;
+    onActiveSemanticChange?.(active?.placed.id ?? null);
+  }, [panelActive, active?.placed.id, onActiveSemanticChange]);
 
   const move = (step: number) => {
     if (!visible.length) return;
@@ -226,9 +345,24 @@ export function SemanticWorkbench(props: Props) {
     return () => document.removeEventListener('keydown', listener);
   }, []);
 
-  function startRun(only?: PairView[]) {
+  const startRunForSegment = useCallback((segmentIndex: number) => {
     setLocalSegment(null);
-    doc.startSemanticRun(only, lang);
+    const live = doc.getSnapshot();
+    const liveFeatures = sessionReviewFeatures(live.capabilities);
+    const liveItems = (semanticSegmentViews(
+      live.draft,
+      { results: live.semantic.results, long: live.semantic.long },
+      live.basis,
+      liveFeatures,
+    ) as { items: PairView[] }).items;
+    const liveView = liveItems.find(v => v.pair.index === segmentIndex && v.pair.status === 'ready');
+    if (!liveView) return;
+    doc.startSemanticRun([liveView], lang);
+  }, [doc, lang]);
+
+  function startRunAll() {
+    setLocalSegment(null);
+    doc.startSemanticRun(undefined, lang);
   }
 
   /** After handling, the next item that still needs work, after the current one. */
@@ -263,6 +397,7 @@ export function SemanticWorkbench(props: Props) {
 
   // ---- manual split: explicit, one-click text edits, each its own undo step ----
   function splitAt(side: 'source' | 'target', offset: number, paired: boolean, label: string) {
+    if (doc.getSnapshot().draft !== deferredDraft) return;
     if (paired && (!pendingCut || pendingCut.side === side)) {
       setPendingCut(pendingCut?.side === side && pendingCut.offset === offset ? null : { side, offset, label });
       return;
@@ -274,7 +409,7 @@ export function SemanticWorkbench(props: Props) {
     doc.splitParagraphs(cuts);
   }
   function splitPendingOnly() {
-    if (!pendingCut) return;
+    if (!pendingCut || doc.getSnapshot().draft !== deferredDraft) return;
     const cut = pendingCut;
     setPendingCut(null);
     doc.splitParagraphs([{ side: cut.side, offset: cut.offset }]);
@@ -283,32 +418,30 @@ export function SemanticWorkbench(props: Props) {
     if (doc.convertLinesToParagraphs()) setPendingCut(null);
   }
   function merge(side: 'source' | 'target', gapStart: number, gapEnd: number) {
+    if (doc.getSnapshot().draft !== deferredDraft) return;
     if (doc.mergeParagraphsAt(side, gapStart, gapEnd)) setPendingCut(null);
   }
   function linesAsParagraphs(side: 'source' | 'target', region: Region) {
+    if (doc.getSnapshot().draft !== deferredDraft) return;
     if (doc.convertLinesToParagraphs({ side, region })) setPendingCut(null);
   }
 
   // ---- derived view state ----
   const progress = runProgress(run) as { done: number; failed: number; skipped: number; total: number };
-  const reviewedCount = ready.filter(v => v.result).length;
-  const termCounts = { current: 0, saved: 0, stale: 0, finished: 0 };
-  for (const v of ready) {
-    if (!v.record) continue;
-    if (v.record.state === 'current') termCounts.current += 1;
-    else if (v.record.state === 'saved') termCounts.saved += 1;
-    else if (v.record.state === 'stale') termCounts.stale += 1;
-    if (v.record.finished) termCounts.finished += 1;
-  }
-  const plan = useMemo(() => (long ? termPlan(semantic.long, longCtx) : null), [long, semantic.long, longCtx]);
+  const plan = useMemo(
+    () => (panelActive && long ? termPlan(deferredSemantic.long, longCtx) : null),
+    [panelActive, long, deferredSemantic.long, longCtx],
+  );
   const sendingItem = run.items.find(i => i.status === 'sending') ?? null;
   const runState = runDisplayState(run) as 'idle' | 'running' | 'retrying' | 'waiting' | 'paused' | 'failed' | 'done';
   const waitSeconds = run.waitUntil ? Math.max(0, Math.ceil((run.waitUntil - now) / 1000)) : 0;
   const poolData = pool.kind === 'success' ? pool.data : null;
-  const pendingViews = ready.filter(v => !v.result);
-  const estimateChars = pendingViews.reduce((n, v) => n + Math.max(chars(v.sCore).length, chars(v.tCore).length), 0);
-  const runItemFor = (view: PairView) => (run.kind === 'term' ? run.items.find(i => i.key === view.termKey) ?? null
-    : run.kind === 'semantic' ? run.items.find(i => i.key === view.itemKey) ?? null : null);
+  const runItemsByKey = useMemo(() => {
+    if (run.kind !== 'term' && run.kind !== 'semantic') return null;
+    const map = new Map<string, (typeof run.items)[number]>();
+    for (const item of run.items) map.set(item.key, item);
+    return map;
+  }, [run.kind, run.items]);
   const stopText = (code: string | null) => {
     if (!code) return s.stopGeneric;
     if (['llm_unavailable', 'semantic_review_unavailable', 'site_not_configured'].includes(code)) return run.kind === 'semantic' ? s.stopUnavailable : (m.rMsg as Record<string, string>)[code] ?? s.stopGeneric;
@@ -318,15 +451,19 @@ export function SemanticWorkbench(props: Props) {
     if ((classifyFailure({ reason: code }) as { action: string }).action === 'stop') return (m.tMsg as Record<string, string>)[code] ?? (m.rMsg as Record<string, string>)[code] ?? s.stopGeneric;
     return code === 'upstream_timeout' ? `${s.stopRepeated} ${s.phaseTimeout}` : s.stopRepeated;
   };
-  const translateBlankLong = !!source.trim() && !target.trim() && sourceChars.length > 2000;
-  const translateResumable = useMemo(
-    () => !translateBlankLong && (long || (draft.alignments !== null && draft.alignments.length > 0)) && doc.hasResumableTranslate(draft, semantic, basis),
-    [translateBlankLong, long, doc, draft, semantic, basis],
+  const deferredSourceLength = useMemo(() => scalarLength(deferredSource), [deferredSource]);
+  const translateBlankLong = useMemo(
+    () => deferredSourceLength > 2000 && !deferredTarget.trim() && !!deferredSource.trim(),
+    [deferredSourceLength, deferredSource, deferredTarget],
   );
-  const showSegments = pairs.length > 1 || long || semantic.results.length > 0 || pairs.some(p => p.status !== 'ready') || run.kind !== null;
+  const translateResumable = useMemo(
+    () => panelActive && !translateBlankLong && (long || (deferredDraft.alignments !== null && deferredDraft.alignments.length > 0))
+      && doc.hasResumableTranslate(deferredDraft, deferredSemantic, deferredBasis),
+    [panelActive, translateBlankLong, long, doc, deferredDraft, deferredSemantic, deferredBasis],
+  );
+  const showSegments = panelActive && (pairs.length > 1 || long || deferredSemantic.results.length > 0 || hasNonReady || run.kind !== null);
   const translationClosed = !!poolData && (!poolData.translation_enabled || poolData.translations.remaining === 0 || poolData.characters.remaining === 0);
   const reviewsClosed = !!poolData && poolData.reviews.remaining === 0;
-  const needsRecheck = long ? ready.filter(v => v.record?.needsCheck).length : 0;
   const runPhaseLine = (() => {
     if (runState === 'idle') return null;
     const done = progress.done; const total = progress.total;
@@ -360,36 +497,37 @@ export function SemanticWorkbench(props: Props) {
   const issueRegion = activeView ?? null;
 
   // ---- long manuscripts: term findings, choices and history per segment ----
-  const termRows = useMemo(() => (long ? rowsOf(semantic.long, longCtx) : []), [long, semantic.long, longCtx]);
-  const restorable = useMemo(() => (long && semantic.long.history.length ? restorableHistory(semantic.long, longCtx) as (number | null)[] : []), [long, semantic.long, longCtx]);
+  const termRows = useMemo(
+    () => (panelActive && long ? rowsOf(deferredSemantic.long, longCtx) : EMPTY_TERM_ROWS),
+    [panelActive, long, deferredSemantic.long, longCtx],
+  );
+  const restorable = useMemo(
+    () => (panelActive && long && deferredSemantic.long.history.length ? restorableHistory(deferredSemantic.long, longCtx) as (number | null)[] : EMPTY_RESTORABLE),
+    [panelActive, long, deferredSemantic.long, longCtx],
+  );
   const choiceAt = (view: PairView | undefined, span: Span) => view?.record?.choices.find(c => c.source_span.start === span.start && c.source_span.end === span.end) ?? null;
   const choiceViewText = (v: 'applies' | 'needs_reconfirmation' | 'waiting') => ({ applies: s.choiceApplies, needs_reconfirmation: s.choiceNeedsReconfirm, waiting: s.choiceWaiting }[v]);
-  const termStateText = (record: RecordView) => {
-    const base = { pending: s.segTermPending, saved: s.segTermSaved, current: s.segTermChecked, stale: s.segTermStale }[record.state];
-    if (!record.finished) return base;
-    return record.state === 'current' ? s.segFinished : record.state === 'stale' ? s.segFinishedRecheck : `${s.segFinished} · ${base}`;
-  };
   const LONG_ROWS = 100;
-  const targetChars = useMemo(() => chars(target), [target]);
-  // Defer heavy long-manuscript term grouping during rapid typing so keystrokes stay responsive.
-  const deferredSource = useDeferredValue(source);
-  const deferredTarget = useDeferredValue(target);
-  const deferredLong = useDeferredValue(semantic.long);
-  const deferredLongCtx = useDeferredValue(longCtx);
   const splitTerms = useMemo(
-    () => (long ? splitAmbiguousSegments(termSegments(deferredLong, deferredLongCtx)) : { judged: [], ambiguous: [] }),
-    [long, deferredLong, deferredLongCtx],
+    () => (panelActive && long ? splitAmbiguousSegments(termSegments(deferredSemantic.long, longCtx)) : EMPTY_SPLIT_TERMS),
+    [panelActive, long, deferredSemantic.long, longCtx],
   );
   const termGroups = useMemo(
-    () => (long ? groupTermOccurrences(splitTerms.judged, deferredSource, deferredTarget, direction, uncheckedTermSegments(deferredLong, deferredLongCtx)) as TermGroup[] : []),
-    [long, splitTerms, deferredLong, deferredLongCtx, deferredSource, deferredTarget, direction],
+    () => (panelActive && long ? groupTermOccurrences(splitTerms.judged, deferredSource, deferredTarget, deferredDirection, uncheckedTermSegments(deferredSemantic.long, longCtx)) as TermGroup[] : EMPTY_TERM_GROUPS),
+    [panelActive, long, splitTerms, deferredSemantic.long, longCtx, deferredSource, deferredTarget, deferredDirection],
   );
-  const ambiguousPlaces = useMemo(() => (long && splitTerms.ambiguous.length
-    ? (groupTermOccurrences(splitTerms.ambiguous, deferredSource, deferredTarget, direction) as TermGroup[]).flatMap(g => g.occurrences)
+  const ambiguousPlaces = useMemo(() => (panelActive && long && splitTerms.ambiguous.length
+    ? (groupTermOccurrences(splitTerms.ambiguous, deferredSource, deferredTarget, deferredDirection) as TermGroup[]).flatMap(g => g.occurrences)
       .sort((a, b) => a.segmentIndex - b.segmentIndex || a.docSource.start - b.docSource.start)
-    : []), [long, splitTerms, deferredSource, deferredTarget, direction]);
-  const groupCounts = useMemo(() => termGroupCounts(termGroups, selectedSegment), [termGroups, selectedSegment]);
-  const filteredGroups = useMemo(() => filterTermGroups(termGroups, groupFilter, { segment: selectedSegment, expanded: openGroups }), [termGroups, groupFilter, selectedSegment, openGroups]);
+    : EMPTY_OCCURRENCES), [panelActive, long, splitTerms, deferredSource, deferredTarget, deferredDirection]);
+  const groupCounts = useMemo(
+    () => (panelActive && long ? termGroupCounts(termGroups, selectedSegment) : EMPTY_GROUP_COUNTS),
+    [panelActive, long, termGroups, selectedSegment],
+  );
+  const filteredGroups = useMemo(
+    () => (panelActive && long ? filterTermGroups(termGroups, groupFilter, { segment: selectedSegment, expanded: openGroups }) : EMPTY_TERM_GROUPS),
+    [panelActive, long, termGroups, groupFilter, selectedSegment, openGroups],
+  );
   const placeCount = filteredGroups.reduce((n, g) => n + g.occurrences.length, 0);
   const collapsedCount = filteredGroups.reduce((n, g) => n + (openGroups.has(g.key) ? 0 : g.hidden), 0);
   let budget = selectedSegment === null ? LONG_ROWS : Infinity;
@@ -403,27 +541,14 @@ export function SemanticWorkbench(props: Props) {
   const orderedFlat = termView === 'segments'
     ? filteredGroups.flatMap(g => g.occurrences).sort((a, b) => a.segmentIndex - b.segmentIndex || a.docSource.start - b.docSource.start).slice(0, selectedSegment === null ? LONG_ROWS : undefined)
     : [];
-  const uncheckedSegments = ready.filter(v => v.record?.state === 'pending').length;
   const truncatedRows = termRows.filter(r => r.report.truncated && (selectedSegment === null || r.index === selectedSegment));
-  const longChoices = long ? views.flatMap((v, index) => (v.record?.choices ?? []).map(c => ({ index, view: v, choice: c }))) : [];
 
-  const segmentLabel = (view: PairView) => {
-    const item = runItemFor(view);
-    if (view.pair.status === 'needs_manual_split') return s.segManual;
-    if (view.pair.status === 'untranslated') return s.segUntranslated;
-    if (view.pair.status === 'unpaired_target') return s.segUnpaired;
-    const itemState = item ? itemDisplayState(run, item) as string : null;
-    const runText = itemState === null || itemState === 'done' ? null
-      : { queued: s.segQueued, sending: run.kind === 'term' ? s.segTermSending : s.segSending, retrying: s.segRetrying, waiting: s.segWaiting, paused: s.segPaused, failed: s.segFailed, skipped: s.segSkipped }[itemState] ?? null;
-    const term = view.record ? termStateText(view.record) : null;
-    if (runText) return term ? `${runText} · ${term}` : runText;
-    if (!semanticOn) return term ?? s.segTermPending;
-    const semanticText = view.result ? (view.result.imported ? s.segImported : s.segReviewed) : view.edited ? s.segEdited : s.segPending;
-    return term ? `${semanticText} · ${term}` : semanticText;
-  };
-
-  const shape = (view: PairView) => pairShape(source, target, view.pair);
-  const manualViews = views.filter(v => v.pair.status === 'needs_manual_split');
+  const singleBreakCounts = useMemo(
+    () => (panelActive && manualViews.length > 0
+      ? { source: singleBreaks(deferredSource), target: singleBreaks(deferredTarget) }
+      : { source: 0, target: 0 }),
+    [panelActive, manualViews.length, deferredSource, deferredTarget],
+  );
   const splitView = splitOpen === null ? null : manualViews.find(v => v.pair.index === splitOpen) ?? manualViews.find(v => v.pair.index >= splitOpen) ?? manualViews.at(-1) ?? null;
   function jumpToManual() {
     const first = manualViews[0];
@@ -440,8 +565,78 @@ export function SemanticWorkbench(props: Props) {
     ? (plan.due > 0 ? fill(s.runTermConfirmAnd, { n: plan.cost }) : s.runTermConfirm)
     : fill(s.runTerm, { n: plan.cost });
 
+  const segmentChips = useMemo(() => {
+    if (!showSegments) return null;
+    const termStateText = (record: RecordView) => {
+      const base = { pending: s.segTermPending, saved: s.segTermSaved, current: s.segTermChecked, stale: s.segTermStale }[record.state];
+      if (!record.finished) return base;
+      return record.state === 'current' ? s.segFinished : record.state === 'stale' ? s.segFinishedRecheck : `${s.segFinished} · ${base}`;
+    };
+    return <ol className="segment-chips" role="list">
+      {views.map(view => {
+        const item = runItemsByKey
+          ? (run.kind === 'term' ? runItemsByKey.get(view.termKey) ?? null : runItemsByKey.get(view.itemKey) ?? null)
+          : null;
+        const itemState = item ? itemDisplayState(run, item) as string : null;
+        const record = view.record;
+        let label: string;
+        if (view.pair.status === 'needs_manual_split') label = s.segManual;
+        else if (view.pair.status === 'untranslated') label = s.segUntranslated;
+        else if (view.pair.status === 'unpaired_target') label = s.segUnpaired;
+        else {
+          const runText = itemState === null || itemState === 'done' ? null
+            : { queued: s.segQueued, sending: run.kind === 'term' ? s.segTermSending : s.segSending, retrying: s.segRetrying, waiting: s.segWaiting, paused: s.segPaused, failed: s.segFailed, skipped: s.segSkipped }[itemState] ?? null;
+          const term = record ? termStateText(record) : null;
+          if (runText) label = term ? `${runText} · ${term}` : runText;
+          else if (!semanticOn) label = term ?? s.segTermPending;
+          else {
+            const semanticText = view.result ? (view.result.imported ? s.segImported : s.segReviewed) : view.edited ? s.segEdited : s.segPending;
+            label = term ? `${semanticText} · ${term}` : semanticText;
+          }
+        }
+        const sourceCoreLength = view.pair.status === 'untranslated' || (view.pair.status === 'ready' && !view.pair.hard_cut)
+          ? scalarLength(view.sCore)
+          : 0;
+        const segRef = promptRefsOn ? (deferredSegmentPromptRefs[view.pair.index] ?? null) : null;
+        const segStale = segRef ? (segRef.sourceText !== view.sCore || segRef.targetText !== view.tCore) : false;
+        return <li key={view.itemKey + view.pair.index} className="segment-chip" data-status={view.pair.status} data-current={selectedSegment === view.pair.index ? 'true' : undefined}
+          data-run-state={itemState ?? undefined} data-term-state={record?.state} data-finished={record?.finished ? 'true' : undefined}>
+          <button type="button" className="text-button" aria-pressed={selectedSegment === view.pair.index} onClick={() => { selectSegment(selectedSegment === view.pair.index ? null : view.pair.index); setSegmentFilter(selectedSegment === view.pair.index ? 'all' : view.pair.index); }}>
+            {fill(s.segmentLabel, { n: view.pair.index + 1 })} · {label}{view.pair.hard_cut ? ` · ${s.segHardCut}` : ''}
+          </button>
+          {item?.status === 'failed' && !runActive && <button type="button" className="text-button" onClick={() => doc.retryRunItem(item.key)}>{s.segRetry}</button>}
+          {record && (record.finished || record.state !== 'pending') && <button type="button" className="text-button" aria-pressed={record.finished}
+            onClick={() => doc.toggleSegmentFinished(view.pair.index)}>{record.finished ? s.segUnmarkFinished : s.segMarkFinished}</button>}
+          {semanticOn && view.pair.status === 'ready' && !runActive && (view.edited || (!view.result && item?.status !== 'failed')) && !translationClosed
+            && <button type="button" className="text-button" onClick={() => startRunForSegment(view.pair.index)}>{s.segReview}</button>}
+          {view.pair.status === 'untranslated' && <button type="button" className="text-button" disabled={pairTranslating !== null || runActive || translationClosed || sourceCoreLength > SEGMENT_LIMIT} onClick={() => void doc.translatePair(view.pair.index)}>{s.segTranslate}</button>}
+          {view.pair.status === 'ready' && !view.pair.hard_cut && sourceCoreLength <= SEGMENT_LIMIT && <button type="button" className="text-button" disabled={pairTranslating !== null || runActive || translationClosed} onClick={() => void doc.translatePair(view.pair.index)}>{s.segRetranslate}</button>}
+          {view.pair.status === 'needs_manual_split' && <button type="button" className="text-button" aria-expanded={splitOpen === view.pair.index} onClick={() => setSplitOpen(splitOpen === view.pair.index ? null : view.pair.index)}>{splitOpen === view.pair.index ? s.manualClose : s.manualOpen}</button>}
+          {view.pair.hard_cut && <p className="segment-hint">{s.hardCutHint}</p>}
+          {view.pair.status === 'untranslated' && <p className="segment-hint">{s.untranslatedHint}</p>}
+          {view.pair.status === 'unpaired_target' && <p className="segment-hint">{s.unpairedHint}</p>}
+          {view.pair.status === 'needs_manual_split' && (() => { const sh = pairShape(deferredSource, deferredTarget, view.pair); return <p className="segment-hint">{fill(s.manualHint, { sp: sh.sourceParagraphs, ss: sh.sourceSentences, sl: sh.sourceLength.toLocaleString(locale), tp: sh.targetParagraphs, ts: sh.targetSentences, tl: sh.targetLength.toLocaleString(locale) })}</p>; })()}
+          {segRef && (
+            <PromptReferencesPanel
+              enabled={promptRefsOn}
+              record={segRef}
+              stale={segStale}
+              compact
+              idPrefix={`seg-prompt-refs-${view.pair.index}`}
+            />
+          )}
+        </li>;
+      })}
+    </ol>;
+  }, [
+    showSegments, views, runItemsByKey, run, semanticOn, promptRefsOn, deferredSegmentPromptRefs,
+    selectedSegment, runActive, pairTranslating, translationClosed, splitOpen, deferredSource, deferredTarget,
+    locale, s, doc, selectSegment, startRunForSegment,
+  ]);
+
   // ---- per-place edits in the term view: one place at a time, each its own undo step ----
-  const rendering = (candidate: TermCandidate) => (direction === 'en' ? candidate.en : candidate.zh);
+  const rendering = (candidate: TermCandidate) => (deferredDirection === 'en' ? candidate.en : candidate.zh);
+  const targetSpanMatches = createSpanMatcher(deferredTarget);
   function openRevise(occ: Occurrence) {
     const base = doc.segmentTargetCore(occ.segmentIndex);
     if (base !== null) setRevising({ key: occ.key, index: occ.segmentIndex, base, text: base });
@@ -456,7 +651,7 @@ export function SemanticWorkbench(props: Props) {
     const finding = occ.finding as TermFinding;
     const view = views[occ.segmentIndex];
     const chosen = choiceAt(view, finding.source_span);
-    const live = occ.docTarget !== null && slice(targetChars, occ.docTarget.start, occ.docTarget.end) === occ.docTarget.text;
+    const live = occ.docTarget !== null && targetSpanMatches(occ.docTarget);
     const at = { index: occ.segmentIndex, start: finding.source_span.start, end: finding.source_span.end };
     const editing = revising?.key === occ.key ? revising : null;
     const stateText = { saved: s.segTermSaved, current: s.segTermChecked, stale: s.segTermStale }[occ.freshness];
@@ -472,14 +667,14 @@ export function SemanticWorkbench(props: Props) {
       </div>
       {(occ.translation !== null || occ.verdict !== 'not_evaluated') && <p className="occurrence-translation" data-hit={occ.translation === null ? 'false' : 'true'}>{occ.translation === null ? s.occurrenceNoHit : fill(s.occurrenceTranslation, { text: occ.translation })}</p>}
       {occ.candidates.map(c => {
-        const pairSource = direction === 'en' ? c.zh : c.en;
-        const pairTarget = direction === 'en' ? c.en : c.zh;
-        const inTermbase = !!findMatchingTermbaseEntry(termbaseEntries, { source: pairSource, target: pairTarget, direction });
+        const pairSource = deferredDirection === 'en' ? c.zh : c.en;
+        const pairTarget = deferredDirection === 'en' ? c.en : c.zh;
+        const inTermbase = !!findMatchingTermbaseEntry(termbaseEntries, { source: pairSource, target: pairTarget, direction: deferredDirection });
         return <div className="term-pair" key={c.candidate_id}><strong>{c.zh}</strong><span>{c.en}</span><small>{m.terms.category}{labelJoiner(lang)}{categoryLabel(lang, c.category)}</small>
           <div className="finding-actions">
             <button type="button" className="text-button" onClick={() => doc.applyTermOccurrenceAction({ type: 'adopt', segmentIndex: occ.segmentIndex, finding, candidate: c })}>{m.review.adopt}</button>
             {live && rendering(c) !== occ.translation && <button type="button" className="text-button" title={fill(s.occReplaceAria, { n: occ.segmentNumber, term: rendering(c) })} onClick={() => doc.applyTermOccurrenceAction({ type: 'replace', docTarget: occ.docTarget, candidate: c })}>{fill(s.occReplace, { term: rendering(c) })}</button>}
-            <button type="button" className="text-button" onClick={() => onPromoteToTermbase({ source: pairSource, target: pairTarget, direction })}>{inTermbase ? m.termbase.alreadyInTermbase : m.termbase.promoteButton}</button>
+            <button type="button" className="text-button" onClick={() => onPromoteToTermbase({ source: pairSource, target: pairTarget, direction: deferredDirection })}>{inTermbase ? m.termbase.alreadyInTermbase : m.termbase.promoteButton}</button>
           </div>
           {live && rendering(c) !== occ.translation && occ.docTarget && (
             <RepairPreviewBox doc={doc} snapshot={snapshot} lang={lang} pool={pool} segmentIndex={occ.segmentIndex} targetSpan={occ.docTarget} replacement={rendering(c)} />
@@ -498,7 +693,7 @@ export function SemanticWorkbench(props: Props) {
         <h5>{fill(s.reviseTitle, { n: occ.segmentNumber })}</h5>
         <p className="track-note">{s.reviseHint}</p>
         <label htmlFor={`revise-${occ.key}`}>{fill(s.reviseLabel, { n: occ.segmentNumber })}</label>
-        <textarea id={`revise-${occ.key}`} rows={Math.min(14, Math.max(4, Math.ceil(chars(editing.text).length / 60)))} value={editing.text} onChange={e => setRevising({ ...editing, text: e.target.value })} />
+        <textarea id={`revise-${occ.key}`} rows={Math.min(14, Math.max(4, Math.ceil(scalarLength(editing.text) / 60)))} value={editing.text} onChange={e => setRevising({ ...editing, text: e.target.value })} />
         <div className="actions">
           <button type="button" className="primary-button" disabled={!editing.text.trim() || editing.text === editing.base} onClick={applyRevise}>{s.reviseApply}</button>
           <button type="button" className="secondary-button" onClick={() => setRevising(null)}>{s.reviseCancel}</button>
@@ -524,7 +719,7 @@ export function SemanticWorkbench(props: Props) {
     </article>;
   };
 
-  const longTerms: ReactNode = long || semantic.long.history.length > 0 ? <div className="long-term-list" role="region" aria-label={s.longTermsTitle}>
+  const longTerms: ReactNode = panelActive && (long || deferredSemantic.long.history.length > 0) ? <div className="long-term-list" role="region" aria-label={s.longTermsTitle}>
     <h4>{s.longTermsTitle}</h4>
     {long && <p className="track-note">{s.longTermsNote}</p>}
     {long && termRows.length === 0 && <p>{s.longTermsNone}</p>}
@@ -587,12 +782,12 @@ export function SemanticWorkbench(props: Props) {
         </div>;
       })}
     </div>}
-    {semantic.long.history.length > 0 && <details className="long-history"><summary>{fill(s.historyTitle, { n: semantic.long.history.length })}</summary>
+    {deferredSemantic.long.history.length > 0 && <details className="long-history"><summary>{fill(s.historyTitle, { n: deferredSemantic.long.history.length })}</summary>
       <p className="track-note">{s.historyNote}</p>
-      {semantic.long.history.map((entry, position) => <div className="choice-record" key={`${position}:${entry.source_hash}:${entry.source_span.start}`}>
+      {deferredSemantic.long.history.map((entry, position) => <div className="choice-record" key={`${position}:${entry.source_hash}:${entry.source_span.start}`}>
         <p>{entry.candidate ? fill(m.review.choicePair, { span: entry.source_span.text, zh: entry.candidate.zh, en: entry.candidate.en }) : fill(m.review.choiceNotTerm, { span: entry.source_span.text })}</p>
         <div className="finding-actions">
-          {restorable[position] !== null && restorable[position] !== undefined && <button type="button" className="text-button" onClick={() => doc.restoreTermHistoryEntry(position, restorable[position]!)}>{fill(s.historyRestore, { n: (restorable[position] ?? 0) + 1 })}</button>}
+          {restorable[position] !== null && restorable[position] !== undefined && <button type="button" className="text-button" onClick={() => doc.restoreTermHistoryEntry(position)}>{fill(s.historyRestore, { n: (restorable[position] ?? 0) + 1 })}</button>}
           <button type="button" className="text-button" onClick={() => doc.removeTermHistoryEntry(position)}>{s.historyRemove}</button>
         </div>
       </div>)}
@@ -663,7 +858,7 @@ export function SemanticWorkbench(props: Props) {
         </p>
       </section>
     )}
-    {(long || translateResumable) && <div className="long-tools" role="group" aria-label={s.segmentsTitle}>
+    {panelActive && (long || translateResumable) && <div className="long-tools" role="group" aria-label={s.segmentsTitle}>
       {translateBlankLong && <div className="long-translate">
         <p>{s.translateLongHint}</p>
         <div className="actions">
@@ -682,7 +877,7 @@ export function SemanticWorkbench(props: Props) {
           <button type="button" className={`${translateResumable ? 'secondary-button' : 'primary-button'}${needsRecheck > 0 && termRows.length > 0 && !runActive ? ' recheck-prominent' : ''}`} data-recheck={needsRecheck > 0 && termRows.length > 0 ? 'true' : undefined} disabled={runActive || reviewsClosed || !plan?.cost} onClick={() => doc.startTermRun()}>{runTermLabel}</button>
         </div>
       </div>}
-      {long && draft.alignments !== null && <div className="actions">
+      {long && deferredDraft.alignments !== null && <div className="actions">
         <button type="button" className="secondary-button" disabled={runActive} onClick={() => doc.resetAlignments()}>{s.useAutoAlignment}</button>
       </div>}
     </div>}
@@ -710,51 +905,13 @@ export function SemanticWorkbench(props: Props) {
           && <button type="button" className="secondary-button" onClick={() => doc.resumeRun()}>{run.kind === 'translate' ? s.resumeTranslate : s.resume}</button>}
         {progress.failed > 0 && !runActive && <button type="button" className="secondary-button" onClick={() => doc.retryFailedRunItems()}>{s.retryFailed}</button>}
       </div>
-      {manualViews.length > 0 && (singleBreaks(source) > 0 || singleBreaks(target) > 0) && <div className="split-lines">
-        <p>{fill(s.linesEverywhereHint, { n: manualViews.length, s: singleBreaks(source), t: singleBreaks(target) })}</p>
+      {manualViews.length > 0 && (singleBreakCounts.source > 0 || singleBreakCounts.target > 0) && <div className="split-lines">
+        <p>{fill(s.linesEverywhereHint, { n: manualViews.length, s: singleBreakCounts.source, t: singleBreakCounts.target })}</p>
         <button type="button" className="secondary-button" onClick={linesEverywhere}>{s.linesEverywhere}</button>
       </div>}
-      <ol className="segment-chips" role="list">
-        {views.map(view => {
-          const label = segmentLabel(view);
-          const item = runItemFor(view);
-          const record = view.record;
-          return <li key={view.itemKey + view.pair.index} className="segment-chip" data-status={view.pair.status} data-current={selectedSegment === view.pair.index ? 'true' : undefined}
-            data-run-state={item ? itemDisplayState(run, item) as string : undefined} data-term-state={record?.state} data-finished={record?.finished ? 'true' : undefined}>
-            <button type="button" className="text-button" aria-pressed={selectedSegment === view.pair.index} onClick={() => { selectSegment(selectedSegment === view.pair.index ? null : view.pair.index); setSegmentFilter(selectedSegment === view.pair.index ? 'all' : view.pair.index); }}>
-              {fill(s.segmentLabel, { n: view.pair.index + 1 })} · {label}{view.pair.hard_cut ? ` · ${s.segHardCut}` : ''}
-            </button>
-            {item?.status === 'failed' && !runActive && <button type="button" className="text-button" onClick={() => doc.retryRunItem(item.key)}>{s.segRetry}</button>}
-            {record && (record.finished || record.state !== 'pending') && <button type="button" className="text-button" aria-pressed={record.finished}
-              onClick={() => doc.toggleSegmentFinished(view.pair.index, !record.finished)}>{record.finished ? s.segUnmarkFinished : s.segMarkFinished}</button>}
-            {semanticOn && view.pair.status === 'ready' && !runActive && (view.edited || (!view.result && item?.status !== 'failed')) && !translationClosed
-              && <button type="button" className="text-button" onClick={() => startRun([view])}>{s.segReview}</button>}
-            {view.pair.status === 'untranslated' && <button type="button" className="text-button" disabled={pairTranslating !== null || runActive || translationClosed || chars(view.sCore).length > SEGMENT_LIMIT} onClick={() => void doc.translatePair(view)}>{s.segTranslate}</button>}
-            {view.pair.status === 'ready' && !view.pair.hard_cut && chars(view.sCore).length <= SEGMENT_LIMIT && <button type="button" className="text-button" disabled={pairTranslating !== null || runActive || translationClosed} onClick={() => void doc.translatePair(view)}>{s.segRetranslate}</button>}
-            {view.pair.status === 'needs_manual_split' && <button type="button" className="text-button" aria-expanded={splitOpen === view.pair.index} onClick={() => setSplitOpen(splitOpen === view.pair.index ? null : view.pair.index)}>{splitOpen === view.pair.index ? s.manualClose : s.manualOpen}</button>}
-            {view.pair.hard_cut && <p className="segment-hint">{s.hardCutHint}</p>}
-            {view.pair.status === 'untranslated' && <p className="segment-hint">{s.untranslatedHint}</p>}
-            {view.pair.status === 'unpaired_target' && <p className="segment-hint">{s.unpairedHint}</p>}
-            {view.pair.status === 'needs_manual_split' && (() => { const sh = shape(view); return <p className="segment-hint">{fill(s.manualHint, { sp: sh.sourceParagraphs, ss: sh.sourceSentences, sl: sh.sourceLength.toLocaleString(locale), tp: sh.targetParagraphs, ts: sh.targetSentences, tl: sh.targetLength.toLocaleString(locale) })}</p>; })()}
-            {(() => {
-              const segRef = snapshot.segmentPromptReferences[view.pair.index] ?? null;
-              if (!promptRefsOn || !segRef) return null;
-              const segStale = segRef.sourceText !== view.sCore || segRef.targetText !== view.tCore;
-              return (
-                <PromptReferencesPanel
-                  enabled={promptRefsOn}
-                  record={segRef}
-                  stale={segStale}
-                  compact
-                  idPrefix={`seg-prompt-refs-${view.pair.index}`}
-                />
-              );
-            })()}
-          </li>;
-        })}
-      </ol>
+      {segmentChips}
       {splitOpen !== null && (splitView
-        ? <SplitHelper s={s} locale={locale} source={source} target={target} view={splitView} splitAt={splitAt} merge={merge} linesAsParagraphs={linesAsParagraphs}
+        ? <SplitHelper s={s} locale={locale} source={deferredSource} target={deferredTarget} view={splitView} splitAt={splitAt} merge={merge} linesAsParagraphs={linesAsParagraphs}
           pending={pendingCut} cancelPending={() => setPendingCut(null)} splitPendingOnly={splitPendingOnly} innerRef={splitRef} />
         : <p className="split-helper" role="status">{s.splitResolved} <button type="button" className="text-button" onClick={() => setSplitOpen(null)}>{s.manualClose}</button></p>)}
     </section>}
@@ -774,7 +931,7 @@ export function SemanticWorkbench(props: Props) {
           {poolData ? ` ${fill(s.estimateRemaining, { n: poolData.translations.remaining.toLocaleString(locale), chars: poolData.characters.remaining.toLocaleString(locale) })}` : ''}
           {poolData && (poolData.translations.remaining < pendingViews.length || poolData.characters.remaining < estimateChars) ? ` ${s.estimateShort}` : ''}</p>}
         <div className="actions">
-          <button type="button" className="primary-button" disabled={runActive || pendingViews.length === 0 || translationClosed} onClick={() => startRun()}>{semantic.results.length ? s.startPending : s.start}</button>
+          <button type="button" className="primary-button" disabled={runActive || pendingViews.length === 0 || translationClosed} onClick={startRunAll}>{deferredSemantic.results.length ? s.startPending : s.start}</button>
         </div>
       </>}
       {lastSemanticAction && doc.canUndoLast(lastSemanticAction.marker) && (() => {
@@ -794,7 +951,7 @@ export function SemanticWorkbench(props: Props) {
             </select></label>
             <label>{s.filterSegment}<select value={segmentFilter === 'all' ? 'all' : String(segmentFilter)} onChange={e => setSegmentFilter(e.target.value === 'all' ? 'all' : Number(e.target.value))}>
               <option value="all">{s.segmentAll}</option>
-              {views.filter(v => v.pair.status === 'ready').map(v => <option key={v.pair.index} value={v.pair.index}>{fill(s.segmentLabel, { n: v.pair.index + 1 })}</option>)}
+              {ready.map(v => <option key={v.pair.index} value={v.pair.index}>{fill(s.segmentLabel, { n: v.pair.index + 1 })}</option>)}
             </select></label>
           </div>
           <ol className="semantic-items" role="list" aria-label={s.semanticTrackTitle}>
@@ -811,14 +968,14 @@ export function SemanticWorkbench(props: Props) {
             onClick={() => setLowOpen(!lowOpen)}>{fill(lowOpen ? s.layers.l2LowHide : s.layers.l2LowShow, { n: lowRows.length })}</button>}
           {visible.length === 0 && <p>{s.emptyFiltered}</p>}
         </div>
-        {active && <IssueCard doc={doc} snapshot={snapshot} lang={lang} pool={pool} s={s} m={m} row={active} source={source} target={target} direction={direction} view={issueRegion} rows={rows} choice={choice} setChoice={setChoice}
+        {active && <IssueCard doc={doc} snapshot={snapshot} lang={lang} pool={pool} s={s} m={m} row={active} source={deferredSource} target={deferredTarget} direction={deferredDirection} view={issueRegion} rows={rows} choice={choice} setChoice={setChoice}
           adjusting={adjusting} setAdjusting={setAdjusting} decide={(kind, text) => void decide(active, kind, text)} undo={() => undoDecision(active)}
           canUndo={doc.canUndoSemanticDecision(active.placed.id)}
           position={fill(s.position, { i: activeIndex < 0 ? 1 : activeIndex + 1, n: visible.length })} prev={() => move(-1)} next={() => move(1)} locate={locateActive}
-          locateSide={locate} activeMark={activeMark} onReview={activeView && activeView.pair.status === 'ready' && semanticOn && !runActive ? () => startRun([activeView]) : null}
+          locateSide={locate} activeMark={activeMark} onReview={activeView && activeView.pair.status === 'ready' && semanticOn && !runActive ? () => startRunForSegment(activeView.pair.index) : null}
           termbaseEntries={termbaseEntries} onPromoteToTermbase={onPromoteToTermbase} />}
       </div>}
-      {rows.length === 0 && semantic.results.length > 0 && <p>{s.emptyAll}</p>}
+      {rows.length === 0 && deferredSemantic.results.length > 0 && <p>{s.emptyAll}</p>}
     </section>}
   </>;
 }
@@ -909,7 +1066,6 @@ function IssueCard({ doc, snapshot, lang, pool, s, m, row, source, target, direc
     ...(placed.live[side === 'source' ? 'source_span' : 'target_span'] ? [{ span: placed.live[side === 'source' ? 'source_span' : 'target_span']!, active: true }] : []),
     ...others.flatMap(r => r.placed.live[side === 'source' ? 'source_span' : 'target_span'] ? [{ span: r.placed.live[side === 'source' ? 'source_span' : 'target_span']!, active: false }] : []),
   ];
-  const sc = chars(source); const tc = chars(target);
   const promoteSource = (placed.live.source_span?.text ?? issue.source_excerpt ?? '').trim();
   const promoteTarget = (editing?.text.trim() || replacement.trim() || placed.live.target_span?.text || issue.target_excerpt || '').trim();
   const issueInTermbase = !!promoteSource && !!promoteTarget
@@ -969,9 +1125,9 @@ function IssueCard({ doc, snapshot, lang, pool, s, m, row, source, target, direc
       <p className="compare-title">{fill(s.compareTitle, { n: view.pair.index + 1 })}</p>
       <div className="compare-columns">
         <div className="compare-side"><span className="excerpt-tag">{s.sourceLabel}</span>
-          <Marked text={slice(sc, view.pair.source.core_start, view.pair.source.core_end)} offset={view.pair.source.core_start} marks={marks('source')} activeRef={activeMark} /></div>
+          <Marked text={sliceScalarRange(source, view.pair.source.core_start, view.pair.source.core_end)} offset={view.pair.source.core_start} marks={marks('source')} activeRef={activeMark} /></div>
         <div className="compare-side"><span className="excerpt-tag">{s.targetLabel}</span>
-          <Marked text={slice(tc, view.pair.target.core_start, view.pair.target.core_end)} offset={view.pair.target.core_start} marks={marks('target')} activeRef={activeMark} /></div>
+          <Marked text={sliceScalarRange(target, view.pair.target.core_start, view.pair.target.core_end)} offset={view.pair.target.core_start} marks={marks('target')} activeRef={activeMark} /></div>
       </div>
     </div>}
   </article>;

@@ -23,7 +23,7 @@ import { resolveTmAutoReuseBasisFromRuntime } from '../../lib/tm-live-provenance
 import { semanticSegmentViews } from '../../lib/semantic-state.js';
 import { semanticMsg } from '../../lib/semantic-messages';
 import { createWorkbenchController, documentSignature, isRunActive, workPresent } from '../../lib/workbench-controller';
-import type { PairView, PendingWorkfile, Span } from '../../lib/workbench-model';
+import type { Finding, PairView, PendingWorkfile, Resolution, Span } from '../../lib/workbench-model';
 import type { EditorEdit, EditorSurfaceHandle } from './editor-surface';
 import { INITIAL_KNOWLEDGE_PERSISTED, type KnowledgeLookupPersisted, type KnowledgeLookupRequestManager } from './knowledge-lookup';
 import { INITIAL_MY_TERMS_PERSISTED, type MyTermsPersisted } from './my-terms';
@@ -40,6 +40,12 @@ import { buildWorkspaceHighlights } from './workspace/workspace-highlights';
 import { WorkspaceInspector, WorkspaceQuickSide, type SharedToolsProps } from './workspace/workspace-inspector';
 import { formatWorkspaceStatus } from './workspace/workspace-status';
 import { WorkspaceTermTrack } from './workspace/workspace-term-track';
+
+const EMPTY_LAYER1: ReturnType<typeof structureViews> = [];
+const EMPTY_LAYER2 = { listed: 0, pending: 0, high: 0, medium: 0, low: 0, covered: 0 };
+const EMPTY_FINDINGS: Finding[] = [];
+const EMPTY_RECONCILED: ReturnType<typeof reconcileChoices> = [];
+const EMPTY_READY: Resolution[] = [];
 
 /**
  * The one document workspace. A single controller holds the draft, history, reports and semantic state; quick translation
@@ -151,34 +157,81 @@ export function DocumentWorkspace() {
   });
 
   const reviewFeatures = useMemo(() => sessionReviewFeatures(capabilities), [capabilities]);
-  const layer1 = useMemo(() => structureViews(draft, snapshot.structure), [draft, snapshot.structure]);
-  const layer1Summary = structureSummary(layer1);
-  const layer2 = useMemo(() => {
-    const views = (semanticSegmentViews(draft, { results: semantic.results, long: semantic.long }, basis, reviewFeatures) as { items: PairView[] }).items;
-    return layerTwoCounts(layerTwoRows(semantic, views, layer1));
-  }, [draft, semantic, basis, reviewFeatures, layer1]);
   const judged = useMemo(() => (latest ? judgedReport(latest.report) : null), [latest]);
-  const visibleFindings = judged ? filterFindings(judged.report.findings, verdictFilter) : [];
-  const findingCounts = findingVerdictCounts(judged?.report.findings ?? []);
+  const visibleFindings = useMemo(
+    () => (judged ? filterFindings(judged.report.findings, verdictFilter) : EMPTY_FINDINGS),
+    [judged, verdictFilter],
+  );
+  const findingCounts = useMemo(
+    () => findingVerdictCounts(judged?.report.findings ?? EMPTY_FINDINGS),
+    [judged],
+  );
   const activeFindingId = reconcileActiveId(canonicalFindingId, visibleFindings);
   if (activeFindingId !== null && activeFindingId !== canonicalFindingId) setCanonicalFindingId(activeFindingId);
   const activeVisibleIndex = visibleFindings.findIndex(finding => finding.id === activeFindingId);
 
-  const reconciled = reconcileChoices(choices, draft, latest, imported);
-  const ready = reconciled.flatMap(item => (item.resolution ? [item.resolution] : []));
-  const current = !!latest?.trusted && latest.signature === documentSignature(draft, ready) && phase === 'success';
-  const sourceLength = scalarLength(source);
-  const targetLength = scalarLength(target);
-  const validInput = !!source.trim() && !!target.trim() && sourceLength <= 2000 && targetLength <= 2000;
+  const reconciled = useMemo(
+    () => (choices.length ? reconcileChoices(choices, draft, latest, imported) : EMPTY_RECONCILED),
+    [choices, draft, latest, imported],
+  );
+  const ready = useMemo(
+    () => (reconciled.length ? reconciled.flatMap(item => (item.resolution ? [item.resolution] : [])) : EMPTY_READY),
+    [reconciled],
+  );
+  const current = useMemo(
+    () => !!latest?.trusted && phase === 'success' && latest.signature === documentSignature(draft, ready),
+    [latest, phase, draft, ready],
+  );
+  const sourceLength = useMemo(() => scalarLength(source), [source]);
+  const targetLength = useMemo(() => scalarLength(target), [target]);
+  const validInput = useMemo(
+    () => sourceLength <= 2000 && targetLength <= 2000 && !!source.trim() && !!target.trim(),
+    [source, target, sourceLength, targetLength],
+  );
   const reviewsClosed = pool.kind === 'success' && pool.data.reviews.remaining === 0;
-  const longDocument = isLong(draft);
+  const longDocument = useMemo(() => isLong(draft), [draft]);
   const translationClosed = pool.kind === 'success' && (!pool.data.translation_enabled || pool.data.translations.remaining === 0 || pool.data.characters.remaining === 0);
   const sourceCompatible = !!latest?.trusted && latest.source === source && latest.direction === direction;
-  const comparison = latest && previous ? compareReports(previous, latest) : null;
-  const basisChanged = !!latest?.trusted && choices.some(choice => !sameBasis(choice.basis, basisOf(latest.report)));
-  const holdsWork = workPresent(draft, choices, reports, semantic);
+  const comparison = useMemo(() => (latest && previous ? compareReports(previous, latest) : null), [previous, latest]);
+  const basisChanged = useMemo(
+    () => !!latest?.trusted && choices.some(choice => !sameBasis(choice.basis, basisOf(latest.report))),
+    [latest, choices],
+  );
+  const holdsWork = useMemo(
+    () => workPresent(draft, choices, reports, semantic),
+    [draft, choices, reports, semantic],
+  );
   const semanticRunActive = isRunActive(run, pairTranslating);
   const checkInFlight = phase === 'loading' || translating || semanticRunActive;
+
+  const deferredInput = useMemo(() => ({
+    draft,
+    structure: snapshot.structure,
+    semantic,
+    basis,
+    reviewFeatures,
+    current,
+    judged,
+    latest,
+    longDocument,
+    activeSemanticId,
+  }), [draft, snapshot.structure, semantic, basis, reviewFeatures, current, judged, latest, longDocument, activeSemanticId]);
+  const deferred = useDeferredValue(deferredInput);
+  const layer1 = useMemo(
+    () => (quick ? EMPTY_LAYER1 : structureViews(deferred.draft, deferred.structure)),
+    [quick, deferred.draft, deferred.structure],
+  );
+  const layer1Summary = useMemo(() => structureSummary(layer1), [layer1]);
+  const layer2 = useMemo(() => {
+    if (quick || deferred.semantic.placed.length === 0) return EMPTY_LAYER2;
+    const views = (semanticSegmentViews(
+      deferred.draft,
+      { results: deferred.semantic.results, long: deferred.semantic.long },
+      deferred.basis,
+      deferred.reviewFeatures,
+    ) as { items: PairView[] }).items;
+    return layerTwoCounts(layerTwoRows(deferred.semantic, views, layer1));
+  }, [quick, deferred.draft, deferred.semantic, deferred.basis, deferred.reviewFeatures, layer1]);
 
   const { saveView, guard, setPendingLeaveUrl, leaveDialog, stayLeaveButton, leaveAnyway } = useCanonicalAndLeaveGuard({
     holdsWork, draft, choices, reports, semantic, basis, importedCanonical, downloadedCanonical,
@@ -266,25 +319,43 @@ export function DocumentWorkspace() {
   function resolveConflictsAndSave() { const out = doc.resolveConflictingChoicesAndSave(); if (out) downloadFile(out.filename, out.content, out.mimeType); }
   function exportProseTxt() { const out = doc.exportProseTxt(); downloadFile(out.filename, out.content, out.mimeType); }
 
-  const summaryParts = judged ? summarizeReviewParts(judged.report) : null;
+  const summaryParts = useMemo(() => (judged ? summarizeReviewParts(judged.report) : null), [judged]);
   const structureOn = !!capabilities?.includes(CAPABILITY_STRUCTURE_CHECK);
   const semanticOn = !!capabilities?.includes('semantic-review-v1');
   const knowledgeOn = !!capabilities?.includes(CAPABILITY_KNOWLEDGE_RETRIEVAL);
   const promptRefsOn = !!capabilities?.includes(CAPABILITY_PROMPT_REFERENCES);
   const contextOn = !!capabilities?.includes(CAPABILITY_TRANSLATION_CONTEXT);
-  const ambiguousTotal = (judged?.ambiguous.length ?? 0)
-    + semantic.long.records.reduce((n, r) => n + (r.result?.findings.filter(isAmbiguousMention).length ?? 0), 0);
-  const termTotal = (judged?.report.findings.length ?? 0)
-    + semantic.long.records.reduce((n, r) => n + (r.result?.findings.filter(f => !isAmbiguousMention(f)).length ?? 0), 0);
+  const { ambiguousTotal, termTotal } = useMemo(() => {
+    let ambiguous = judged?.ambiguous.length ?? 0;
+    let terms = judged?.report.findings.length ?? 0;
+    for (const record of semantic.long.records) {
+      const findings = record.result?.findings;
+      if (!findings) continue;
+      for (const finding of findings) {
+        if (isAmbiguousMention(finding)) ambiguous += 1;
+        else terms += 1;
+      }
+    }
+    return { ambiguousTotal: ambiguous, termTotal: terms };
+  }, [judged, semantic.long.records]);
 
-  const highlightInput = useMemo(() => ({
-    source, target, draft, basis, reviewFeatures, current, judged, latest,
-    longDocument, long: semantic.long, layer1, placed: semantic.placed, activeSemanticId,
-  }), [source, target, draft, basis, reviewFeatures, current, judged, latest, longDocument, semantic.long, layer1, semantic.placed, activeSemanticId]);
-  const deferredHighlightInput = useDeferredValue(highlightInput);
   const { sourceHighlights, targetHighlights } = useMemo(
-    () => buildWorkspaceHighlights(deferredHighlightInput, quick, source, target, { rules: sm.layers.rules, categories: sm.categories }),
-    [quick, deferredHighlightInput, source, target, sm.layers.rules, sm.categories],
+    () => buildWorkspaceHighlights({
+      source: deferred.draft.source,
+      target: deferred.draft.target,
+      draft: deferred.draft,
+      basis: deferred.basis,
+      reviewFeatures: deferred.reviewFeatures,
+      current: deferred.current,
+      judged: deferred.judged,
+      latest: deferred.latest,
+      longDocument: deferred.longDocument,
+      long: deferred.semantic.long,
+      layer1,
+      placed: deferred.semantic.placed,
+      activeSemanticId: deferred.activeSemanticId,
+    }, quick, source, target, { rules: sm.layers.rules, categories: sm.categories }),
+    [quick, deferred, layer1, source, target, sm.layers.rules, sm.categories],
   );
 
   const reviewBadgeCount = (layer1Summary.findings + layer1Summary.omitted) + (longDocument ? termTotal : findingCounts.actionable) + layer2.pending;
