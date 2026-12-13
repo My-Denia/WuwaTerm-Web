@@ -94,8 +94,7 @@ requested provenance names, the features the service lists and whether the
 manuscript is saved. The 「运行详情」 drawer holds the shared-pool explanation,
 every allowance, the dictionary provenance and the product notes. A page load
 reads `/api/pool` and `/api/capabilities` once each; the pool is read again only
-after a request that spends it or an explicit refresh. Nothing is written to
-browser storage.
+after a request that spends it or an explicit refresh. Pool and capability responses stay in page memory.
 
 ## Resumable bilingual manuscripts
 
@@ -124,10 +123,15 @@ manuscript, decisions and reports. A crash or forced quit can still discard the 
 list in the format `wuwaterm-termbase-v1`
 ([contract](../contracts/termbase-v1/SPEC.md)): import and export are explicit file
 actions, entries are added, edited and deleted in page memory, and a reload empties
-the list. It writes to no `localStorage`, `sessionStorage`, IndexedDB or cookie,
-sends no request, and is never part of a `.wuwaterm` manuscript. An entry found in
-the current source text is shown as a user reference, apart from the official
-dictionary; it takes no part in translation, term locking or review.
+the list. Editing and importing the list send no requests. The list is never
+part of a `.wuwaterm` manuscript. Matches do not lock terms or affect review.
+
+**Send personal references** is off by default. With translation context and
+`user-memory-context-v1` available, enabling it lets the connected backend and
+model receive matching personal terms and notes and up to three similar
+confirmed translation pairs per segment. Only the opt-in flag is saved in
+local storage. You can turn it off during a translation to stop sharing from
+the next segment. [Privacy details](privacy-and-llm.md).
 
 The 2,000-character review request limit does not restrict manuscript storage:
 long translations can be saved and reopened intact within the file size cap

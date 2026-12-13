@@ -189,6 +189,8 @@ export type WorkbenchSnapshot = {
   retrievalMode: TranslationRetrievalMode;
   /** Session-only toggle for requesting `prompt_references` on `/api/translations`; never persisted. */
   includePromptReferences: boolean;
+  /** Opt-in for personal glossary and similar TM matches, independent of manuscript context. */
+  sendUserMemoryReferences: boolean;
   /** Session-only prompt-references record for the latest whole-document translation; never persisted. */
   documentPromptReference: PromptReferenceRecord | null;
   /** Session-only prompt-references records keyed by 0-based segment index; never persisted. */

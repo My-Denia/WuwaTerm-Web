@@ -161,6 +161,8 @@ export type {
   WorkspaceMode,
 };
 
+const USER_MEMORY_PREFERENCE = 'wuwaterm.sendUserMemoryReferences';
+
 export class WorkbenchController {
   private readonly post: WorkbenchPost;
   private readonly fetchCapabilities: WorkbenchFetchCapabilities;
@@ -263,6 +265,7 @@ export class WorkbenchController {
       tmPreparing: false,
       retrievalMode: 'auto',
       includePromptReferences: true,
+      sendUserMemoryReferences: false,
       documentPromptReference: null,
       segmentPromptReferences: {},
     };
@@ -325,11 +328,16 @@ export class WorkbenchController {
   /** Re-enable after a prior dispose() (used by React StrictMode double-effects). */
   activate(): void {
     this.rt.disposed = false;
+    if (typeof window !== 'undefined') {
+      this.restoreUserMemoryPreference();
+      window.addEventListener('storage', this.restoreUserMemoryPreference);
+    }
   }
 
   /** Abort all in-flight requests, clear timers, and prevent any late async commits. */
   dispose(): void {
     this.rt.disposed = true;
+    if (typeof window !== 'undefined') window.removeEventListener('storage', this.restoreUserMemoryPreference);
     clearWaitTimers(this.host);
     this.rt.docGeneration += 1;
     this.rt.runGeneration += 1;
@@ -626,6 +634,29 @@ export class WorkbenchController {
   toggleUsePrecedents(): void { this.setState({ usePrecedents: !this.state.usePrecedents }); }
   setRetrievalMode(mode: TranslationRetrievalMode): void { this.setState({ retrievalMode: mode }); }
   setIncludePromptReferences(include: boolean): void { this.setState({ includePromptReferences: include }); }
+
+  private restoreUserMemoryPreference = (event?: StorageEvent): void => {
+    if (event?.key != null && event.key !== USER_MEMORY_PREFERENCE) return;
+    let enabled = false;
+    try {
+      enabled = window.localStorage.getItem(USER_MEMORY_PREFERENCE) === 'true';
+    } catch {
+      // Blocked storage cannot establish consent.
+    }
+    this.setState({ sendUserMemoryReferences: enabled });
+  };
+
+  setSendUserMemoryReferences(enabled: boolean): void {
+    this.setState({ sendUserMemoryReferences: enabled });
+    if (typeof window === 'undefined') return;
+    try {
+      if (enabled) window.localStorage.setItem(USER_MEMORY_PREFERENCE, 'true');
+      else window.localStorage.removeItem(USER_MEMORY_PREFERENCE);
+    } catch {
+      // The explicit choice still applies to this page when storage is blocked.
+    }
+  }
+
   clearPromptReferences(): void {
     for (const [key, baseline] of this.translationBaselines.entries()) {
       if (baseline.promptReferences !== null) {

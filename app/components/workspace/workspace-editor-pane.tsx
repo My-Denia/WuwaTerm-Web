@@ -6,6 +6,7 @@ import type { PoolView } from '../../../lib/runtime-store';
 import type { TmActiveSegment } from '../../../lib/tm-segment';
 import type { UiLanguage } from '../../../lib/ui-language';
 import type { WorkbenchController, WorkbenchSnapshot } from '../../../lib/workbench-controller';
+import { translationRequestFlags } from '../../../lib/workbench-store';
 import type { ScalarOffset } from '../../../lib/workbench-model';
 import { EditorSurfaceAdapter, type EditorEdit, type EditorHighlight, type EditorSurfaceHandle } from '../editor-surface';
 import type { TermbaseExternalFeedback } from '../my-terms';
@@ -129,6 +130,7 @@ export function WorkspaceEditorPane({
 }: Props) {
   const m = msg(lang);
   const w = m.workspace;
+  const { userMemoryContextOn } = translationRequestFlags(snapshot.capabilities, snapshot.includePromptReferences);
   const {
     draft, choices, reports, history, documentCheckpoint,
     phase, translating, sourceDirtyForTranslation, notice, error,
@@ -303,7 +305,7 @@ export function WorkspaceEditorPane({
           {reviewsClosed && <p>{m.rMsg.reviews_pool_exhausted}</p>}
         </> : <p>{pool.kind === 'error' ? m.pool.unavailable : m.pool.loading}</p>}
       </div>}
-      {(knowledgeOn || promptRefsOn) && (
+      {(knowledgeOn || promptRefsOn || userMemoryContextOn) && (
         <div className="translation-knowledge-bar" data-testid="translation-knowledge-bar">
           <RetrievalModeControl
             knowledgeOn={knowledgeOn}
@@ -314,6 +316,16 @@ export function WorkspaceEditorPane({
             id="editor-retrieval-mode"
             localOnlyNote={!quick}
           />
+          {userMemoryContextOn && (
+            <label className="inline-check prompt-refs-toggle">
+              <input
+                type="checkbox"
+                checked={snapshot.sendUserMemoryReferences}
+                onChange={e => doc.setSendUserMemoryReferences(e.target.checked)}
+              />
+              <span>{m.promptRefs.sendUserMemory} · {m.promptRefs.sendUserMemoryHint}</span>
+            </label>
+          )}
           {promptRefsOn && (
             <label className="inline-check prompt-refs-toggle">
               <input

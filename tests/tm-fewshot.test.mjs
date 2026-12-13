@@ -362,7 +362,38 @@ test('TM few-shot retrieval is strictly equivalent to full-scan exact Jaccard ev
   assert.ok(refs.every(r => !r.target.includes('Stale high-freq')));
 });
 
-test('similar TM recall NEVER triggers model-skipping auto-reuse; it is sent as context.memory_references instead', async () => {
+test('personal reference preference restores only explicit true and clears on opt-out', t => {
+  const values = new Map();
+  const browser = new EventTarget();
+  browser.localStorage = {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key),
+  };
+  globalThis.window = browser;
+  t.after(() => { delete globalThis.window; });
+  const ctrl = createWorkbenchController();
+  ctrl.activate();
+  assert.equal(ctrl.getSnapshot().sendUserMemoryReferences, false);
+  ctrl.setSendUserMemoryReferences(true);
+  ctrl.dispose();
+  const restored = createWorkbenchController();
+  restored.activate();
+  assert.equal(restored.getSnapshot().sendUserMemoryReferences, true);
+  const [key] = values.keys();
+  for (const raw of ['false', '1', '"true"', 'TRUE', '{']) {
+    restored.setSendUserMemoryReferences(true);
+    values.set(key, raw);
+    browser.dispatchEvent(new Event('storage'));
+    assert.equal(restored.getSnapshot().sendUserMemoryReferences, false, raw);
+  }
+  restored.setSendUserMemoryReferences(true);
+  restored.setSendUserMemoryReferences(false);
+  assert.equal(values.size, 0);
+  restored.dispose();
+});
+
+test('each segment reads current consent for glossary and similar TM without changing anchors or auto-reuse', async () => {
   const posted = [];
   const similarTm = [
     tmEntry({
@@ -396,6 +427,8 @@ test('similar TM recall NEVER triggers model-skipping auto-reuse; it is sent as 
     getTmServiceBasis: () => ({ currentTermsDbRevision: REV_A, currentGameVersion: '3.7.0' }),
     post: async (path, body) => {
       posted.push({ path, body });
+      // Opt in after the first request, then revoke before the third.
+      if (posted.length <= 2) ctrl.setSendUserMemoryReferences(posted.length === 1);
       return {
         response: json({
           kind: 'llm',
@@ -481,11 +514,11 @@ test('similar TM recall NEVER triggers model-skipping auto-reuse; it is sent as 
     },
   });
 
-  // Two-paragraph manuscript where paragraph 2 is a numeric variant (similar/masked) of TM entry 0, NOT context_exact.
-  // Make total > 2,000 chars so blank translation runs per segment and tests document_anchor too.
-  const para1 = '# 瑝珑角色攻略\n\n《共鸣者》与《共鸣者》在主线中的定位介绍。' + '甲'.repeat(1_050);
-  const para2 = '今汐作为主C，释放共鸣技能，造成 240 点衍射伤害。' + '乙'.repeat(1_050);
-  ctrl.edit({ source: `${para1}\n\n${para2}`, target: '', direction: 'en', alignments: null });
+  // All three segments match the same personal term and similar (not exact) TM entry.
+  const match = '今汐作为主C，释放共鸣技能，造成 240 点衍射伤害。';
+  const para1 = '# 瑝珑角色攻略\n\n《共鸣者》与《共鸣者》在主线中的定位介绍。' + match + '甲'.repeat(1_050);
+  const para2 = match + '乙'.repeat(1_050);
+  ctrl.edit({ source: [para1, para2, para2].join('\n\n'), target: '', direction: 'en', alignments: null });
 
   await ctrl.startTranslateRun();
   // Wait for serial run to finish all queued items.
@@ -493,13 +526,19 @@ test('similar TM recall NEVER triggers model-skipping auto-reuse; it is sent as 
     await new Promise(r => setTimeout(r, 10));
   }
 
-  // Neither paragraph was skipped by TM auto-reuse: both called /api/translations!
+  // Similar matches never skip a model call.
   const trCalls = posted.filter(c => c.path === '/api/translations');
-  assert.equal(trCalls.length, 2);
+  assert.equal(trCalls.length, 3);
   assert.equal(ctrl.getSnapshot().tmReceipt?.reused, 0);
-  assert.equal(ctrl.getSnapshot().tmReceipt?.modelCalls, 2);
+  assert.equal(ctrl.getSnapshot().tmReceipt?.modelCalls, 3);
 
-  // Second segment carries user_glossary_references, document_anchor, and non-stale memory_references!
+  for (const index of [0, 2]) {
+    const ctx = trCalls[index].body.context;
+    assert.equal(Object.hasOwn(ctx, 'user_glossary_references'), false);
+    assert.equal(Object.hasOwn(ctx, 'memory_references'), false);
+  }
+  assert.equal(trCalls[2].body.context.document_anchor.topic, '瑝珑角色攻略');
+
   const secondCtx = trCalls[1].body.context;
   assert.ok(secondCtx);
   assert.deepEqual(secondCtx.user_glossary_references, [
@@ -533,6 +572,7 @@ test('WorkbenchController omits user-memory-context fields when Core does not ad
       return { response: json(reply), value: reply };
     },
   });
+  ctrl.setSendUserMemoryReferences(true);
   ctrl.edit({ source: '今汐释放共鸣技能。', target: '', direction: 'en', alignments: null });
   await ctrl.translateInReview();
   assert.equal(posted.length, 1);
@@ -542,7 +582,7 @@ test('WorkbenchController omits user-memory-context fields when Core does not ad
 
 test('WorkbenchController gates document_anchor.established_renderings on usePrecedents across translatePair and sendTranslate', async () => {
   const posted = [];
-  const para1 = '今汐在第一段出场。' + '甲'.repeat(1_050);
+  const para1 = '今汐在第一段出场。《共鸣者》与《共鸣者》。' + '甲'.repeat(1_050);
   const para2 = '今汐在第二段登场。' + '乙'.repeat(1_050);
   const fullSource = `${para1}\n\n${para2}`;
   const fullTarget = 'Jinhsi appears in paragraph 1.';
@@ -587,7 +627,7 @@ test('WorkbenchController gates document_anchor.established_renderings on usePre
   await ctrlOff.translatePair(1);
   assert.equal(posted.length, 1);
   assert.equal(posted[0].body.context.precedents, undefined);
-  assert.equal(posted[0].body.context.document_anchor?.established_renderings, undefined);
+  assert.equal(posted[0].body.context.document_anchor, undefined);
   ctrlOff.dispose();
 
   // 2. translatePair with usePrecedents=true includes established_renderings from segment 0.
@@ -607,7 +647,7 @@ test('WorkbenchController gates document_anchor.established_renderings on usePre
   }
   assert.equal(posted.length, 3);
   assert.equal(posted[2].body.context.precedents, undefined);
-  assert.equal(posted[2].body.context.document_anchor?.established_renderings, undefined);
+  assert.equal(posted[2].body.context.document_anchor, undefined);
   ctrlRunOff.dispose();
 });
 

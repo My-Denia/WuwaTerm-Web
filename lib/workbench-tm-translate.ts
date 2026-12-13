@@ -290,18 +290,21 @@ export function buildUserMemoryContext(
   },
 ): Record<string, unknown> {
   const extra: Record<string, unknown> = {};
-  const termbaseEntries = host.currentTermbaseEntries();
-  if (termbaseEntries.length > 0) {
-    const glossary = selectUserGlossaryReferences(termbaseEntries, options.coreText, options.direction);
-    if (glossary.length > 0) extra.user_glossary_references = glossary;
-  }
-  if (options.docSegments && options.currentSegmentIndex !== undefined) {
+  const { usePrecedents, sendUserMemoryReferences } = host.getState();
+  if (usePrecedents && options.docSegments && options.currentSegmentIndex !== undefined) {
     const anchor = extractDocumentAnchor(
       options.docSegments,
       options.currentSegmentIndex,
       options.establishedRenderings,
     );
     if (anchor !== null) extra.document_anchor = anchor;
+  }
+  if (!sendUserMemoryReferences) return extra;
+
+  const termbaseEntries = host.currentTermbaseEntries();
+  if (termbaseEntries.length > 0) {
+    const glossary = selectUserGlossaryReferences(termbaseEntries, options.coreText, options.direction);
+    if (glossary.length > 0) extra.user_glossary_references = glossary;
   }
   const tmEntries = host.currentTmEntries();
   if (tmEntries.length > 0) {
