@@ -18,6 +18,15 @@ optional previous-segment context and human precedents you chose, to the
 service's model. The Site does not store or log them. Translation may likewise
 send optional context when the service supports it.
 
+**Send personal references** is off by default. On services supporting
+translation context and `user-memory-context-v1`, opting in allows each
+translation request to send up to 16 matching personal terms with their notes
+and up to three similar confirmed translation pairs to the connected backend
+and model. The browser stores only the opt-in flag for this feature in
+`localStorage`. Turning it off removes that flag and stops sharing on the next
+request, including during a long translation. Document anchors and text already
+inserted into the manuscript remain subject to the usual document controls.
+
 The WuwaTerm application does not create visitor profiles or history and does
 not read, parse, store or infer visitor IP addresses. Its shared-pool row stores
 aggregate time windows, admitted request counts and translation input-character

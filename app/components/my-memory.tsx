@@ -124,8 +124,7 @@ const LIST_PREVIEW_CAP = 50;
 /**
  * Translation Memory panel (`wuwaterm-tm-v1`).
  *
- * Public mode: strictly in React page memory (zero localStorage/sessionStorage/IndexedDB, zero API uploads,
- * zero embedding into `.wuwaterm` manuscripts).
+ * Public mode keeps the library in page memory. Translation may send selected references after opt-in.
  * Self-hosted mode: persists confirmed entries to the instance's private `/api/tm` SQLite store (`tm.sqlite3`),
  * completely separate from official `terms.db` and browser storage.
  */
@@ -690,6 +689,7 @@ export function MyMemory({
           </div>
         )}
         <p className="field-hint my-terms-note">{t.memoryNote}</p>
+        <p className="field-hint my-terms-note">{t.sharingNote}</p>
         <p className="field-hint my-terms-note">{t.referenceNote}</p>
         {isMultiSegment && (
           <div

@@ -346,6 +346,7 @@ test('promoting an extracted TM lexical edit writes a non-binding local termbase
 
   // Subsequent translation carries the promoted local term in user_glossary_references only.
   ctrl.setTermbaseEntries(promoted.entries);
+  ctrl.setSendUserMemoryReferences(true);
   ctrl.edit({ source: '黑海岸的信号再次亮起。', target: '', direction: 'en', alignments: null });
   await ctrl.translateInReview();
   assert.equal(posted.length, 2);
