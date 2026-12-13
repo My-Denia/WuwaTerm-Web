@@ -48,7 +48,6 @@ export const MAX_LOOKUP_LIMIT = 50;
 export const MAX_USE_COUNT = 2_147_483_647;
 export const MAX_TM_FEW_SHOT_REFERENCES = 3;
 export const MAX_TM_FEW_SHOT_SIDE_SCALARS = 400;
-export const TM_SIMILAR_CANDIDATE_LIMIT = 32;
 export const TM_SIMILAR_DEFAULT_MIN_SCORE = 0.15;
 
 export const MEMORY_REFERENCE_MATCH_KINDS = ['similar', 'normalized', 'masked'] as const;
@@ -921,8 +920,6 @@ export function matchTmLookupIndex(
 
 // ---- few-shot style retrieval (user-memory-context-v1) ----
 
-const TM_SIMILAR_STOP_POSTING_LIMIT = 2_000;
-
 function extractCharNgrams(normalizedLower: string): string[] {
   const chars = Array.from(normalizedLower);
   const len = chars.length;
@@ -942,7 +939,7 @@ export type TmSimilarIndexEntry = {
   order: number;
   normalizedSource: string;
   numericMaskedSource: string;
-  grams: ReadonlySet<string>;
+  gramCount: number;
 };
 
 type TmSimilarDirectionBucket = {
@@ -1013,7 +1010,7 @@ export function buildTmSimilarIndex(entries: readonly TmEntry[]): TmSimilarIndex
       order,
       normalizedSource,
       numericMaskedSource,
-      grams: new Set(gramList),
+      gramCount: gramList.length,
     });
     indexedCount += 1;
     pushMap(bucket.byNormalized, normalizedSource, denseIdx);
@@ -1036,7 +1033,7 @@ const FEW_SHOT_KIND_RANK: Record<MemoryReferenceMatchKind, number> = {
  * Selects up to 3 read-only style references (`<= 400` scalars/side) from a `TmSimilarIndex`.
  * Hard guardrails:
  * - Strictly filters out any entry whose staleness includes `terms_revision_changed` or `game_version_changed`.
- * - Bounded to Top-32 Jaccard candidates and at most 3 returned items.
+ * - Computes exact 2/3-gram Jaccard over every non-stale hit (equivalent to full-scan exact Jaccard) and caps at 3 items.
  * - Read-only style reference only: never triggers model-skipping auto-reuse.
  */
 export function selectTmFewShotReferences(
@@ -1097,73 +1094,33 @@ export function selectTmFewShotReferences(
 
   const queryGrams = extractCharNgrams(queryNorm.toLowerCase());
   if (queryGrams.length > 0) {
-    const hitCounts = new Map<number, number>();
-    const skippedGrams: string[] = [];
+    const hitCounts = new Uint32Array(bucket.entries.length);
+    const touched: number[] = [];
     for (const gram of queryGrams) {
       const list = bucket.postings.get(gram);
       if (!list) continue;
-      if (list.length > TM_SIMILAR_STOP_POSTING_LIMIT) {
-        skippedGrams.push(gram);
-        continue;
-      }
       for (let i = 0; i < list.length; i += 1) {
         const idx = list[i]!;
         if (candidates.has(idx)) continue;
-        hitCounts.set(idx, (hitCounts.get(idx) ?? 0) + 1);
+        if (hitCounts[idx] === 0) touched.push(idx);
+        hitCounts[idx] = hitCounts[idx]! + 1;
       }
     }
-    // Score every non-stale hit by exact Jaccard BEFORE truncating to Top-32, restoring any
-    // skipped high-frequency query grams via O(1) Set lookup on `record.grams` so neither
-    // long-prefix competitors nor >2,000 stale entries can evict a concise near-match.
-    const pool: { idx: number; score: number; record: TmSimilarIndexEntry; verifiedFresh: boolean }[] = [];
-    if (hitCounts.size > 0) {
-      for (const [idx, hits] of hitCounts) {
-        const record = bucket.entries[idx]!;
-        const fresh = isEligibleFresh(record.entry);
-        if (!fresh.ok) continue;
-        let intersection = hits;
-        for (let i = 0; i < skippedGrams.length; i += 1) {
-          if (record.grams.has(skippedGrams[i]!)) intersection += 1;
-        }
-        const union = queryGrams.length + record.grams.size - intersection;
-        const score = union > 0 ? intersection / union : 0;
-        if (score < minScore) continue;
-        pool.push({ idx, score, record, verifiedFresh: fresh.verifiedFresh });
-      }
-    } else if (skippedGrams.length === queryGrams.length) {
-      // Every query gram exceeded the posting cap; scan fresh entries directly for exact Jaccard.
-      for (let idx = 0; idx < bucket.entries.length; idx += 1) {
-        if (candidates.has(idx)) continue;
-        const record = bucket.entries[idx]!;
-        const fresh = isEligibleFresh(record.entry);
-        if (!fresh.ok) continue;
-        let intersection = 0;
-        for (let i = 0; i < queryGrams.length; i += 1) {
-          if (record.grams.has(queryGrams[i]!)) intersection += 1;
-        }
-        if (intersection === 0) continue;
-        const union = queryGrams.length + record.grams.size - intersection;
-        const score = union > 0 ? intersection / union : 0;
-        if (score < minScore) continue;
-        pool.push({ idx, score, record, verifiedFresh: fresh.verifiedFresh });
-      }
-    }
-    if (pool.length > 0) {
-      pool.sort((a, b) =>
-        b.score - a.score
-        || Number(b.verifiedFresh) - Number(a.verifiedFresh)
-        || b.record.entry.use_count - a.record.entry.use_count
-        || compareInstants(b.record.entry.updated_at, a.record.entry.updated_at)
-        || a.record.order - b.record.order);
-      const topPool = pool.length > TM_SIMILAR_CANDIDATE_LIMIT ? pool.slice(0, TM_SIMILAR_CANDIDATE_LIMIT) : pool;
-      for (const item of topPool) {
-        candidates.set(item.idx, {
-          record: item.record,
-          matchKind: 'similar',
-          score: item.score,
-          verifiedFresh: item.verifiedFresh,
-        });
-      }
+    for (let i = 0; i < touched.length; i += 1) {
+      const idx = touched[i]!;
+      const record = bucket.entries[idx]!;
+      const fresh = isEligibleFresh(record.entry);
+      if (!fresh.ok) continue;
+      const hits = hitCounts[idx]!;
+      const union = queryGrams.length + record.gramCount - hits;
+      const score = union > 0 ? hits / union : 0;
+      if (score < minScore) continue;
+      candidates.set(idx, {
+        record,
+        matchKind: 'similar',
+        score,
+        verifiedFresh: fresh.verifiedFresh,
+      });
     }
   }
 

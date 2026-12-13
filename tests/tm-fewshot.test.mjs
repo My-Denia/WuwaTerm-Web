@@ -278,10 +278,11 @@ test('TM few-shot retrieval ranks by Jaccard before Top-32 (32 long-prefix compe
   assert.equal(tiedResult[0].target, 'Verified fresh winner.');
 });
 
-test('TM few-shot retrieval restores skipped high-frequency grams before Top-32 so 2,001 stale prefix entries cannot evict concise near-match', () => {
-  // Exact counterexample: 2,001 stale entries push all grams of "共鸣技能伤" over the 2,000 posting cap,
-  // while 32 short competitors ("能伤害+单字") share the remaining low-frequency grams with the query.
-  // Restoring skipped query grams before Top-32 ranking ensures "共鸣技能伤害！" still wins at rank #1.
+test('TM few-shot retrieval is strictly equivalent to full-scan exact Jaccard even with 2,001 stale high-frequency prefix entries', () => {
+  // Exact counterexample: querying "共鸣技能伤害" with 2,001 stale entries starting with "共鸣技能伤"
+  // plus 32 short competitors ("能伤害+单字") and "共鸣技能伤势" (which ONLY shares the high-frequency
+  // prefix "共鸣技能伤"). No posting list is skipped, so "共鸣技能伤势" is never missed and output
+  // matches a reference brute-force exact Jaccard scan identically.
   const staleHighFreqFlood = Array.from({ length: 2_001 }, (_, i) => tmEntry({
     source_text: `共鸣技能伤旧版本记录${i}`,
     target_text: `Stale high-freq entry ${i}.`,
@@ -298,6 +299,14 @@ test('TM few-shot retrieval restores skipped high-frequency grams before Top-32 
     use_count: 50,
     updated_at: STAMP_NEW,
   }));
+  const prefixOnlyNearMatch = tmEntry({
+    source_text: '共鸣技能伤势',
+    target_text: 'Resonance Skill Injury',
+    terms_db_revision: REV_A,
+    game_version: '3.7.0',
+    use_count: 1,
+    updated_at: STAMP_OLD,
+  });
   const conciseNearMatch = tmEntry({
     source_text: '共鸣技能伤害！',
     target_text: 'Resonance Skill DMG!',
@@ -307,15 +316,49 @@ test('TM few-shot retrieval restores skipped high-frequency grams before Top-32 
     updated_at: STAMP_OLD,
   });
 
-  const index = buildTmSimilarIndex([...staleHighFreqFlood, ...shortCompetitors, conciseNearMatch]);
-  const refs = selectTmFewShotReferences(index, '共鸣技能伤害', 'en', {
+  const allEntries = [...staleHighFreqFlood, ...shortCompetitors, prefixOnlyNearMatch, conciseNearMatch];
+  const index = buildTmSimilarIndex(allEntries);
+  const query = '共鸣技能伤害';
+  const refs = selectTmFewShotReferences(index, query, 'en', {
     currentTermsDbRevision: REV_A,
     currentGameVersion: '3.7.0',
   });
-  assert.ok(refs.length >= 1 && refs.length <= MAX_TM_FEW_SHOT_REFERENCES);
+
+  // Reference brute-force exact 2/3-gram Jaccard scan over all non-stale entries.
+  const gramsOf = (text) => {
+    const chars = Array.from(text.trim().replace(/\s+/gu, ' ').toLowerCase());
+    const set = new Set();
+    for (let i = 0; i + 1 < chars.length; i += 1) {
+      set.add(chars[i] + chars[i + 1]);
+      if (i + 2 < chars.length) set.add(chars[i] + chars[i + 1] + chars[i + 2]);
+    }
+    return set;
+  };
+  const qGrams = gramsOf(query);
+  const expected = allEntries
+    .map((entry, order) => {
+      if (entry.direction !== 'en') return null;
+      if (entry.terms_db_revision !== null && entry.terms_db_revision !== REV_A) return null;
+      if (entry.game_version !== null && entry.game_version !== '3.7.0') return null;
+      const eGrams = gramsOf(entry.source_text);
+      let inter = 0;
+      for (const g of qGrams) if (eGrams.has(g)) inter += 1;
+      const score = inter / (qGrams.size + eGrams.size - inter);
+      if (score < 0.15) return null;
+      return { entry, score, order };
+    })
+    .filter(Boolean)
+    .sort((a, b) =>
+      b.score - a.score
+      || b.entry.use_count - a.entry.use_count
+      || b.entry.updated_at.localeCompare(a.entry.updated_at)
+      || a.order - b.order)
+    .slice(0, MAX_TM_FEW_SHOT_REFERENCES)
+    .map(item => ({ source: item.entry.source_text, target: item.entry.target_text, match_kind: 'similar' }));
+
+  assert.deepEqual(refs, expected);
   assert.equal(refs[0].source, '共鸣技能伤害！');
-  assert.equal(refs[0].target, 'Resonance Skill DMG!');
-  assert.equal(refs[0].match_kind, 'similar');
+  assert.equal(refs[1].source, '共鸣技能伤势');
   assert.ok(refs.every(r => !r.target.includes('Stale high-freq')));
 });
 
