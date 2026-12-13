@@ -108,7 +108,7 @@ test('reconcile/compare/error codes are all covered by both catalogs', () => {
 
   const snapshot = (trusted) => ({
     source: '今汐与声骸', target: 'Jinhsi and Echo', direction: 'en', alignments: null,
-    report: reportFixture(), trusted, signature: trusted ? 's' : '', resolutions: null,
+    report: reportFixture(), trusted, resolutions: null,
   });
   const before = snapshot(true);
   const after = { ...snapshot(true), report: reportFixture({ dictionary: { schema_version: '9', source_commit: 'zz', term_count: 6, revision: 'e'.repeat(64) } }) };

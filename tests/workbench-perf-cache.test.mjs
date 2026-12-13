@@ -352,37 +352,64 @@ test('snapshotMatchesDocument detects every draft and resolution change by direc
   assert.equal(snapshotMatchesDocument(longSnap, { ...longDraft, source: paragraphs.join('\n\n') }, []), false);
 });
 
-test('deferred-view live identity guards reject shifted segment and stale history actions', () => {
-  const segA = { s: `${'甲'.repeat(1100)}今汐`, t: `${'a'.repeat(1100)}Jinhsi` };
-  const segB = { s: `${'乙'.repeat(1100)}声骸`, t: `${'b'.repeat(1100)}Echo` };
-  const segC = { s: `${'丙'.repeat(1100)}今州`, t: `${'c'.repeat(1100)}Jinzhou` };
+test('deferred-view live identity guards reject stale drafts, shifted absolute offsets, and stale history/choice actions', () => {
+  const segA = { s: '甲'.repeat(1100), t: 'a'.repeat(1100) };
+  const segB = { s: `声骸 声骸 ${'乙'.repeat(900)}`, t: `Echo Echo ${'b'.repeat(900)}` };
   const beforeDraft = {
     source: `${segA.s}\n\n${segB.s}`,
     target: `${segA.t}\n\n${segB.t}`,
     direction: 'en',
     alignments: null,
   };
-  const deferredViewSegB = { index: 1, sCore: segB.s, tCore: segB.t };
-  assert.equal(liveSegmentMatchesView(beforeDraft, deferredViewSegB), true);
+  const choiceOnSegB = {
+    source_span: { start: scalarOffset(3), end: scalarOffset(5), text: '声骸' },
+    choice: 'official_pair',
+    candidate: { candidate_id: 'c2', zh: '声骸', en: 'Echo', category: 'term' },
+  };
+  const records = [{ choices: [] }, { choices: [choiceOnSegB] }];
+  const liveBefore = { draft: beforeDraft, semantic: { long: { records } } };
+  // Second `Echo` in paragraph 2 starts at absolute target offset 1107 (`1100 + 2 + 5`).
+  assert.equal(beforeDraft.target.indexOf('Echo', 1105), 1107);
+  assert.equal(liveSegmentMatchesView(liveBefore, {
+    draft: beforeDraft,
+    index: 1,
+    sCore: segB.s,
+    tCore: segB.t,
+    longRecords: records,
+    choice: { source_span: choiceOnSegB.source_span, choice: 'official_pair', candidate_id: 'c2' },
+  }), true);
 
-  // Inserting a paragraph before segment 1 shifts old segment 1 to index 2: live index 1 is now a different segment.
-  const shiftedDraft = {
-    source: `${segC.s}\n\n${segA.s}\n\n${segB.s}`,
-    target: `${segC.t}\n\n${segA.t}\n\n${segB.t}`,
+  // Inserting 5 characters into paragraph 1 leaves segment 1's index and core texts unchanged,
+  // but shifts the second `Echo` from absolute offset 1107 to 1112: stale draft reference must be rejected.
+  const shiftedOffsetDraft = {
+    source: `${segA.s}\n\n${segB.s}`,
+    target: `${segA.t}12345\n\n${segB.t}`,
     direction: 'en',
     alignments: null,
   };
-  assert.equal(liveSegmentMatchesView(shiftedDraft, deferredViewSegB), false);
+  assert.equal(shiftedOffsetDraft.target.indexOf('Echo', 1110), 1112);
+  assert.equal(liveSegmentMatchesView({ draft: shiftedOffsetDraft, semantic: { long: { records } } }, {
+    draft: beforeDraft,
+    index: 1,
+    sCore: segB.s,
+    tCore: segB.t,
+    longRecords: records,
+  }), false);
 
-  // Editing segment 1 in place invalidates its stale view while keeping untouched segment 0 valid.
-  const editedDraft = {
-    source: `${segA.s}\n\n${segB.s}！`,
-    target: `${segA.t}\n\n${segB.t}`,
-    direction: 'en',
-    alignments: null,
-  };
-  assert.equal(liveSegmentMatchesView(editedDraft, deferredViewSegB), false);
-  assert.equal(liveSegmentMatchesView(editedDraft, { index: 0, sCore: segA.s, tCore: segA.t }), true);
+  // Replacing long.records (even with the same Draft reference) must reject stale term/choice actions.
+  const replacedRecords = [{ choices: [] }, { choices: [] }];
+  assert.equal(liveSegmentMatchesView({ draft: beforeDraft, semantic: { long: { records: replacedRecords } } }, {
+    draft: beforeDraft,
+    index: 1,
+    sCore: segB.s,
+    tCore: segB.t,
+    longRecords: records,
+  }), false);
+  assert.equal(liveSegmentMatchesView({ draft: beforeDraft, semantic: { long: { records: replacedRecords } } }, {
+    draft: beforeDraft,
+    index: 1,
+    choice: { source_span: choiceOnSegB.source_span, choice: 'official_pair', candidate_id: 'c2' },
+  }), false);
 
   // History [A, B, C]: removing A shifts B to position 0, so a stale position-0 action for A must be rejected.
   const entryA = { source_hash: 'h-a', source_span: { start: scalarOffset(0), end: scalarOffset(2), text: '今汐' }, choice: 'not_a_term', candidate: null };

@@ -2,7 +2,7 @@
 
 // Semantic review, segmented runs and manual splitting for the review workbench (W2).
 // Thin React view layer over lib/workbench-controller.ts.
-import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
 import { createRawTextMapper, isBmpText, scalarLength, scalarToRawUtf16, type RawTextMapper } from '../../lib/editor-coords';
 import { SEGMENT_LIMIT } from '../../lib/segmentation.ts';
 import {
@@ -30,7 +30,7 @@ import type { PoolView } from '../../lib/runtime-store';
 import { numberLocale, type UiLanguage } from '../../lib/ui-language';
 import { longExportRows as rowsOf } from '../../lib/workbench-persistence';
 import { historyEntryMatchesLive, isRunActive, liveSegmentMatchesView, PRECEDENTS_DEFAULT_ON, type WorkbenchController, type WorkbenchSnapshot } from '../../lib/workbench-controller';
-import type { Decision, Draft, LongCtx, LongState, Pair, PairView, Placed, RecordView, Region, SemanticDecisionKind, SemanticState, Span } from '../../lib/workbench-model';
+import type { Decision, Draft, LongCtx, LongState, Pair, PairView, Placed, PromptReferenceRecord, RecordView, Region, RunItem, RunState, SemanticDecisionKind, SemanticState, Span } from '../../lib/workbench-model';
 import { findMatchingTermbaseEntry, type TermbaseDirection, type TermbaseEntry } from '../../lib/termbase';
 export { PRECEDENTS_DEFAULT_ON };
 export type { Commit, Draft, LongState, SemanticState, SessionBasis } from '../../lib/workbench-model';
@@ -161,7 +161,7 @@ export function SemanticWorkbench(props: Props) {
   const [openGroups, setOpenGroups] = useState<ReadonlySet<string>>(() => new Set());
   const setGroupFilter = (id: GroupFilter) => { setGroupFilterState(id); setOpenGroups(new Set()); };
   const toggleGroup = (key: string) => setOpenGroups(prev => { const next = new Set(prev); if (!next.delete(key)) next.add(key); return next; });
-  const [revising, setRevising] = useState<{ key: string; index: number; base: string; text: string } | null>(null);
+  const [revising, setRevising] = useState<{ key: string; index: number; base: string; text: string; draft: Draft; longRecords: LongState['records'] } | null>(null);
   const [lowOpen, setLowOpen] = useState(false);
   const splitRef = useRef<HTMLDivElement | null>(null);
   const activeMark = useRef<HTMLElement | null>(null);
@@ -209,14 +209,14 @@ export function SemanticWorkbench(props: Props) {
   );
   const selectedSegment = long ? semantic.long.progress.current : localSegment;
   const selectSegment = useCallback((index: number | null, view?: PairView) => {
-    const liveDraft = doc.getSnapshot().draft;
-    if (index !== null && view && !liveSegmentMatchesView(liveDraft, { index: view.pair.index, sCore: view.sCore, tCore: view.tCore })) {
+    const live = doc.getSnapshot();
+    if (index !== null && view && !liveSegmentMatchesView(live, { draft: deferredDraft, index: view.pair.index, sCore: view.sCore, tCore: view.tCore })) {
       return false;
     }
-    if (isLong(liveDraft)) doc.selectLongSegment(index);
+    if (isLong(live.draft)) doc.selectLongSegment(index);
     else setLocalSegment(index);
     return true;
-  }, [doc]);
+  }, [doc, deferredDraft]);
   const runActive = isRunActive(run);
 
   const viewSummary = useMemo(() => {
@@ -355,7 +355,7 @@ export function SemanticWorkbench(props: Props) {
 
   const startRunForSegment = useCallback((expectedView: PairView) => {
     const live = doc.getSnapshot();
-    if (!liveSegmentMatchesView(live.draft, { index: expectedView.pair.index, sCore: expectedView.sCore, tCore: expectedView.tCore })) {
+    if (!liveSegmentMatchesView(live, { draft: deferredDraft, index: expectedView.pair.index, sCore: expectedView.sCore, tCore: expectedView.tCore })) {
       return;
     }
     const liveFeatures = sessionReviewFeatures(live.capabilities);
@@ -371,11 +371,11 @@ export function SemanticWorkbench(props: Props) {
     }
     setLocalSegment(null);
     doc.startSemanticRun([liveView], lang);
-  }, [doc, lang]);
+  }, [doc, lang, deferredDraft]);
 
   const translateSegment = useCallback((expectedView: PairView) => {
     const live = doc.getSnapshot();
-    if (!liveSegmentMatchesView(live.draft, { index: expectedView.pair.index, sCore: expectedView.sCore, tCore: expectedView.tCore })) {
+    if (!liveSegmentMatchesView(live, { draft: deferredDraft, index: expectedView.pair.index, sCore: expectedView.sCore, tCore: expectedView.tCore })) {
       return;
     }
     const liveFeatures = sessionReviewFeatures(live.capabilities);
@@ -390,15 +390,21 @@ export function SemanticWorkbench(props: Props) {
       return;
     }
     void doc.translatePair(liveView);
-  }, [doc]);
+  }, [doc, deferredDraft]);
 
   const toggleSegmentFinishedForView = useCallback((expectedView: PairView, nextFinished: boolean) => {
     const live = doc.getSnapshot();
-    if (!liveSegmentMatchesView(live.draft, { index: expectedView.pair.index, sCore: expectedView.sCore, tCore: expectedView.tCore })) {
+    if (!liveSegmentMatchesView(live, {
+      draft: deferredDraft,
+      index: expectedView.pair.index,
+      sCore: expectedView.sCore,
+      tCore: expectedView.tCore,
+      longRecords: deferredSemantic.long.records,
+    })) {
       return;
     }
     doc.toggleSegmentFinished(expectedView.pair.index, nextFinished);
-  }, [doc]);
+  }, [doc, deferredDraft, deferredSemantic.long.records]);
 
   function startRunAll() {
     setLocalSegment(null);
@@ -481,10 +487,10 @@ export function SemanticWorkbench(props: Props) {
   const poolData = pool.kind === 'success' ? pool.data : null;
   const runItemsByKey = useMemo(() => {
     if (run.kind !== 'term' && run.kind !== 'semantic') return null;
-    const map = new Map<string, (typeof run.items)[number]>();
+    const map = new Map<string, RunItem>();
     for (const item of run.items) map.set(item.key, item);
     return map;
-  }, [run.kind, run.items]);
+  }, [run]);
   const stopText = (code: string | null) => {
     if (!code) return s.stopGeneric;
     if (['llm_unavailable', 'semantic_review_unavailable', 'site_not_configured'].includes(code)) return run.kind === 'semantic' ? s.stopUnavailable : (m.rMsg as Record<string, string>)[code] ?? s.stopGeneric;
@@ -608,104 +614,43 @@ export function SemanticWorkbench(props: Props) {
     ? (plan.due > 0 ? fill(s.runTermConfirmAnd, { n: plan.cost }) : s.runTermConfirm)
     : fill(s.runTerm, { n: plan.cost });
 
-  const segmentChips = useMemo(() => {
-    if (!showSegments) return null;
-    const termStateText = (record: RecordView) => {
-      const base = { pending: s.segTermPending, saved: s.segTermSaved, current: s.segTermChecked, stale: s.segTermStale }[record.state];
-      if (!record.finished) return base;
-      return record.state === 'current' ? s.segFinished : record.state === 'stale' ? s.segFinishedRecheck : `${s.segFinished} · ${base}`;
-    };
-    return <ol className="segment-chips" role="list">
-      {views.map(view => {
-        const item = runItemsByKey
-          ? (run.kind === 'term' ? runItemsByKey.get(view.termKey) ?? null : runItemsByKey.get(view.itemKey) ?? null)
-          : null;
-        const itemState = item ? itemDisplayState(run, item) as string : null;
-        const record = view.record;
-        let label: string;
-        if (view.pair.status === 'needs_manual_split') label = s.segManual;
-        else if (view.pair.status === 'untranslated') label = s.segUntranslated;
-        else if (view.pair.status === 'unpaired_target') label = s.segUnpaired;
-        else {
-          const runText = itemState === null || itemState === 'done' ? null
-            : { queued: s.segQueued, sending: run.kind === 'term' ? s.segTermSending : s.segSending, retrying: s.segRetrying, waiting: s.segWaiting, paused: s.segPaused, failed: s.segFailed, skipped: s.segSkipped }[itemState] ?? null;
-          const term = record ? termStateText(record) : null;
-          if (runText) label = term ? `${runText} · ${term}` : runText;
-          else if (!semanticOn) label = term ?? s.segTermPending;
-          else {
-            const semanticText = view.result ? (view.result.imported ? s.segImported : s.segReviewed) : view.edited ? s.segEdited : s.segPending;
-            label = term ? `${semanticText} · ${term}` : semanticText;
-          }
-        }
-        const sourceCoreLength = view.pair.status === 'untranslated' || (view.pair.status === 'ready' && !view.pair.hard_cut)
-          ? scalarLength(view.sCore)
-          : 0;
-        const segRef = promptRefsOn ? (deferredSegmentPromptRefs[view.pair.index] ?? null) : null;
-        const segStale = segRef ? (segRef.sourceText !== view.sCore || segRef.targetText !== view.tCore) : false;
-        return <li key={view.itemKey + view.pair.index} className="segment-chip" data-status={view.pair.status} data-current={selectedSegment === view.pair.index ? 'true' : undefined}
-          data-run-state={itemState ?? undefined} data-term-state={record?.state} data-finished={record?.finished ? 'true' : undefined}>
-          <button type="button" className="text-button" aria-pressed={selectedSegment === view.pair.index} onClick={() => {
-            const deselect = selectedSegment === view.pair.index;
-            if (!selectSegment(deselect ? null : view.pair.index, deselect ? undefined : view)) return;
-            setSegmentFilter(deselect ? 'all' : view.pair.index);
-          }}>
-            {fill(s.segmentLabel, { n: view.pair.index + 1 })} · {label}{view.pair.hard_cut ? ` · ${s.segHardCut}` : ''}
-          </button>
-          {item?.status === 'failed' && !runActive && <button type="button" className="text-button" onClick={() => doc.retryRunItem(item.key)}>{s.segRetry}</button>}
-          {record && (record.finished || record.state !== 'pending') && <button type="button" className="text-button" aria-pressed={record.finished}
-            onClick={() => toggleSegmentFinishedForView(view, !record.finished)}>{record.finished ? s.segUnmarkFinished : s.segMarkFinished}</button>}
-          {semanticOn && view.pair.status === 'ready' && !runActive && (view.edited || (!view.result && item?.status !== 'failed')) && !translationClosed
-            && <button type="button" className="text-button" onClick={() => startRunForSegment(view)}>{s.segReview}</button>}
-          {view.pair.status === 'untranslated' && <button type="button" className="text-button" disabled={pairTranslating !== null || runActive || translationClosed || sourceCoreLength > SEGMENT_LIMIT} onClick={() => translateSegment(view)}>{s.segTranslate}</button>}
-          {view.pair.status === 'ready' && !view.pair.hard_cut && sourceCoreLength <= SEGMENT_LIMIT && <button type="button" className="text-button" disabled={pairTranslating !== null || runActive || translationClosed} onClick={() => translateSegment(view)}>{s.segRetranslate}</button>}
-          {view.pair.status === 'needs_manual_split' && <button type="button" className="text-button" aria-expanded={splitOpen === view.pair.index} onClick={() => setSplitOpen(splitOpen === view.pair.index ? null : view.pair.index)}>{splitOpen === view.pair.index ? s.manualClose : s.manualOpen}</button>}
-          {view.pair.hard_cut && <p className="segment-hint">{s.hardCutHint}</p>}
-          {view.pair.status === 'untranslated' && <p className="segment-hint">{s.untranslatedHint}</p>}
-          {view.pair.status === 'unpaired_target' && <p className="segment-hint">{s.unpairedHint}</p>}
-          {view.pair.status === 'needs_manual_split' && (() => { const sh = pairShape(deferredSource, deferredTarget, view.pair); return <p className="segment-hint">{fill(s.manualHint, { sp: sh.sourceParagraphs, ss: sh.sourceSentences, sl: sh.sourceLength.toLocaleString(locale), tp: sh.targetParagraphs, ts: sh.targetSentences, tl: sh.targetLength.toLocaleString(locale) })}</p>; })()}
-          {segRef && (
-            <PromptReferencesPanel
-              enabled={promptRefsOn}
-              record={segRef}
-              stale={segStale}
-              compact
-              idPrefix={`seg-prompt-refs-${view.pair.index}`}
-            />
-          )}
-        </li>;
-      })}
-    </ol>;
-  }, [
-    showSegments, views, runItemsByKey, run, semanticOn, promptRefsOn, deferredSegmentPromptRefs,
-    selectedSegment, runActive, pairTranslating, translationClosed, splitOpen, deferredSource, deferredTarget,
-    locale, s, doc, selectSegment, startRunForSegment, translateSegment, toggleSegmentFinishedForView,
-  ]);
-
   // ---- per-place edits in the term view: one place at a time, each its own undo step ----
   const rendering = (candidate: TermCandidate) => (deferredDirection === 'en' ? candidate.en : candidate.zh);
   const targetSpanMatches = createSpanMatcher(deferredTarget);
   function runTermOccurrenceAction(
     expectedView: PairView | undefined,
     action: Parameters<WorkbenchController['applyTermOccurrenceAction']>[0],
+    expectedChoice?: { source_span: Span; choice: string; candidate_id?: string | null },
   ) {
-    if (!expectedView || !liveSegmentMatchesView(doc.getSnapshot().draft, {
+    if (!expectedView || !liveSegmentMatchesView(doc.getSnapshot(), {
+      draft: deferredDraft,
       index: expectedView.pair.index,
       sCore: expectedView.sCore,
       tCore: expectedView.tCore,
+      longRecords: deferredSemantic.long.records,
+      ...(expectedChoice ? { choice: expectedChoice } : {}),
     })) return;
     doc.applyTermOccurrenceAction(action);
   }
   function openRevise(occ: Occurrence, expectedView: PairView | undefined) {
-    if (!expectedView || !liveSegmentMatchesView(doc.getSnapshot().draft, {
+    const live = doc.getSnapshot();
+    if (!expectedView || !liveSegmentMatchesView(live, {
+      draft: deferredDraft,
       index: expectedView.pair.index,
       sCore: expectedView.sCore,
       tCore: expectedView.tCore,
+      longRecords: deferredSemantic.long.records,
     })) return;
     const base = doc.segmentTargetCore(occ.segmentIndex);
-    if (base !== null) setRevising({ key: occ.key, index: occ.segmentIndex, base, text: base });
+    if (base !== null) setRevising({ key: occ.key, index: occ.segmentIndex, base, text: base, draft: live.draft, longRecords: live.semantic.long.records });
   }
   function applyRevise() {
     if (!revising) return;
+    if (!liveSegmentMatchesView(doc.getSnapshot(), {
+      draft: revising.draft,
+      index: revising.index,
+      longRecords: revising.longRecords,
+    })) return;
     const outcome = doc.reviseSegmentText(revising.index, revising.base, revising.text);
     if (outcome.applied) setRevising(null);
   }
@@ -761,7 +706,7 @@ export function SemanticWorkbench(props: Props) {
         {!occ.docTarget && <button type="button" className="text-button" aria-expanded={!!editing} onClick={() => (editing ? setRevising(null) : openRevise(occ, view))}>{s.occRevise}</button>}
       </div>
       {chosen && <p className="long-choice-state" data-choice-view={chosen.view}>{chosen.candidate ? fill(m.review.choicePair, { span: chosen.source_span.text, zh: chosen.candidate.zh, en: chosen.candidate.en }) : fill(m.review.choiceNotTerm, { span: chosen.source_span.text })} — {choiceViewText(chosen.view)}
-        {chosen.view === 'needs_reconfirmation' && view?.record?.state !== 'pending' && <> <button type="button" className="text-button" onClick={() => runTermOccurrenceAction(view, { type: 'reconfirm', at })}>{s.choiceReconfirm}</button></>}</p>}
+        {chosen.view === 'needs_reconfirmation' && view?.record?.state !== 'pending' && <> <button type="button" className="text-button" onClick={() => runTermOccurrenceAction(view, { type: 'reconfirm', at }, { source_span: chosen.source_span, choice: chosen.choice, candidate_id: chosen.candidate?.candidate_id ?? null })}>{s.choiceReconfirm}</button></>}</p>}
       {editing && <div className="term-revise" role="group" aria-label={fill(s.reviseTitle, { n: occ.segmentNumber })}>
         <h5>{fill(s.reviseTitle, { n: occ.segmentNumber })}</h5>
         <p className="track-note">{s.reviseHint}</p>
@@ -849,8 +794,8 @@ export function SemanticWorkbench(props: Props) {
         return <div className="choice-record" key={`${index}:${c.source_span.start}:${c.source_span.end}`} data-segment={index} data-choice-view={c.view}>
           <p>{fill(s.segmentLabel, { n: index + 1 })} · {c.candidate ? fill(m.review.choicePair, { span: c.source_span.text, zh: c.candidate.zh, en: c.candidate.en }) : fill(m.review.choiceNotTerm, { span: c.source_span.text })} — {choiceViewText(c.view)}</p>
           <div className="finding-actions">
-            {c.view === 'needs_reconfirmation' && view.record?.state !== 'pending' && <button type="button" className="text-button" onClick={() => runTermOccurrenceAction(view, { type: 'reconfirm', at })}>{s.choiceReconfirm}</button>}
-            <button type="button" className="text-button" onClick={() => runTermOccurrenceAction(view, { type: 'clear_choice', at })}>{m.review.choiceRemove}</button>
+            {c.view === 'needs_reconfirmation' && view.record?.state !== 'pending' && <button type="button" className="text-button" onClick={() => runTermOccurrenceAction(view, { type: 'reconfirm', at }, { source_span: c.source_span, choice: c.choice, candidate_id: c.candidate?.candidate_id ?? null })}>{s.choiceReconfirm}</button>}
+            <button type="button" className="text-button" onClick={() => runTermOccurrenceAction(view, { type: 'clear_choice', at }, { source_span: c.source_span, choice: c.choice, candidate_id: c.candidate?.candidate_id ?? null })}>{m.review.choiceRemove}</button>
           </div>
         </div>;
       })}
@@ -985,7 +930,29 @@ export function SemanticWorkbench(props: Props) {
         <p>{fill(s.linesEverywhereHint, { n: manualViews.length, s: singleBreakCounts.source, t: singleBreakCounts.target })}</p>
         <button type="button" className="secondary-button" onClick={linesEverywhere}>{s.linesEverywhere}</button>
       </div>}
-      {segmentChips}
+      <SegmentChips
+        lang={lang}
+        views={views}
+        deferredSource={deferredSource}
+        deferredTarget={deferredTarget}
+        deferredSegmentPromptRefs={deferredSegmentPromptRefs}
+        run={run}
+        runItemsByKey={runItemsByKey}
+        runActive={runActive}
+        pairTranslating={pairTranslating}
+        semanticOn={semanticOn}
+        translationClosed={translationClosed}
+        promptRefsOn={promptRefsOn}
+        selectedSegment={selectedSegment}
+        splitOpen={splitOpen}
+        doc={doc}
+        onSelectSegment={selectSegment}
+        onFilterSegment={setSegmentFilter}
+        onStartRunForSegment={startRunForSegment}
+        onTranslateSegment={translateSegment}
+        onToggleSegmentFinished={toggleSegmentFinishedForView}
+        onToggleSplit={setSplitOpen}
+      />
       {splitOpen !== null && (splitView
         ? <SplitHelper s={s} locale={locale} source={deferredSource} target={deferredTarget} view={splitView} splitAt={splitAt} merge={merge} linesAsParagraphs={linesAsParagraphs}
           pending={activePendingCut} cancelPending={() => setPendingCut(null)} splitPendingOnly={splitPendingOnly} innerRef={splitRef} />
@@ -1055,6 +1022,120 @@ export function SemanticWorkbench(props: Props) {
     </section>}
   </>;
 }
+
+const SegmentChips = memo(function SegmentChips({
+  lang,
+  views,
+  deferredSource,
+  deferredTarget,
+  deferredSegmentPromptRefs,
+  run,
+  runItemsByKey,
+  runActive,
+  pairTranslating,
+  semanticOn,
+  translationClosed,
+  promptRefsOn,
+  selectedSegment,
+  splitOpen,
+  doc,
+  onSelectSegment,
+  onFilterSegment,
+  onStartRunForSegment,
+  onTranslateSegment,
+  onToggleSegmentFinished,
+  onToggleSplit,
+}: {
+  lang: UiLanguage;
+  views: PairView[];
+  deferredSource: string;
+  deferredTarget: string;
+  deferredSegmentPromptRefs: Record<number, PromptReferenceRecord>;
+  run: RunState;
+  runItemsByKey: Map<string, RunItem> | null;
+  runActive: boolean;
+  pairTranslating: number | null;
+  semanticOn: boolean;
+  translationClosed: boolean;
+  promptRefsOn: boolean;
+  selectedSegment: number | null;
+  splitOpen: number | null;
+  doc: WorkbenchController;
+  onSelectSegment: (index: number | null, view?: PairView) => boolean;
+  onFilterSegment: (segment: number | 'all') => void;
+  onStartRunForSegment: (view: PairView) => void;
+  onTranslateSegment: (view: PairView) => void;
+  onToggleSegmentFinished: (view: PairView, nextFinished: boolean) => void;
+  onToggleSplit: (segment: number | null) => void;
+}) {
+  const s = semanticMsg(lang);
+  const locale = numberLocale(lang);
+  const termStateText = (record: RecordView) => {
+    const base = { pending: s.segTermPending, saved: s.segTermSaved, current: s.segTermChecked, stale: s.segTermStale }[record.state];
+    if (!record.finished) return base;
+    return record.state === 'current' ? s.segFinished : record.state === 'stale' ? s.segFinishedRecheck : `${s.segFinished} · ${base}`;
+  };
+  return <ol className="segment-chips" role="list">
+    {views.map(view => {
+      const item = runItemsByKey
+        ? (run.kind === 'term' ? runItemsByKey.get(view.termKey) ?? null : runItemsByKey.get(view.itemKey) ?? null)
+        : null;
+      const itemState = item ? itemDisplayState(run, item) as string : null;
+      const record = view.record;
+      let label: string;
+      if (view.pair.status === 'needs_manual_split') label = s.segManual;
+      else if (view.pair.status === 'untranslated') label = s.segUntranslated;
+      else if (view.pair.status === 'unpaired_target') label = s.segUnpaired;
+      else {
+        const runText = itemState === null || itemState === 'done' ? null
+          : { queued: s.segQueued, sending: run.kind === 'term' ? s.segTermSending : s.segSending, retrying: s.segRetrying, waiting: s.segWaiting, paused: s.segPaused, failed: s.segFailed, skipped: s.segSkipped }[itemState] ?? null;
+        const term = record ? termStateText(record) : null;
+        if (runText) label = term ? `${runText} · ${term}` : runText;
+        else if (!semanticOn) label = term ?? s.segTermPending;
+        else {
+          const semanticText = view.result ? (view.result.imported ? s.segImported : s.segReviewed) : view.edited ? s.segEdited : s.segPending;
+          label = term ? `${semanticText} · ${term}` : semanticText;
+        }
+      }
+      const sourceCoreLength = view.pair.status === 'untranslated' || (view.pair.status === 'ready' && !view.pair.hard_cut)
+        ? scalarLength(view.sCore)
+        : 0;
+      const segRef = promptRefsOn ? (deferredSegmentPromptRefs[view.pair.index] ?? null) : null;
+      const segStale = segRef ? (segRef.sourceText !== view.sCore || segRef.targetText !== view.tCore) : false;
+      return <li key={view.itemKey + view.pair.index} className="segment-chip" data-status={view.pair.status} data-current={selectedSegment === view.pair.index ? 'true' : undefined}
+        data-run-state={itemState ?? undefined} data-term-state={record?.state} data-finished={record?.finished ? 'true' : undefined}>
+        <button type="button" className="text-button" aria-pressed={selectedSegment === view.pair.index} onClick={() => {
+          const deselect = selectedSegment === view.pair.index;
+          if (!onSelectSegment(deselect ? null : view.pair.index, deselect ? undefined : view)) return;
+          onFilterSegment(deselect ? 'all' : view.pair.index);
+        }}>
+          {fill(s.segmentLabel, { n: view.pair.index + 1 })} · {label}{view.pair.hard_cut ? ` · ${s.segHardCut}` : ''}
+        </button>
+        {item?.status === 'failed' && !runActive && <button type="button" className="text-button" onClick={() => doc.retryRunItem(item.key)}>{s.segRetry}</button>}
+        {record && (record.finished || record.state !== 'pending') && <button type="button" className="text-button" aria-pressed={record.finished}
+          onClick={() => onToggleSegmentFinished(view, !record.finished)}>{record.finished ? s.segUnmarkFinished : s.segMarkFinished}</button>}
+        {semanticOn && view.pair.status === 'ready' && !runActive && (view.edited || (!view.result && item?.status !== 'failed')) && !translationClosed
+          && <button type="button" className="text-button" onClick={() => onStartRunForSegment(view)}>{s.segReview}</button>}
+        {view.pair.status === 'untranslated' && <button type="button" className="text-button" disabled={pairTranslating !== null || runActive || translationClosed || sourceCoreLength > SEGMENT_LIMIT} onClick={() => onTranslateSegment(view)}>{s.segTranslate}</button>}
+        {view.pair.status === 'ready' && !view.pair.hard_cut && sourceCoreLength <= SEGMENT_LIMIT && <button type="button" className="text-button" disabled={pairTranslating !== null || runActive || translationClosed} onClick={() => onTranslateSegment(view)}>{s.segRetranslate}</button>}
+        {view.pair.status === 'needs_manual_split' && <button type="button" className="text-button" aria-expanded={splitOpen === view.pair.index} onClick={() => onToggleSplit(splitOpen === view.pair.index ? null : view.pair.index)}>{splitOpen === view.pair.index ? s.manualClose : s.manualOpen}</button>}
+        {view.pair.hard_cut && <p className="segment-hint">{s.hardCutHint}</p>}
+        {view.pair.status === 'untranslated' && <p className="segment-hint">{s.untranslatedHint}</p>}
+        {view.pair.status === 'unpaired_target' && <p className="segment-hint">{s.unpairedHint}</p>}
+        {view.pair.status === 'needs_manual_split' && (() => { const sh = pairShape(deferredSource, deferredTarget, view.pair); return <p className="segment-hint">{fill(s.manualHint, { sp: sh.sourceParagraphs, ss: sh.sourceSentences, sl: sh.sourceLength.toLocaleString(locale), tp: sh.targetParagraphs, ts: sh.targetSentences, tl: sh.targetLength.toLocaleString(locale) })}</p>; })()}
+        {segRef && (
+          <PromptReferencesPanel
+            enabled={promptRefsOn}
+            record={segRef}
+            stale={segStale}
+            compact
+            idPrefix={`seg-prompt-refs-${view.pair.index}`}
+          />
+        )}
+      </li>;
+    })}
+  </ol>;
+});
 
 function SplitHelper({ s, locale, source, target, view, splitAt, merge, linesAsParagraphs, pending, cancelPending, splitPendingOnly, innerRef }: {
   s: SemanticMessages; locale: string; source: string; target: string; view: PairView;

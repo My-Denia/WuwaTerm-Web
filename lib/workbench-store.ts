@@ -353,16 +353,42 @@ export function snapshotMatchesDocument(
     && sameResolutions(snapshot.resolutions, resolutions);
 }
 
-/** Verify a deferred segment view still refers to the same segment index and core texts in the live draft. */
+/**
+ * Verify a deferred segment view still binds to the exact live draft (and, when given, the exact live
+ * long-record list and choice identity), rejecting edits that shifted absolute offsets or swapped records.
+ */
 export function liveSegmentMatchesView(
-  liveDraft: Draft,
-  expected: { index: number; sCore: string; tCore: string },
+  live: Pick<WorkbenchSnapshot, 'draft' | 'semantic'>,
+  expected: {
+    draft: Draft;
+    index: number;
+    sCore?: string;
+    tCore?: string;
+    longRecords?: LongState['records'];
+    choice?: { source_span: Span; choice: string; candidate_id?: string | null };
+  },
 ): boolean {
-  const liveItem = segmentInputs(liveDraft).items[expected.index];
-  return !!liveItem
-    && liveItem.pair.index === expected.index
-    && liveItem.sourceCore === expected.sCore
-    && liveItem.targetCore === expected.tCore;
+  if (live.draft !== expected.draft) return false;
+  if (expected.longRecords !== undefined && live.semantic.long.records !== expected.longRecords) return false;
+  const liveItem = segmentInputs(live.draft).items[expected.index];
+  if (!liveItem || liveItem.pair.index !== expected.index) return false;
+  if (expected.sCore !== undefined && liveItem.sourceCore !== expected.sCore) return false;
+  if (expected.tCore !== undefined && liveItem.targetCore !== expected.tCore) return false;
+  if (expected.choice !== undefined) {
+    const rec = live.semantic.long.records[expected.index];
+    if (!rec) return false;
+    const match = rec.choices.find(
+      c => c.source_span.start === expected.choice!.source_span.start
+        && c.source_span.end === expected.choice!.source_span.end
+        && c.source_span.text === expected.choice!.source_span.text,
+    );
+    if (!match
+      || match.choice !== expected.choice.choice
+      || (match.candidate?.candidate_id ?? null) !== (expected.choice.candidate_id ?? null)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** Verify a deferred long-choice history position still refers to the same live history entry. */

@@ -8,7 +8,7 @@ import { msg } from '../lib/messages.ts';
 
 function snapshotFor(overrides = {}) {
   const base = fixture('今汐。\n声骸。', 'Jinhsi.\nEcho.', 'en');
-  return { source: base.source, target: base.target, direction: 'en', trusted: true, signature: 's', alignments: null,
+  return { source: base.source, target: base.target, direction: 'en', trusted: true, alignments: null,
     report: base.report, resolutions: null, ...overrides };
 }
 
@@ -263,7 +263,7 @@ test('valid empty basis values, duplicate-term choices and historical offsets st
 
   // A comparison mention that could not be recovered in the current source
   // is labeled historical, like the UI.
-  const previous = { source: '前奏。今汐。', target: 'Prelude. Jinhsi.', direction: 'en', trusted: true, signature: 'p', alignments: null,
+  const previous = { source: '前奏。今汐。', target: 'Prelude. Jinhsi.', direction: 'en', trusted: true, alignments: null,
     report: fixture('前奏。今汐。', 'Prelude. Jinhsi.', 'en').report, resolutions: [] };
   const comparison = compareReports(previous, { ...latest, trusted: true });
   const withComparison = renderMarkdownReport(inputFor(latest, { previous, currency: 'current', comparison }), 'zh');
