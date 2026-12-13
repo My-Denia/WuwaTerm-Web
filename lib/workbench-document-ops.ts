@@ -18,12 +18,13 @@ import {
 import { CAPABILITY_PROMPT_REFERENCES } from './knowledge-query.js';
 import { highlightSegments, revisionOf } from './review-report.js';
 import { diffSplice } from './semantic-run.js';
+import { noteDraftEdit } from './long-review.ts';
 import { emptySemantic, freshSemantic, mapSemanticEdit } from './semantic-state.js';
 import { spliceOccurrence } from './target-revision.js';
 import { applySegmentSuggestionResult, segmentParagraphs, type TmApplySegmentResult } from './tm-segment.ts';
 import { scalarOffset } from './workbench-model.ts';
 import type {
-  Candidate, Draft, ErrorState, Finding, NoticeState, PendingWorkfile,
+  Candidate, Draft, DraftEditSplices, ErrorState, Finding, NoticeState, PendingWorkfile,
   PromptReferenceRecord, Report, SemanticState, Snapshot, Span,
   TargetRevisionCommand, TargetRevisionResult,
 } from './workbench-model.ts';
@@ -141,6 +142,7 @@ export function editText(
     source: side === 'source' ? semanticSplice : null,
     target: side === 'target' ? semanticSplice : null,
   };
+  noteDraftEdit(semanticBefore, next, splices as DraftEditSplices);
   const nextSemantic = mapSemanticEdit(fromBase ? open.semantic : state.semantic, semanticBefore, next, splices) as SemanticState;
   host.rt.composition = composing
     ? (open ? { ...open, mapped: nextSemantic } : { side, base: before, invalidations: baseInvalidations, semantic: state.semantic, mapped: nextSemantic })
