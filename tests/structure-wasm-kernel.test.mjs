@@ -86,7 +86,7 @@ test('WASM manifest, committed binary, wrapper files, and pinned client metadata
   assert.equal(byName.get('wuwaterm_text_kernel_wasm.wasm').sha256, STRUCTURE_KERNEL_WASM_SHA256);
 });
 
-test('real WASM kernel checkStructureBatch matches structure-check-v1 across rules, surrogate pairs, maxFindings cap, and 500-segment batch', async () => {
+test('real WASM kernel checkStructureBatch matches structure-check-v1 across rules, surrogate pairs, and maxFindings cap', async () => {
   const kernel = await loadLocalTestKernel();
   assert.deepEqual(kernel.version(), { version: STRUCTURE_KERNEL_VERSION, segment_limit: 1800 });
 
@@ -142,17 +142,6 @@ test('real WASM kernel checkStructureBatch matches structure-check-v1 across rul
   assert.equal(result.segments[4].omitted_findings, 2);
   // s5: unbalanced tags
   assert.ok(result.segments[5].findings.some(f => f.rule_id === 'tag_unbalanced'));
-
-  // 500-segment single-call batch
-  const many = Array.from({ length: 500 }, (_, i) => ({
-    segment_id: `seg-${i}`,
-    source: i % 10 === 0 ? `第 ${i + 1} 段缺少数字 999。` : `第 ${i + 1} 段。`,
-    target: `Section ${i + 1}.`,
-  }));
-  const manyResult = kernel.checkStructureBatch(many, { maxFindings: STRUCTURE_LIMITS.findings, includeUtf16: false });
-  assert.equal(manyResult.segments.length, 500);
-  assert.equal(validStructureCheckResponse({ request_id: 'local-wasm', ...manyResult }, { segments: many }), true);
-  assert.equal(manyResult.segments.filter(s => s.findings.length > 0).length, 50);
 });
 
 test('resolveStructureKernelWasmUrl honors root and self-host base paths with SHA-256 cache-busting query', () => {
@@ -242,6 +231,54 @@ test('StructureKernelClient caches Worker, discards aborted stale replies, and t
     { ok: false, reason: 'unavailable' },
   );
   assert.equal(failSpawns, 1, 'broken worker must not respawn on subsequent calls');
+});
+
+test('StructureKernelClient times out a hung Worker, tears it down, and triggers HTTP fallback', async () => {
+  let hungWorker = null;
+  const hungClient = createStructureKernelClient({
+    wasmUrl: 'https://site.test/wasm/wuwaterm_text_kernel_wasm.wasm',
+    timeoutMs: 25,
+    workerFactory: () => {
+      hungWorker = new FakeWorker(() => { /* never replies */ });
+      return hungWorker;
+    },
+  });
+  const httpCalls = [];
+  const doc = createWorkbenchController({
+    initialCapabilities: [CAPABILITY_STRUCTURE_CHECK],
+    onPoolRefresh: () => {},
+    localStructureCheck: (segments, signal) => hungClient.checkBatch(segments, signal),
+    post: async (path, body) => {
+      httpCalls.push(path);
+      return {
+        response: jsonResponse({}),
+        value: {
+          request_id: 'req-timeout-fallback',
+          check_version: STRUCTURE_CHECK_VERSION,
+          checks: ['numbers'],
+          segments: body.segments.map((seg, index) => ({
+            index,
+            segment_id: seg.segment_id,
+            findings: [{ rule_id: 'number_missing', source_span: { start: 3, end: 4, text: '3' }, target_span: null }],
+            omitted_findings: 0,
+            layout: { source_paragraphs: 1, target_paragraphs: 1, source_lines: 1, target_lines: 1 },
+          })),
+        },
+      };
+    },
+  });
+  doc.editText('source', '获得 3 个声骸。');
+  doc.editText('target', 'Obtain Echoes.');
+  await doc.runStructureChecks();
+  assert.equal(hungWorker?.terminated, true);
+  assert.equal(doc.getSnapshot().structure.phase, 'done');
+  assert.deepEqual(httpCalls, ['/api/structure-checks']);
+  assert.deepEqual(
+    await hungClient.checkBatch([{ segment_id: 's0', source: 'a', target: 'b' }]),
+    { ok: false, reason: 'unavailable' },
+  );
+  hungClient.dispose();
+  doc.dispose();
 });
 
 test('runStructureChecks runs a 500-segment manuscript locally via WASM with 0 HTTP requests', async () => {

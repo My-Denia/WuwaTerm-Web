@@ -41,12 +41,16 @@ class KernelFailure extends Error {
 let cachedKey: string | null = null;
 let kernelPromise: Promise<WuwaTermTextKernel> | null = null;
 
-async function sha256Hex(bytes: ArrayBuffer): Promise<string | null> {
+async function sha256Hex(bytes: ArrayBuffer): Promise<string> {
   if (typeof globalThis.crypto === 'undefined' || !globalThis.crypto.subtle) {
-    return null;
+    throw new KernelFailure('integrity_mismatch', 'Web Crypto subtle.digest unavailable for WASM verification');
   }
-  const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
-  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  try {
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  } catch (error) {
+    throw new KernelFailure('integrity_mismatch', error instanceof Error ? error.message : 'WASM SHA-256 digest failed');
+  }
 }
 
 async function ensureKernel(
@@ -76,7 +80,7 @@ async function ensureKernel(
       throw new KernelFailure('wasm_load_failed', error instanceof Error ? error.message : 'WASM read failed');
     }
     const actualSha256 = await sha256Hex(bytes);
-    if (actualSha256 !== null && actualSha256 !== expectedSha256) {
+    if (actualSha256 !== expectedSha256) {
       throw new KernelFailure('integrity_mismatch', 'WASM SHA-256 mismatch');
     }
     let kernel: WuwaTermTextKernel;

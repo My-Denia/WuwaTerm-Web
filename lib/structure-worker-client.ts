@@ -18,10 +18,12 @@ export const STRUCTURE_KERNEL_WASM_PATH = '/wasm/wuwaterm_text_kernel_wasm.wasm'
 export const STRUCTURE_KERNEL_VERSION = '0.1.0';
 export const STRUCTURE_KERNEL_SOURCE_COMMIT = '8ab1b19189e8d542f565768090ee792c892e344f';
 export const STRUCTURE_KERNEL_WASM_SHA256 = '42ef76df8f14bab16e13dfcab258b573939befe3ada90a926df9f6632cde0051';
+export const STRUCTURE_KERNEL_TIMEOUT_MS = 10_000;
 
 export type LocalStructureFailureReason =
   | 'aborted'
   | 'unavailable'
+  | 'timeout'
   | 'worker_error'
   | StructureKernelWorkerFailureReason;
 
@@ -45,13 +47,15 @@ export type StructureKernelClientOptions = {
   expectedSha256?: string;
   expectedKernelVersion?: string;
   maxFindings?: number;
+  /** Per-request timeout in ms before tearing down a hung Worker and falling back to HTTP. */
+  timeoutMs?: number;
   /** Injectable Worker factory for deterministic unit testing. */
   workerFactory?: () => Worker;
 };
 
 type PendingRequest = {
   resolve: (outcome: LocalStructureCheckOutcome) => void;
-  cleanupAbort: () => void;
+  cleanup: () => void;
 };
 
 /**
@@ -76,6 +80,7 @@ export function createStructureKernelClient(options: StructureKernelClientOption
   const expectedSha256 = options.expectedSha256 ?? STRUCTURE_KERNEL_WASM_SHA256;
   const expectedKernelVersion = options.expectedKernelVersion ?? STRUCTURE_KERNEL_VERSION;
   const maxFindings = options.maxFindings ?? STRUCTURE_LIMITS.findings;
+  const timeoutMs = options.timeoutMs ?? STRUCTURE_KERNEL_TIMEOUT_MS;
   let worker: Worker | null = null;
   let workerBroken = options.disableWorker === true;
   let disposed = false;
@@ -90,7 +95,7 @@ export function createStructureKernelClient(options: StructureKernelClientOption
     const entries = [...pending.values()];
     pending.clear();
     for (const entry of entries) {
-      entry.cleanupAbort();
+      entry.cleanup();
       entry.resolve({ ok: false, reason });
     }
   }
@@ -112,7 +117,7 @@ export function createStructureKernelClient(options: StructureKernelClientOption
         const entry = pending.get(payload.id);
         if (!entry) return;
         pending.delete(payload.id);
-        entry.cleanupAbort();
+        entry.cleanup();
         if (payload.ok) {
           entry.resolve({ ok: true, result: payload.result });
           return;
@@ -158,18 +163,30 @@ export function createStructureKernelClient(options: StructureKernelClientOption
       }
       const id = ++nextId;
       return new Promise<LocalStructureCheckOutcome>(resolve => {
+        let timerId: ReturnType<typeof globalThis.setTimeout> | null = null;
         const onAbort = () => {
           const entry = pending.get(id);
           if (!entry) return;
           pending.delete(id);
-          entry.cleanupAbort();
+          entry.cleanup();
           resolve({ ok: false, reason: 'aborted' });
         };
-        const cleanupAbort = () => {
+        const cleanup = () => {
           signal?.removeEventListener('abort', onAbort);
+          if (timerId !== null) {
+            globalThis.clearTimeout(timerId);
+            timerId = null;
+          }
         };
+        if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+          timerId = globalThis.setTimeout(() => {
+            if (!pending.has(id)) return;
+            workerBroken = true;
+            teardownWorker('timeout');
+          }, timeoutMs);
+        }
         signal?.addEventListener('abort', onAbort, { once: true });
-        pending.set(id, { resolve, cleanupAbort });
+        pending.set(id, { resolve, cleanup });
         const request: StructureKernelWorkerRequest = {
           id,
           wasmUrl,
@@ -182,7 +199,7 @@ export function createStructureKernelClient(options: StructureKernelClientOption
           instance.postMessage(request);
         } catch {
           pending.delete(id);
-          cleanupAbort();
+          cleanup();
           workerBroken = true;
           teardownWorker('worker_error');
           resolve({ ok: false, reason: 'worker_error' });

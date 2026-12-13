@@ -27,7 +27,7 @@ const structurePair = (n = 4) => ({
 /** Rendered marks with their document offsets, read straight from the CM6 view (BMP-only fixture, so offsets are scalars). */
 const marks = page => page.locator('#review-source').evaluate(el => {
   const view = el.__cm6View ?? el.cmView?.view;
-  return Array.from(el.querySelectorAll('.cm-wt-hl')).map(node => ({ text: node.textContent, from: view.posAtDOM(node, 0) }));
+  return Array.from(el.querySelectorAll('.cm-wt-hl-structure')).map(node => ({ text: node.textContent, from: view.posAtDOM(node, 0) }));
 });
 const states = page => page.locator('.segment-chip').evaluateAll(list => list.map(chip => chip.getAttribute('data-term-state')));
 const rows = page => page.locator('.layer-structure .structure-segment');
