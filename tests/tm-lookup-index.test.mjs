@@ -1,14 +1,25 @@
-// The TmLookupIndex must return exactly the hits the scanning
-// matchTranslationMemory returns: same candidates, same classification
-// priority (exact > normalized > numeric), same freshness, and the same
-// rank / use_count / updated_at / list-order tie-breaking.
+// The TmLookupIndex must return exactly the hits a brute-force linear scan
+// over every entry returns: same candidates, same classification priority
+// (exact > normalized > numeric), same freshness, and the same
+// rank / use_count / updated_at / list-order tie-breaking. The scan below
+// is a test-only reference implementation; the production scanning entry
+// point was retired once every production caller moved to the index.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  MAX_LOOKUP_LIMIT,
+  TM_LIMITS,
+  TM_MATCH_CONTEXT_EXACT,
+  TM_MATCH_EXACT,
+  TM_MATCH_NORMALIZED_EXACT,
+  TM_MATCH_NUMERIC_VARIANT,
   TM_ORIGIN_HUMAN,
   buildTmLookupIndex,
-  matchTranslationMemory,
+  contextHash,
   matchTmLookupIndex,
+  normalizeSource,
+  numericMask,
+  recheckTmMatchFreshness,
   sourceHash,
 } from '../lib/translation-memory.ts';
 
@@ -33,11 +44,88 @@ const makeEntry = (over = {}) => ({
 
 const kindsAndTargets = hits => hits.map(m => [m.matchKind, m.entry.target_text]);
 
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+const MATCH_RANK = {
+  [TM_MATCH_CONTEXT_EXACT]: 0,
+  [TM_MATCH_EXACT]: 1,
+  [TM_MATCH_NUMERIC_VARIANT]: 2,
+  [TM_MATCH_NORMALIZED_EXACT]: 3,
+};
+
+const TM_INSTANT = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/;
+
+// Compares RFC 3339 UTC instants by whole second, then by the fractional
+// part right-padded to 9 digits. Date.parse would collapse valid
+// sub-millisecond fractions (1-9 digits) into a millisecond tie.
+function compareTmInstants(a, b) {
+  const ma = TM_INSTANT.exec(a);
+  const mb = TM_INSTANT.exec(b);
+  if (!ma || !mb) return 0;
+  if (ma[1] !== mb[1]) return ma[1] < mb[1] ? -1 : 1;
+  const fracA = (ma[2] ?? '').padEnd(9, '0');
+  const fracB = (mb[2] ?? '').padEnd(9, '0');
+  return fracA === fracB ? 0 : fracA < fracB ? -1 : 1;
+}
+
+// Test-only linear reference: scans every entry instead of using index
+// buckets, so a bucket/key omission in the index still fails these
+// differential assertions. It reuses only the exported primitives
+// (normalization, numeric masking, context hashing, freshness recheck).
+function scanTmLookup(entries, source, direction, options = {}) {
+  if (!entries.length || !source) return [];
+  const norm = normalizeSource(source);
+  if (!norm || source.includes('\u0000') || LONE_SURROGATE.test(source) || [...source].length > TM_LIMITS.source.max) return [];
+  const limit = Math.max(1, Math.min(MAX_LOOKUP_LIMIT, Math.trunc(options.limit ?? 5)));
+  const neighbourTooLong = value =>
+    typeof value === 'string' && value.trim().length > 0 && [...value].length > TM_LIMITS.source.max;
+  const allowContextExact = !neighbourTooLong(options.prevSource) && !neighbourTooLong(options.nextSource);
+  const prevHash = allowContextExact ? contextHash(options.prevSource) : null;
+  const nextHash = allowContextExact ? contextHash(options.nextSource) : null;
+  const masked = numericMask(source);
+  const candidates = [];
+  entries.forEach((entry, order) => {
+    if (entry.direction !== direction) return;
+    let matchKind = null;
+    if (entry.source_text === source) {
+      matchKind =
+        allowContextExact &&
+        (prevHash !== null || nextHash !== null) &&
+        entry.prev_source_hash === prevHash &&
+        entry.next_source_hash === nextHash
+          ? TM_MATCH_CONTEXT_EXACT
+          : TM_MATCH_EXACT;
+    } else if (normalizeSource(entry.source_text) === norm) {
+      matchKind = TM_MATCH_NORMALIZED_EXACT;
+    } else if (numericMask(entry.source_text) === masked) {
+      matchKind = TM_MATCH_NUMERIC_VARIANT;
+    }
+    if (matchKind === null) return;
+    const match = recheckTmMatchFreshness(
+      { entry, matchKind },
+      {
+        currentTermsDbRevision: options.currentTermsDbRevision ?? null,
+        currentGameVersion: options.currentGameVersion ?? null,
+      },
+    );
+    candidates.push({ match, order });
+  });
+  candidates.sort((a, b) => {
+    const rankDiff = MATCH_RANK[a.match.matchKind] - MATCH_RANK[b.match.matchKind];
+    if (rankDiff !== 0) return rankDiff;
+    const useDiff = b.match.entry.use_count - a.match.entry.use_count;
+    if (useDiff !== 0) return useDiff;
+    const timeDiff = compareTmInstants(b.match.entry.updated_at, a.match.entry.updated_at);
+    if (timeDiff !== 0) return timeDiff;
+    return a.order - b.order;
+  });
+  return candidates.slice(0, limit).map(item => item.match);
+}
+
 function assertSameAsScan(index, entries, source, direction, options = {}) {
   const indexed = matchTmLookupIndex(index, source, direction, options);
   assert.deepEqual(
     indexed,
-    matchTranslationMemory(entries, source, direction, options),
+    scanTmLookup(entries, source, direction, options),
     `indexed != scan for ${JSON.stringify(source)} (${direction}) ${JSON.stringify(options)}`,
   );
   return indexed;
@@ -267,7 +355,7 @@ test('indexed lookup counts repeated occurrences and rejects invalid queries lik
 
   for (const bad of ['', '   ', 'a\u0000b', '\ud800', 'x'.repeat(2001)]) {
     assert.deepEqual(matchTmLookupIndex(index, bad, 'en'), [], JSON.stringify(bad.slice(0, 20)));
-    assert.deepEqual(matchTranslationMemory(entries, bad, 'en'), []);
+    assert.deepEqual(scanTmLookup(entries, bad, 'en'), []);
   }
 
   // An overlong neighbour cannot certify context_exact; both degrade to exact.
@@ -301,6 +389,22 @@ test('lookup index is a snapshot of the list it was built from', () => {
     matchTmLookupIndex(buildTmLookupIndex(list), '快照句子', 'en').map(m => m.entry.target_text),
     ['after', 'before'],
   );
+});
+
+test('indexed lookup breaks updated_at ties at sub-millisecond precision like scan', () => {
+  // Same kind and use_count, same whole second: only the 9-digit fraction
+  // differs. The newer fraction must win even though it sits later in the
+  // list; a millisecond-precision comparison would tie and fall back to
+  // list order in the reference scan only.
+  const entries = [
+    makeEntry({ source_text: '亚毫秒句子', target_text: 'frac-1ns', updated_at: '2026-11-27T00:00:00.000000001Z' }),
+    makeEntry({ source_text: '亚毫秒句子', target_text: 'frac-2ns', updated_at: '2026-11-27T00:00:00.000000002Z' }),
+  ];
+  const index = buildTmLookupIndex(entries);
+  assert.deepEqual(kindsAndTargets(assertSameAsScan(index, entries, '亚毫秒句子', 'en')), [
+    ['exact', 'frac-2ns'],
+    ['exact', 'frac-1ns'],
+  ]);
 });
 
 test('indexed lookup matches scan on a deterministic 10000-entry sample', () => {

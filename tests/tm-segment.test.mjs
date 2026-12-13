@@ -5,8 +5,9 @@ import test from 'node:test';
 import {
   TM_MATCH_CONTEXT_EXACT,
   TM_MATCH_EXACT,
+  buildTmLookupIndex,
   confirmTranslationMemoryEntry,
-  matchTranslationMemory,
+  matchTmLookupIndex,
 } from '../lib/translation-memory.ts';
 import {
   applySegmentSuggestionResult,
@@ -104,7 +105,7 @@ test('prevSource/nextSource differentiate context_exact from plain exact in mult
   assert.equal(second.status, 'added');
 
   const activeAtSeg1 = resolveActiveSegment(source, '', { kind: 'offset', side: 'source', offset: segs[1].coreStart });
-  const hits1 = matchTranslationMemory(second.entries, activeAtSeg1.sourceText, 'en', {
+  const hits1 = matchTmLookupIndex(buildTmLookupIndex(second.entries), activeAtSeg1.sourceText, 'en', {
     prevSource: activeAtSeg1.prevSource,
     nextSource: activeAtSeg1.nextSource,
   });
@@ -114,7 +115,7 @@ test('prevSource/nextSource differentiate context_exact from plain exact in mult
   assert.equal(hits1[1].matchKind, TM_MATCH_EXACT);
 
   const activeAtSeg3 = resolveActiveSegment(source, '', { kind: 'offset', side: 'source', offset: segs[3].coreStart });
-  const hits3 = matchTranslationMemory(second.entries, activeAtSeg3.sourceText, 'en', {
+  const hits3 = matchTmLookupIndex(buildTmLookupIndex(second.entries), activeAtSeg3.sourceText, 'en', {
     prevSource: activeAtSeg3.prevSource,
     nextSource: activeAtSeg3.nextSource,
   });

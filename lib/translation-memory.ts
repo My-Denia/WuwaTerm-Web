@@ -854,9 +854,8 @@ export function buildTmLookupIndex(entries: readonly TmEntry[]): TmLookupIndex {
 }
 
 /**
- * Matches against a prebuilt `TmLookupIndex`. Returns exactly the hits
- * `matchTranslationMemory` returns for the indexed entries, in the same
- * order: `context_exact` > `exact` > `numeric_variant` > `normalized_exact`,
+ * Matches against a prebuilt `TmLookupIndex`, ranked by:
+ * `context_exact` > `exact` > `numeric_variant` > `normalized_exact`,
  * then `use_count` desc, then parsed `updated_at` instant desc, then list order.
  */
 export function matchTmLookupIndex(
@@ -887,41 +886,5 @@ export function matchTmLookupIndex(
   visit(index.byExactSource.get(`${prefix}${source}`));
   visit(index.byNormalizedSource.get(`${prefix}${query.norm}`));
   visit(index.byNumericMaskedSource.get(`${prefix}${query.masked}`));
-  return rankTmCandidates(candidates, query.limit);
-}
-
-/**
- * Matches confirmed TM entries against `source` in `direction`, ranked by:
- * `context_exact` > `exact` > `numeric_variant` > `normalized_exact`,
- * then `use_count` desc, then parsed `updated_at` instant desc.
- * For a batch of lookups over the same entries, build a `TmLookupIndex`
- * once and use `matchTmLookupIndex` instead.
- */
-export function matchTranslationMemory(
-  entries: readonly TmEntry[],
-  source: string,
-  direction: TmDirection,
-  options: TmMatchOptions = {},
-): TmMatch[] {
-  if (!entries.length || !source) return [];
-  const query = prepareTmLookup(source, options);
-  if (!query) return [];
-  const candidates: { match: TmMatch; order: number }[] = [];
-  for (let idx = 0; idx < entries.length; idx += 1) {
-    const entry = entries[idx]!;
-    if (entry.direction !== direction) continue;
-    const kind = classifyTmEntry(
-      entry,
-      normalizeSource(entry.source_text),
-      numericMask(entry.source_text),
-      source,
-      query,
-    );
-    if (kind === null) continue;
-    candidates.push({
-      match: buildMatch(entry, kind, query.currentTermsDbRevision, query.currentGameVersion),
-      order: idx,
-    });
-  }
   return rankTmCandidates(candidates, query.limit);
 }
