@@ -36,11 +36,11 @@ function corePython() {
     'python3',
   ].filter(Boolean);
   for (const candidate of candidates) {
-    const probe = spawnSync(candidate, ['-c', 'import fastapi, uvicorn, httpx, pytest'], { stdio: 'ignore' });
+    const probe = spawnSync(candidate, ['-c', 'import fastapi, uvicorn, httpx, pytest, _wuwaterm_text_kernel'], { stdio: 'ignore' });
     if (probe.status === 0) return candidate;
   }
   assert.fail(
-    'No Python has the pinned Core runtime dependencies (fastapi, uvicorn, httpx, pytest); set WUWATERM_CORE_PYTHON',
+    'No Python has the pinned Core runtime dependencies (fastapi, uvicorn, httpx, pytest, _wuwaterm_text_kernel); set WUWATERM_CORE_PYTHON',
   );
 }
 
