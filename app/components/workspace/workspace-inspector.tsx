@@ -185,6 +185,7 @@ export function WorkspaceInspector({
   const w = m.workspace;
   const sm = semanticMsg(lang);
   const { choices, semantic, phase } = snapshot;
+  const reviewActive = inspectorTab === 'review';
   const reasonText = (item: { reason: string; code?: string }) =>
     ((m.choiceReasons as Record<string, string>)[item.code ?? ''] ?? item.reason);
   const scrollTo = (selector: string) => document.querySelector(selector)?.scrollIntoView({ block: 'start' });
@@ -252,8 +253,8 @@ export function WorkspaceInspector({
         {semanticOn && layer2.covered > 0 && <span className="overview-note" data-covered={layer2.covered}>{fill(sm.layers.ovCovered, { n: layer2.covered })}</span>}
         <button type="button" className="secondary-button" data-layer="3" data-on={styleOn ? 'true' : 'false'} onClick={() => scrollTo('#layer3-title')}>{styleOn ? sm.layers.ovL3On : sm.layers.ovL3Off}</button>
       </div>}
-      <StructureLayer doc={doc} snapshot={snapshot} lang={lang} locate={onJumpTo} />
-      <TargetedReviewLayer doc={doc} snapshot={snapshot} lang={lang} pool={pool} locate={onJumpTo} />
+      <StructureLayer doc={doc} snapshot={snapshot} lang={lang} locate={onJumpTo} active={reviewActive} />
+      <TargetedReviewLayer doc={doc} snapshot={snapshot} lang={lang} pool={pool} locate={onJumpTo} active={reviewActive} />
       <SemanticWorkbench
         doc={doc}
         snapshot={snapshot}
@@ -264,6 +265,7 @@ export function WorkspaceInspector({
         termbaseEntries={tools.termbaseEntries}
         onPromoteToTermbase={onPromoteToTermbase}
         onActiveSemanticChange={onActiveSemanticChange}
+        active={reviewActive}
       />
       <StyleLayer lang={lang} on={styleOn} setOn={onStyleChange} />
     </div>

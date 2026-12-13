@@ -36,7 +36,6 @@ import {
   appendInvalidations,
   chars,
   detailOf,
-  documentSignature,
   emptyPromptReferencesData,
   failureFields,
   invalidationsOf,
@@ -602,7 +601,6 @@ export async function checkDocument(host: WorkbenchHost, withChoices = true, opt
   host.rt.docAbort = abort;
   const resolutions = withChoices ? ready : [];
   const submitted = draft;
-  const submittedSignature = documentSignature(submitted, resolutions);
   host.setState({ phase: 'loading', notice: null, inFlight: true });
 
   const body = {
@@ -646,7 +644,7 @@ export async function checkDocument(host: WorkbenchHost, withChoices = true, opt
       throw Object.assign(new Error(), { gahCode: 'responseBasisMismatch' });
     }
     if (host.rt.disposed || abort.signal.aborted || host.rt.docGeneration !== mine) return;
-    const snapshot: Snapshot = { ...submitted, report, trusted: true, signature: submittedSignature, resolutions };
+    const snapshot: Snapshot = { ...submitted, report, trusted: true, resolutions };
     host.setState({
       reports: [...host.getState().reports.slice(-1), snapshot],
       phase: 'success',

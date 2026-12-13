@@ -6,7 +6,7 @@ import {
   projectPromptReferences,
   validPromptReferences,
 } from './knowledge-query.js';
-import { workfileParts, type TargetedReviewState } from './long-review.ts';
+import { sameAlignments, segmentInputs, workfileParts, type TargetedReviewState } from './long-review.ts';
 import {
   MAX_V4_CHOICES,
   canonicalManuscript,
@@ -26,7 +26,7 @@ import { semanticWorkfileParts } from './workbench-persistence.ts';
 import type {
   Choice, DocumentCheckpoint, DocumentPhase, Draft, DraftEditSplices, ErrorState,
   LongCtx, LongState, NoticeState, Pair, PairView, PromptReferenceRecord, PromptReferencesData,
-  RunItem, RunKind, RunState, SemanticActionRecord, SemanticState, SessionBasis, Snapshot, Span,
+  Resolution, RunItem, RunKind, RunState, SemanticActionRecord, SemanticState, SessionBasis, Snapshot, Span,
   TmRunReceipt, TranslationRetrievalMode, Undo,
 } from './workbench-model.ts';
 
@@ -319,8 +319,94 @@ export const defaultClock: WorkbenchClock = {
   clearInterval: id => globalThis.clearInterval(id as ReturnType<typeof setInterval>),
 };
 
-export function documentSignature(draft: Draft, resolutions: object[]): string {
-  return JSON.stringify({ ...draft, resolutions });
+function sameResolutions(a: readonly Resolution[] | null, b: readonly Resolution[]): boolean {
+  if (a === b) return true;
+  if (a === null || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (x === y) continue;
+    if (!x || !y
+      || x.mention_id !== y.mention_id
+      || x.choice !== y.choice
+      || (x.candidate_id ?? undefined) !== (y.candidate_id ?? undefined)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Whether a stored report snapshot still matches the current draft and active resolutions by direct
+ * value comparison (no full-manuscript serialization or cache).
+ */
+export function snapshotMatchesDocument(
+  snapshot: Pick<Snapshot, 'source' | 'target' | 'direction' | 'alignments' | 'resolutions'> | null | undefined,
+  draft: Draft,
+  resolutions: readonly Resolution[],
+): boolean {
+  if (!snapshot) return false;
+  return snapshot.direction === draft.direction
+    && snapshot.source === draft.source
+    && snapshot.target === draft.target
+    && sameAlignments(snapshot.alignments, draft.alignments)
+    && sameResolutions(snapshot.resolutions, resolutions);
+}
+
+/**
+ * Verify a deferred segment view still binds to the exact live draft (and, when given, the exact live
+ * target segment record and choice identity), rejecting edits that shifted absolute offsets or swapped
+ * the target record while allowing unrelated edits to other segments' records.
+ */
+export function liveSegmentMatchesView(
+  live: Pick<WorkbenchSnapshot, 'draft' | 'semantic'>,
+  expected: {
+    draft: Draft;
+    index: number;
+    sCore?: string;
+    tCore?: string;
+    record?: LongState['records'][number];
+    choice?: { source_span: Span; choice: string; candidate_id?: string | null };
+  },
+): boolean {
+  if (live.draft !== expected.draft) return false;
+  if (expected.record !== undefined && live.semantic.long.records[expected.index] !== expected.record) return false;
+  const liveItem = segmentInputs(live.draft).items[expected.index];
+  if (!liveItem || liveItem.pair.index !== expected.index) return false;
+  if (expected.sCore !== undefined && liveItem.sourceCore !== expected.sCore) return false;
+  if (expected.tCore !== undefined && liveItem.targetCore !== expected.tCore) return false;
+  if (expected.choice !== undefined) {
+    const rec = live.semantic.long.records[expected.index];
+    if (!rec) return false;
+    const match = rec.choices.find(
+      c => c.source_span.start === expected.choice!.source_span.start
+        && c.source_span.end === expected.choice!.source_span.end
+        && c.source_span.text === expected.choice!.source_span.text,
+    );
+    if (!match
+      || match.choice !== expected.choice.choice
+      || (match.candidate?.candidate_id ?? null) !== (expected.choice.candidate_id ?? null)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Verify a deferred long-choice history position still refers to the same live history entry. */
+export function historyEntryMatchesLive(
+  liveHistory: readonly LongState['history'][number][],
+  position: number,
+  expectedEntry: LongState['history'][number],
+): boolean {
+  const current = liveHistory[position];
+  if (!current) return false;
+  if (current === expectedEntry) return true;
+  return current.source_hash === expectedEntry.source_hash
+    && current.source_span.start === expectedEntry.source_span.start
+    && current.source_span.end === expectedEntry.source_span.end
+    && current.source_span.text === expectedEntry.source_span.text
+    && current.choice === expectedEntry.choice
+    && (current.candidate?.candidate_id ?? null) === (expectedEntry.candidate?.candidate_id ?? null);
 }
 
 export function cleanSnapshot(snapshot: Snapshot) {

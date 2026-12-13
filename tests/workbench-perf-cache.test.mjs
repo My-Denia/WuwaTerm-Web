@@ -5,6 +5,11 @@ import { RuntimeStore } from '../lib/runtime-store.ts';
 import { CAPABILITY_DICTIONARY_IDENTITY } from '../lib/semantic-review.js';
 import { structurePlan, structureViews } from '../lib/structure-layer.ts';
 import { scalarOffset } from '../lib/workbench-model.ts';
+import {
+  historyEntryMatchesLive,
+  liveSegmentMatchesView,
+  snapshotMatchesDocument,
+} from '../lib/workbench-store.ts';
 import { proxyDictionaryRequest, proxyTermsRequest } from '../lib/wuwaterm-proxy.js';
 import { createPool, fixtureEnvironment } from './helpers/pool-fixture.mjs';
 
@@ -275,4 +280,162 @@ test('proxyTermsRequest never caches upstream errors or schema-mismatch response
   } finally {
     DB.close();
   }
+});
+
+test('snapshotMatchesDocument detects every draft and resolution change by direct comparison', () => {
+  const alignA = {
+    source: { start: scalarOffset(0), end: scalarOffset(4), text: '今汐巡查' },
+    target: { start: scalarOffset(0), end: scalarOffset(14), text: 'Jinhsi patrols' },
+  };
+  const alignB = {
+    source: { start: scalarOffset(4), end: scalarOffset(6), text: '声骸' },
+    target: null,
+  };
+  const baseDraft = {
+    source: '今汐巡查声骸',
+    target: 'Jinhsi patrols',
+    direction: 'en',
+    alignments: [alignA, alignB],
+  };
+  const baseRes = [{ mention_id: '0:2:今汐', choice: 'official_pair', candidate_id: 'c1' }];
+  const baseSnapshot = { ...baseDraft, resolutions: baseRes };
+
+  // Distinct objects and freshly materialized strings with identical content match.
+  const clonedDraft = {
+    source: ['今汐', '巡查', '声骸'].join(''),
+    target: ['Jinhsi', ' patrols'].join(''),
+    direction: 'en',
+    alignments: [
+      {
+        source: { start: scalarOffset(0), end: scalarOffset(4), text: ['今汐', '巡查'].join('') },
+        target: { start: scalarOffset(0), end: scalarOffset(14), text: ['Jinhsi', ' patrols'].join('') },
+      },
+      {
+        source: { start: scalarOffset(4), end: scalarOffset(6), text: '声骸' },
+        target: null,
+      },
+    ],
+  };
+  assert.equal(snapshotMatchesDocument(baseSnapshot, clonedDraft, [{ mention_id: '0:2:今汐', choice: 'official_pair', candidate_id: 'c1' }]), true);
+  assert.equal(snapshotMatchesDocument(null, baseDraft, baseRes), false);
+  assert.equal(snapshotMatchesDocument({ ...baseDraft, resolutions: null }, baseDraft, []), false);
+
+  // Every draft, alignment, and resolution mutation must invalidate the match.
+  assert.equal(snapshotMatchesDocument(baseSnapshot, { ...baseDraft, source: '今汐巡查声骸。' }, baseRes), false);
+  assert.equal(snapshotMatchesDocument(baseSnapshot, { ...baseDraft, target: 'Jinhsi patrols.' }, baseRes), false);
+  assert.equal(snapshotMatchesDocument(baseSnapshot, { ...baseDraft, direction: 'zh' }, baseRes), false);
+  assert.equal(snapshotMatchesDocument(baseSnapshot, { ...baseDraft, alignments: null }, baseRes), false);
+  assert.equal(snapshotMatchesDocument(baseSnapshot, { ...baseDraft, alignments: [] }, baseRes), false);
+  assert.equal(snapshotMatchesDocument({ ...baseDraft, alignments: null, resolutions: [] }, { ...baseDraft, alignments: [] }, []), false);
+  assert.equal(snapshotMatchesDocument(baseSnapshot, { ...baseDraft, alignments: [alignB, alignA] }, baseRes), false);
+  assert.equal(snapshotMatchesDocument(baseSnapshot, { ...baseDraft, alignments: [{ ...alignA, target: { ...alignA.target, end: scalarOffset(13) } }, alignB] }, baseRes), false);
+  assert.equal(snapshotMatchesDocument(baseSnapshot, { ...baseDraft, alignments: [alignA, { ...alignB, target: { start: scalarOffset(0), end: scalarOffset(0), text: '' } }] }, baseRes), false);
+  assert.equal(snapshotMatchesDocument(baseSnapshot, baseDraft, []), false);
+  assert.equal(snapshotMatchesDocument(baseSnapshot, baseDraft, [{ mention_id: '0:2:今汐', choice: 'not_a_term' }]), false);
+  assert.equal(snapshotMatchesDocument(baseSnapshot, baseDraft, [{ mention_id: '0:2:今汐', choice: 'official_pair', candidate_id: 'c2' }]), false);
+
+  // Exact UTF-16 equality distinguishes CRLF vs LF, trailing NUL, astral emoji, and lone surrogates.
+  assert.equal(snapshotMatchesDocument({ source: 'a\nb', target: '', direction: 'en', alignments: null, resolutions: [] }, { source: 'a\r\nb', target: '', direction: 'en', alignments: null }, []), false);
+  assert.equal(snapshotMatchesDocument({ source: 'abc', target: '', direction: 'en', alignments: null, resolutions: [] }, { source: 'abc\0', target: '', direction: 'en', alignments: null }, []), false);
+  assert.equal(snapshotMatchesDocument({ source: '\uD800', target: '', direction: 'en', alignments: null, resolutions: [] }, { source: '\uD801', target: '', direction: 'en', alignments: null }, []), false);
+  assert.equal(snapshotMatchesDocument({ source: '\uD800', target: '', direction: 'en', alignments: null, resolutions: [] }, { source: '\uFFFD', target: '', direction: 'en', alignments: null }, []), false);
+  assert.equal(snapshotMatchesDocument({ source: '😀', target: '', direction: 'en', alignments: null, resolutions: [] }, { source: '😁', target: '', direction: 'en', alignments: null }, []), false);
+
+  // 2,000-paragraph long manuscript: exact match on clones and immediate invalidation on a 1-char mid-edit.
+  const paragraphs = Array.from({ length: 2000 }, (_, i) => `第${i}段：今汐与声骸共同守望今州城。`);
+  const longSource = paragraphs.join('\n\n');
+  const longTarget = Array.from({ length: 2000 }, (_, i) => `Paragraph ${i}: Jinhsi and Echoes watch over Jinzhou.`).join('\n\n');
+  const longDraft = { source: longSource, target: longTarget, direction: 'en', alignments: null };
+  const longSnap = { ...longDraft, resolutions: [] };
+  assert.equal(snapshotMatchesDocument(longSnap, { ...longDraft, source: `${longSource}` }, []), true);
+  paragraphs[1000] = '第1000段：今汐与声骸共同守望今州城！';
+  assert.equal(snapshotMatchesDocument(longSnap, { ...longDraft, source: paragraphs.join('\n\n') }, []), false);
+});
+
+test('deferred-view live identity guards reject stale drafts, shifted absolute offsets, and stale history/choice actions', () => {
+  const segA = { s: '甲'.repeat(1100), t: 'a'.repeat(1100) };
+  const segB = { s: `声骸 声骸 ${'乙'.repeat(900)}`, t: `Echo Echo ${'b'.repeat(900)}` };
+  const beforeDraft = {
+    source: `${segA.s}\n\n${segB.s}`,
+    target: `${segA.t}\n\n${segB.t}`,
+    direction: 'en',
+    alignments: null,
+  };
+  const choiceOnSegA = {
+    source_span: { start: scalarOffset(0), end: scalarOffset(2), text: '甲甲' },
+    choice: 'not_a_term',
+    candidate: null,
+  };
+  const choiceOnSegB = {
+    source_span: { start: scalarOffset(3), end: scalarOffset(5), text: '声骸' },
+    choice: 'official_pair',
+    candidate: { candidate_id: 'c2', zh: '声骸', en: 'Echo', category: 'term' },
+  };
+  const segARecord = { choices: [choiceOnSegA] };
+  const segBRecord = { choices: [choiceOnSegB] };
+  const records = [segARecord, segBRecord];
+  const liveBefore = { draft: beforeDraft, semantic: { long: { records } } };
+  // Second `Echo` in paragraph 2 starts at absolute target offset 1107 (`1100 + 2 + 5`).
+  assert.equal(beforeDraft.target.indexOf('Echo', 1105), 1107);
+  assert.equal(liveSegmentMatchesView(liveBefore, {
+    draft: beforeDraft,
+    index: 1,
+    sCore: segB.s,
+    tCore: segB.t,
+    record: segBRecord,
+    choice: { source_span: choiceOnSegB.source_span, choice: 'official_pair', candidate_id: 'c2' },
+  }), true);
+
+  // Removing a choice on segment 0 allocates a new `long.records` array while keeping segment 1's record
+  // and the draft untouched: an open revision or action targeting segment 1 must still be allowed.
+  const otherSegmentUpdatedRecords = [{ choices: [] }, segBRecord];
+  assert.equal(liveSegmentMatchesView({ draft: beforeDraft, semantic: { long: { records: otherSegmentUpdatedRecords } } }, {
+    draft: beforeDraft,
+    index: 1,
+    sCore: segB.s,
+    tCore: segB.t,
+    record: segBRecord,
+    choice: { source_span: choiceOnSegB.source_span, choice: 'official_pair', candidate_id: 'c2' },
+  }), true);
+
+  // Inserting 5 characters into paragraph 1 leaves segment 1's index and core texts unchanged,
+  // but shifts the second `Echo` from absolute offset 1107 to 1112: stale draft reference must be rejected.
+  const shiftedOffsetDraft = {
+    source: `${segA.s}\n\n${segB.s}`,
+    target: `${segA.t}12345\n\n${segB.t}`,
+    direction: 'en',
+    alignments: null,
+  };
+  assert.equal(shiftedOffsetDraft.target.indexOf('Echo', 1110), 1112);
+  assert.equal(liveSegmentMatchesView({ draft: shiftedOffsetDraft, semantic: { long: { records } } }, {
+    draft: beforeDraft,
+    index: 1,
+    sCore: segB.s,
+    tCore: segB.t,
+    record: segBRecord,
+  }), false);
+
+  // Replacing the target segment's own record (even with the same Draft reference) must reject stale actions.
+  const targetRecordReplaced = [segARecord, { choices: [] }];
+  assert.equal(liveSegmentMatchesView({ draft: beforeDraft, semantic: { long: { records: targetRecordReplaced } } }, {
+    draft: beforeDraft,
+    index: 1,
+    sCore: segB.s,
+    tCore: segB.t,
+    record: segBRecord,
+  }), false);
+  assert.equal(liveSegmentMatchesView({ draft: beforeDraft, semantic: { long: { records: targetRecordReplaced } } }, {
+    draft: beforeDraft,
+    index: 1,
+    choice: { source_span: choiceOnSegB.source_span, choice: 'official_pair', candidate_id: 'c2' },
+  }), false);
+
+  // History [A, B, C]: removing A shifts B to position 0, so a stale position-0 action for A must be rejected.
+  const entryA = { source_hash: 'h-a', source_span: { start: scalarOffset(0), end: scalarOffset(2), text: '今汐' }, choice: 'not_a_term', candidate: null };
+  const entryB = { source_hash: 'h-b', source_span: { start: scalarOffset(0), end: scalarOffset(2), text: '声骸' }, choice: 'official_pair', candidate: { candidate_id: 'c2', zh: '声骸', en: 'Echo', category: 'term' } };
+  const entryC = { source_hash: 'h-c', source_span: { start: scalarOffset(0), end: scalarOffset(2), text: '今州' }, choice: 'not_a_term', candidate: null };
+  assert.equal(historyEntryMatchesLive([entryA, entryB, entryC], 0, entryA), true);
+  assert.equal(historyEntryMatchesLive([entryB, entryC], 0, entryA), false);
+  assert.equal(historyEntryMatchesLive([entryB, entryC], 0, { ...entryB, source_span: { ...entryB.source_span } }), true);
+  assert.equal(historyEntryMatchesLive([entryB, entryC], 5, entryB), false);
 });
