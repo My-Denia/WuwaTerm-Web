@@ -3,9 +3,40 @@
 // Zero React or DOM dependencies so unit tests and workers can share it.
 import { scalarOffset, type ScalarOffset, type Span, type Utf16Offset } from './workbench-model.ts';
 
-/** Count Unicode scalars in `text.slice(0, end)` without allocating an array; identical to `Array.from(text.slice(0, end)).length` including lone surrogates. */
+const BMP_CACHE_LIMIT = 4;
+const bmpCache = new Map<string, boolean>();
+
+/**
+ * Whether `text` holds no surrogate pair (pure BMP; lone surrogates are BMP scalars), cached by the text itself in a bounded
+ * LRU. Texts are immutable, so a hit is exact; a miss costs one scan and the entry evicts the oldest beyond the limit.
+ */
+export function isBmpText(text: string): boolean {
+  const cached = bmpCache.get(text);
+  if (cached !== undefined) {
+    bmpCache.delete(text);
+    bmpCache.set(text, cached);
+    return cached;
+  }
+  let bmp = true;
+  for (let i = 0; i < text.length - 1; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      const low = text.charCodeAt(i + 1);
+      if (low >= 0xDC00 && low <= 0xDFFF) { bmp = false; break; }
+    }
+  }
+  if (bmpCache.size >= BMP_CACHE_LIMIT) {
+    const oldest = bmpCache.keys().next().value;
+    if (oldest !== undefined) bmpCache.delete(oldest);
+  }
+  bmpCache.set(text, bmp);
+  return bmp;
+}
+
+/** Count Unicode scalars in `text.slice(0, end)` without allocating an array; identical to `Array.from(text.slice(0, end)).length` including lone surrogates. Pure-BMP texts answer in O(1) (scalar count = UTF-16 length); anything else is counted exactly. */
 export function scalarLength(text: string, end = text.length): number {
   const limit = Math.max(0, Math.min(text.length, end));
+  if (isBmpText(text)) return limit;
   let n = limit;
   for (let i = 0; i < limit - 1; i += 1) {
     const high = text.charCodeAt(i);
@@ -54,6 +85,7 @@ export function rawOffset(rawText: string, domPos: number): number | null {
 /** Map a raw Unicode scalar offset to a raw UTF-16 offset without allocating a scalar array. */
 export function scalarToRawUtf16(rawText: string, scalar: number): number | null {
   if (!Number.isInteger(scalar) || scalar < 0) return null;
+  if (isBmpText(rawText)) return scalar <= rawText.length ? scalar : null;
   let raw = 0;
   let count = 0;
   while (count < scalar) {
