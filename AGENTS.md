@@ -29,13 +29,28 @@ full validation push the branch and open a pull request (a draft is enough): `We
 on pushes to `main`, and a push to another branch alone starts nothing. Wait for
 the checks to finish before reporting the work done.
 
-The `Web CI` workflow gates `web` across `checks` and sharded `browser` jobs,
-with Node 24 and npm 11.6.2: `checks` runs `npm ci --no-audit`, `npm test`,
-`npm run typecheck`, `npm run lint`, `npm run build`,
-`npm run verify:no-client-secret`, `npm run test:built`, `npm run build:selfhost`,
-`node tests/helpers/private-standalone-smoke.mjs /private`, followed by
-`typecheck` and `build` again; `browser` runs `WUWATERM_BROWSER_BUILT=1`
-`npx playwright test --shard=i/3` after `npm run build`.
+The `Web CI` workflow gates `web` across the routed jobs (`changes`,
+`build-public`, `checks`, `selfhost`, sharded `browser`, `contract`),
+with Node 24 and npm 11.6.2. Routing, by changed path with fail-wide
+defaults, is in `.github/scripts/classify-ci-changes.mjs`: docs-only
+pull requests run none of the build jobs; app (`app/**`), `lib/**`,
+`public/**` and test changes run the single public build plus `checks`
+and `browser`, and also `selfhost` because both builds compile that
+surface (pure `contracts/**`, `tests/contracts/**`, `tests/built/**`
+and `tests/browser/**` changes skip `selfhost`); `lib/**` including
+`lib/runtime/**`, `tests/helpers/**`, `tests/fixtures/**` and
+`tests/legacy/**` also run `contract` because the cross-repository
+contract job imports and executes them, as do contract data, API/BFF
+and dependency changes. Pushes to `main`
+and manual runs always take the full set. `build-public` runs
+`npm run build` once, verifies the client bundle, checks public/self-host
+output isolation (`scripts/check-ci-artifact-isolation.mjs`) and uploads
+`dist/`; `checks` and every `browser` shard download that artifact
+instead of rebuilding. `selfhost` runs in a clean job with no public
+artifact: `build:selfhost`, the isolation check,
+`node tests/helpers/private-standalone-smoke.mjs /private`, then the
+root `typecheck` regression gate. `browser` runs `WUWATERM_BROWSER_BUILT=1`
+`npx playwright test --shard=i/3` against the downloaded artifact.
 Registry advisory checks (`npm audit --json`) run in the scheduled, manual, and
 Dependabot `audit` CI job; the `Dependency audit` workflow gates the production
 tree on pull requests that change a dependency file.

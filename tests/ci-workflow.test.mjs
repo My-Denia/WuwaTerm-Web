@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -53,7 +54,7 @@ test('Web CI aggregator job web gates all parallel web sub-jobs', () => {
   assert.ok(jobs.web, 'aggregator web job must exist');
   assert.match(jobs.web, /^\s+if:\s*\$\{\{\s*!cancelled\(\)\s*&&\s*github\.event_name != 'schedule'\s*\}\}/m);
 
-  const expectedSubJobs = Object.keys(jobs).filter(name => !['web', 'contract', 'audit'].includes(name));
+  const expectedSubJobs = Object.keys(jobs).filter(name => !['web', 'audit'].includes(name));
   assert.ok(expectedSubJobs.length > 0, 'expected at least one web sub-job');
 
   const needsMatch = /^\s+needs:\s*\[([^\]]+)\]/m.exec(jobs.web);
@@ -68,4 +69,56 @@ test('Web CI aggregator job web gates all parallel web sub-jobs', () => {
       `web gate must inspect needs.${subJob}.result`,
     );
   }
+});
+
+test('Web CI builds the public artifact once and shares it with checks and browser shards', () => {
+  const jobs = parseJobs(ciSource);
+  assert.ok(jobs['build-public'], 'build-public job must exist');
+  const publicBuilds = ciSource.match(/^\s+- run: npm run build$/gm) ?? [];
+  assert.equal(publicBuilds.length, 1, 'the public build must run exactly once across the workflow');
+
+  const uploadMatch = /uses: actions\/upload-artifact[^\n]*\n[^\n]*\n\s+name:\s*(\S+)/.exec(jobs['build-public']);
+  assert.ok(uploadMatch, 'build-public must upload the public artifact');
+  const artifactName = uploadMatch[1];
+  for (const consumer of ['checks', 'browser']) {
+    assert.ok(jobs[consumer], `${consumer} job must exist`);
+    assert.match(jobs[consumer], new RegExp(`name:\\s*${artifactName}`), `${consumer} must download the shared public artifact`);
+    assert.doesNotMatch(jobs[consumer], /npm run build(?::|\s|$)/, `${consumer} must not rebuild the public artifact`);
+  }
+  assert.doesNotMatch(jobs.checks, /build:selfhost/, 'checks must not run the self-host build');
+  assert.ok(jobs.selfhost, 'selfhost job must exist');
+  assert.match(jobs.selfhost, /npm run build:selfhost/, 'selfhost job must run the self-host build');
+});
+
+test('Web CI path classifier routes docs, app, contract, self-host and unknown changes fail-wide', () => {
+  const classifierPath = fileURLToPath(new URL('../.github/scripts/classify-ci-changes.mjs', import.meta.url));
+  const classify = (paths) => {
+    const result = spawnSync(process.execPath, [classifierPath], { input: paths.join('\n') + '\n', encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return Object.fromEntries(result.stdout.split(/\r?\n/).filter(Boolean).map(line => {
+      const [name, value] = line.split('=');
+      return [name, value === 'true'];
+    }));
+  };
+  assert.deepEqual(classify(['README.md', 'docs/self-hosting.md']), {
+    public: false, checks: false, browser: false, selfhost: false, contract: false,
+  });
+  assert.deepEqual(classify(['app/page.tsx']), {
+    public: true, checks: true, browser: true, selfhost: true, contract: false,
+  });
+  assert.deepEqual(classify(['lib/wuwaterm-proxy.js']), {
+    public: true, checks: true, browser: true, selfhost: true, contract: true,
+  });
+  assert.deepEqual(classify([]), {
+    public: true, checks: true, browser: true, selfhost: true, contract: true,
+  });
+  assert.deepEqual(classify(['contracts/backend-ref.txt']), {
+    public: true, checks: true, browser: false, selfhost: false, contract: true,
+  });
+  assert.deepEqual(classify(['scripts/package-selfhost.mjs']), {
+    public: true, checks: true, browser: false, selfhost: true, contract: false,
+  });
+  assert.deepEqual(classify(['some-unrecognised/path.txt']), {
+    public: true, checks: true, browser: true, selfhost: true, contract: true,
+  });
 });
