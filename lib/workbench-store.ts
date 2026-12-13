@@ -355,7 +355,8 @@ export function snapshotMatchesDocument(
 
 /**
  * Verify a deferred segment view still binds to the exact live draft (and, when given, the exact live
- * long-record list and choice identity), rejecting edits that shifted absolute offsets or swapped records.
+ * target segment record and choice identity), rejecting edits that shifted absolute offsets or swapped
+ * the target record while allowing unrelated edits to other segments' records.
  */
 export function liveSegmentMatchesView(
   live: Pick<WorkbenchSnapshot, 'draft' | 'semantic'>,
@@ -364,12 +365,12 @@ export function liveSegmentMatchesView(
     index: number;
     sCore?: string;
     tCore?: string;
-    longRecords?: LongState['records'];
+    record?: LongState['records'][number];
     choice?: { source_span: Span; choice: string; candidate_id?: string | null };
   },
 ): boolean {
   if (live.draft !== expected.draft) return false;
-  if (expected.longRecords !== undefined && live.semantic.long.records !== expected.longRecords) return false;
+  if (expected.record !== undefined && live.semantic.long.records[expected.index] !== expected.record) return false;
   const liveItem = segmentInputs(live.draft).items[expected.index];
   if (!liveItem || liveItem.pair.index !== expected.index) return false;
   if (expected.sCore !== undefined && liveItem.sourceCore !== expected.sCore) return false;

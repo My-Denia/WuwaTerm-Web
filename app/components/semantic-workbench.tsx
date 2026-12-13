@@ -161,7 +161,7 @@ export function SemanticWorkbench(props: Props) {
   const [openGroups, setOpenGroups] = useState<ReadonlySet<string>>(() => new Set());
   const setGroupFilter = (id: GroupFilter) => { setGroupFilterState(id); setOpenGroups(new Set()); };
   const toggleGroup = (key: string) => setOpenGroups(prev => { const next = new Set(prev); if (!next.delete(key)) next.add(key); return next; });
-  const [revising, setRevising] = useState<{ key: string; index: number; base: string; text: string; draft: Draft; longRecords: LongState['records'] } | null>(null);
+  const [revising, setRevising] = useState<{ key: string; index: number; base: string; text: string; draft: Draft; record: LongState['records'][number] | undefined; stale?: boolean } | null>(null);
   const [lowOpen, setLowOpen] = useState(false);
   const splitRef = useRef<HTMLDivElement | null>(null);
   const activeMark = useRef<HTMLElement | null>(null);
@@ -399,7 +399,7 @@ export function SemanticWorkbench(props: Props) {
       index: expectedView.pair.index,
       sCore: expectedView.sCore,
       tCore: expectedView.tCore,
-      longRecords: deferredSemantic.long.records,
+      record: deferredSemantic.long.records[expectedView.pair.index],
     })) {
       return;
     }
@@ -627,7 +627,7 @@ export function SemanticWorkbench(props: Props) {
       index: expectedView.pair.index,
       sCore: expectedView.sCore,
       tCore: expectedView.tCore,
-      longRecords: deferredSemantic.long.records,
+      record: deferredSemantic.long.records[expectedView.pair.index],
       ...(expectedChoice ? { choice: expectedChoice } : {}),
     })) return;
     doc.applyTermOccurrenceAction(action);
@@ -639,18 +639,21 @@ export function SemanticWorkbench(props: Props) {
       index: expectedView.pair.index,
       sCore: expectedView.sCore,
       tCore: expectedView.tCore,
-      longRecords: deferredSemantic.long.records,
+      record: deferredSemantic.long.records[expectedView.pair.index],
     })) return;
     const base = doc.segmentTargetCore(occ.segmentIndex);
-    if (base !== null) setRevising({ key: occ.key, index: occ.segmentIndex, base, text: base, draft: live.draft, longRecords: live.semantic.long.records });
+    if (base !== null) setRevising({ key: occ.key, index: occ.segmentIndex, base, text: base, draft: live.draft, record: live.semantic.long.records[occ.segmentIndex] });
   }
   function applyRevise() {
     if (!revising) return;
     if (!liveSegmentMatchesView(doc.getSnapshot(), {
       draft: revising.draft,
       index: revising.index,
-      longRecords: revising.longRecords,
-    })) return;
+      record: revising.record,
+    })) {
+      setRevising(prev => (prev ? { ...prev, stale: true } : null));
+      return;
+    }
     const outcome = doc.reviseSegmentText(revising.index, revising.base, revising.text);
     if (outcome.applied) setRevising(null);
   }
@@ -672,6 +675,11 @@ export function SemanticWorkbench(props: Props) {
     const live = occ.docTarget !== null && targetSpanMatches(occ.docTarget);
     const at = { index: occ.segmentIndex, start: finding.source_span.start, end: finding.source_span.end };
     const editing = revising?.key === occ.key ? revising : null;
+    const reviseStale = editing !== null && (
+      editing.stale === true
+      || draft !== editing.draft
+      || (editing.record !== undefined && semantic.long.records[editing.index] !== editing.record)
+    );
     const stateText = { saved: s.segTermSaved, current: s.segTermChecked, stale: s.segTermStale }[occ.freshness];
     return <article className="term-result long-term" key={occ.key} data-segment={occ.segmentIndex} data-mention-id={finding.id} data-term-state={occ.freshness} data-verdict={occ.verdict} data-attention={occ.attention}>
       <p className="result-summary"><span className={`verdict-badge verdict-${occ.verdict}`}>{(m.review.verdicts as Record<string, string>)[occ.verdict]}</span> · {fill(s.segmentLabel, { n: occ.segmentNumber })} · {finding.source_span.text}{occ.freshness !== 'current' ? ` · ${stateText}` : ''}{finding.candidates_truncated ? m.review.truncatedMark : ''}</p>
@@ -710,6 +718,7 @@ export function SemanticWorkbench(props: Props) {
       {editing && <div className="term-revise" role="group" aria-label={fill(s.reviseTitle, { n: occ.segmentNumber })}>
         <h5>{fill(s.reviseTitle, { n: occ.segmentNumber })}</h5>
         <p className="track-note">{s.reviseHint}</p>
+        {reviseStale && <p className="review-stale" role="status">{s.notices.longReviseInvalid}</p>}
         <label htmlFor={`revise-${occ.key}`}>{fill(s.reviseLabel, { n: occ.segmentNumber })}</label>
         <textarea id={`revise-${occ.key}`} rows={Math.min(14, Math.max(4, Math.ceil(scalarLength(editing.text) / 60)))} value={editing.text} onChange={e => setRevising({ ...editing, text: e.target.value })} />
         <div className="actions">

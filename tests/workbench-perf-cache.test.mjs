@@ -361,12 +361,19 @@ test('deferred-view live identity guards reject stale drafts, shifted absolute o
     direction: 'en',
     alignments: null,
   };
+  const choiceOnSegA = {
+    source_span: { start: scalarOffset(0), end: scalarOffset(2), text: '甲甲' },
+    choice: 'not_a_term',
+    candidate: null,
+  };
   const choiceOnSegB = {
     source_span: { start: scalarOffset(3), end: scalarOffset(5), text: '声骸' },
     choice: 'official_pair',
     candidate: { candidate_id: 'c2', zh: '声骸', en: 'Echo', category: 'term' },
   };
-  const records = [{ choices: [] }, { choices: [choiceOnSegB] }];
+  const segARecord = { choices: [choiceOnSegA] };
+  const segBRecord = { choices: [choiceOnSegB] };
+  const records = [segARecord, segBRecord];
   const liveBefore = { draft: beforeDraft, semantic: { long: { records } } };
   // Second `Echo` in paragraph 2 starts at absolute target offset 1107 (`1100 + 2 + 5`).
   assert.equal(beforeDraft.target.indexOf('Echo', 1105), 1107);
@@ -375,7 +382,19 @@ test('deferred-view live identity guards reject stale drafts, shifted absolute o
     index: 1,
     sCore: segB.s,
     tCore: segB.t,
-    longRecords: records,
+    record: segBRecord,
+    choice: { source_span: choiceOnSegB.source_span, choice: 'official_pair', candidate_id: 'c2' },
+  }), true);
+
+  // Removing a choice on segment 0 allocates a new `long.records` array while keeping segment 1's record
+  // and the draft untouched: an open revision or action targeting segment 1 must still be allowed.
+  const otherSegmentUpdatedRecords = [{ choices: [] }, segBRecord];
+  assert.equal(liveSegmentMatchesView({ draft: beforeDraft, semantic: { long: { records: otherSegmentUpdatedRecords } } }, {
+    draft: beforeDraft,
+    index: 1,
+    sCore: segB.s,
+    tCore: segB.t,
+    record: segBRecord,
     choice: { source_span: choiceOnSegB.source_span, choice: 'official_pair', candidate_id: 'c2' },
   }), true);
 
@@ -393,19 +412,19 @@ test('deferred-view live identity guards reject stale drafts, shifted absolute o
     index: 1,
     sCore: segB.s,
     tCore: segB.t,
-    longRecords: records,
+    record: segBRecord,
   }), false);
 
-  // Replacing long.records (even with the same Draft reference) must reject stale term/choice actions.
-  const replacedRecords = [{ choices: [] }, { choices: [] }];
-  assert.equal(liveSegmentMatchesView({ draft: beforeDraft, semantic: { long: { records: replacedRecords } } }, {
+  // Replacing the target segment's own record (even with the same Draft reference) must reject stale actions.
+  const targetRecordReplaced = [segARecord, { choices: [] }];
+  assert.equal(liveSegmentMatchesView({ draft: beforeDraft, semantic: { long: { records: targetRecordReplaced } } }, {
     draft: beforeDraft,
     index: 1,
     sCore: segB.s,
     tCore: segB.t,
-    longRecords: records,
+    record: segBRecord,
   }), false);
-  assert.equal(liveSegmentMatchesView({ draft: beforeDraft, semantic: { long: { records: replacedRecords } } }, {
+  assert.equal(liveSegmentMatchesView({ draft: beforeDraft, semantic: { long: { records: targetRecordReplaced } } }, {
     draft: beforeDraft,
     index: 1,
     choice: { source_span: choiceOnSegB.source_span, choice: 'official_pair', candidate_id: 'c2' },
