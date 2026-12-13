@@ -553,11 +553,11 @@ reliability or public uptime. Browser acceptance and live probes are separate
 evidence and must be labelled with their observation time.
 
 Any later change to the public slug, platform access control, D1/environment,
-saved version or translation switch still requires reading the exact current
-object and retaining rollback/readback evidence; credential changes, deleting
-production data and billing or quota boundaries remain the owner's decision.
-Turning off translation preserves the independent lookup pool; never clear live
-counters as a recovery shortcut.
+saved version, translation switch or deployment still requires reading the
+exact current object and retaining rollback/readback evidence; credentials,
+deleting production data and spending remain the owner's decision. Turning off
+translation preserves the independent lookup pool; never clear live counters
+as a recovery shortcut.
 
 Historical owner-only, M0, runner-blocked and private-acceptance records remain
 historical evidence. The current public beta does not rewrite them into success
