@@ -82,13 +82,17 @@ test('extractEstablishedRenderings extracts verified prompt_references (includin
     { direction: 'en' },
   );
 
+  // `“鸣式”` / `"Threnodian"` no longer harvests: a single-word ordinary quote
+  // is dialogue, never an established name (Core `established-renderings-v1`
+  // cases `single_word_ordinary_quote_rejected` / `standalone_dialogue_quote_rejected`).
+  // The freed cap slot lets segment 1's reversed-order `瑝珑 -> Huanglong` resolve here too.
   assert.deepEqual(extracted, [
     { source: '心', target: 'Hsin' },
     { source: '秧秧', target: 'Yangyang' },
     { source: '黑海岸', target: 'Black Shores' },
-    { source: '鸣式', target: 'Threnodian' },
     { source: '乘霄山', target: 'Mt. Firmament' },
     { source: 'Black Shores Archive', target: 'Black Shores Archive' },
+    { source: '瑝珑', target: 'Huanglong' },
   ]);
 
   // Verify reversed-order quote elimination resolves 瑝珑 -> Huanglong unambiguously when within cap.
