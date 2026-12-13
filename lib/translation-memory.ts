@@ -1113,31 +1113,36 @@ export function selectTmFewShotReferences(
       }
     }
     if (hitCounts.size > 0) {
-      // Collect non-stale similar candidates and keep Top-32 by posting overlap before exact Jaccard ranking.
-      const pool: { idx: number; hits: number; record: TmSimilarIndexEntry; verifiedFresh: boolean }[] = [];
+      // Score every non-stale hit by Jaccard directly using the inverted-index overlap count and stored set size
+      // before taking Top-32, so long entries with a shared prefix cannot evict concise near-matches.
+      const pool: { idx: number; score: number; record: TmSimilarIndexEntry; verifiedFresh: boolean }[] = [];
       for (const [idx, hits] of hitCounts) {
         const record = bucket.entries[idx]!;
         const fresh = isEligibleFresh(record.entry);
         if (!fresh.ok) continue;
-        pool.push({ idx, hits, record, verifiedFresh: fresh.verifiedFresh });
+        const union = queryGrams.length + record.grams.size - hits;
+        const score = union > 0 ? hits / union : 0;
+        if (!skippedStopGram && score < minScore) continue;
+        pool.push({ idx, score, record, verifiedFresh: fresh.verifiedFresh });
       }
       pool.sort((a, b) =>
-        b.hits - a.hits
+        b.score - a.score
         || Number(b.verifiedFresh) - Number(a.verifiedFresh)
         || b.record.entry.use_count - a.record.entry.use_count
+        || compareInstants(b.record.entry.updated_at, a.record.entry.updated_at)
         || a.record.order - b.record.order);
       const topPool = pool.length > TM_SIMILAR_CANDIDATE_LIMIT ? pool.slice(0, TM_SIMILAR_CANDIDATE_LIMIT) : pool;
       for (const item of topPool) {
-        let intersection = item.hits;
+        let jaccard = item.score;
         if (skippedStopGram) {
-          intersection = 0;
+          let intersection = 0;
           for (let i = 0; i < queryGrams.length; i += 1) {
             if (item.record.grams.has(queryGrams[i]!)) intersection += 1;
           }
+          const union = queryGrams.length + item.record.grams.size - intersection;
+          jaccard = union > 0 ? intersection / union : 0;
+          if (jaccard < minScore) continue;
         }
-        const union = queryGrams.length + item.record.grams.size - intersection;
-        const jaccard = union > 0 ? intersection / union : 0;
-        if (jaccard < minScore) continue;
         candidates.set(item.idx, {
           record: item.record,
           matchKind: 'similar',

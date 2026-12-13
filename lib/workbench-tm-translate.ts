@@ -380,13 +380,15 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
             direction: plan.direction,
             docSegments: segEntries.map(entry => entry.sourceCore),
             currentSegmentIndex: pairView.pair.index,
-            establishedRenderings: collectEstablishedRenderings(
-              host,
-              pairDraft,
-              state.semantic,
-              pairView.pair.index,
-              pairView.pair.source.core_start,
-            ),
+            establishedRenderings: state.usePrecedents
+              ? collectEstablishedRenderings(
+                  host,
+                  pairDraft,
+                  state.semantic,
+                  pairView.pair.index,
+                  pairView.pair.source.core_start,
+                )
+              : [],
             planBasis: plan.tmBasis,
           })
         : {};
@@ -1131,13 +1133,15 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
         direction: d.direction,
         docSegments: segEntries.map(entry => entry.sourceCore),
         currentSegmentIndex: view.pair.index,
-        establishedRenderings: collectEstablishedRenderings(
-          host,
-          d,
-          state.semantic,
-          view.pair.index,
-          view.pair.source.core_start,
-        ),
+        establishedRenderings: state.usePrecedents
+          ? collectEstablishedRenderings(
+              host,
+              d,
+              state.semantic,
+              view.pair.index,
+              view.pair.source.core_start,
+            )
+          : [],
       })
     : {};
   const context = contextOn

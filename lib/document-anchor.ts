@@ -165,7 +165,7 @@ export function extractDocumentAnchor(
     const entity = clipScalars(cleanText(item), USER_MEMORY_CONTEXT_LIMITS.documentAnchorEntity).trim();
     if (!entity || activeEntities.includes(entity)) continue;
     const len = scalarCount(entity);
-    if (used + len > USER_MEMORY_CONTEXT_LIMITS.documentAnchorTotal) break;
+    if (used + len > USER_MEMORY_CONTEXT_LIMITS.documentAnchorBase) break;
     activeEntities.push(entity);
     used += len;
   }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { parseSemanticReviewRequest, proxySemanticReviewRequest } from '../../lib/wuwaterm-proxy.js';
@@ -85,7 +85,7 @@ test('the fixtures include the 56,651-byte max response and the byte-limit respo
   assert.ok(bytes('max-response.json').length > 56_000);
 });
 
-test('Web wire key sets equal Core OpenAPI schemas', { skip: !existsSync(join(root, 'docs/api/openapi.json')) && 'no OpenAPI snapshot in the pinned backend' }, () => {
+test('Web wire key sets equal Core OpenAPI schemas', () => {
   const schemas = JSON.parse(readFileSync(join(root, 'docs/api/openapi.json'), 'utf8')).components.schemas;
   const capabilitiesEnum = schemas.CapabilitiesResponseBody?.properties?.capabilities?.items?.enum ?? [];
   const hasUserMemoryContext = Array.isArray(capabilitiesEnum) && capabilitiesEnum.includes(CAPABILITY_USER_MEMORY_CONTEXT);

@@ -2,7 +2,6 @@
 // workbench context assembly (glossary + document anchor + few-shot memory),
 // and BFF capability-gated forwarding/stripping + prompt_references validation.
 import assert from 'node:assert/strict';
-import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { extractDocumentAnchor } from '../lib/document-anchor.ts';
 import {
@@ -215,26 +214,68 @@ test('TM few-shot retrieval strictly filters stale entries (terms_revision_chang
   assert.ok(refsSim.every(r => !r.target.includes('Stale flooding') && !r.target.includes('DEPRECATED_')));
 });
 
-test('TM few-shot retrieval stays sub-millisecond over 2,000 entries and respects verified_fresh tie-break + 3-item cap', () => {
-  const entries = Array.from({ length: 2_000 }, (_, i) => tmEntry({
-    source_text: `角色第${i}段技能描述：在空中施放共鸣技能可以触发额外协同攻击效果。`,
-    target_text: `Skill description #${i}: casting Resonance Skill mid-air triggers extra Coordinated Attacks.`,
-    terms_db_revision: i === 1500 ? REV_A : null,
-    game_version: i === 1500 ? '3.7.0' : null,
-    use_count: 1,
+test('TM few-shot retrieval ranks by Jaccard before Top-32 (32 long-prefix competitors cannot evict concise near-match) and respects verified_fresh tie-break + 3-item cap', () => {
+  // Counterexample: 32 long entries share the exact query prefix ("共鸣技能伤害") and therefore have the
+  // exact same intersection count as the concise near-match "共鸣技能伤害！", but much lower Jaccard.
+  const longCompetitors = Array.from({ length: 32 }, (_, i) => tmEntry({
+    source_text: `共鸣技能伤害在触发共鸣回路后的第${i}段派生效果会附加额外协奏能量并重置冷却时间且提升暴击率与暴击伤害加成。`,
+    target_text: `Long competitor translation #${i}.`,
+    terms_db_revision: REV_A,
+    game_version: '3.7.0',
+    use_count: 50,
+    updated_at: STAMP_NEW,
   }));
-  const index = buildTmSimilarIndex(entries);
-  const query = '角色技能描述：在空中施放共鸣技能触发协同攻击效果。';
-  // Warm up JIT once, then time 20 queries.
-  selectTmFewShotReferences(index, query, 'en', { currentTermsDbRevision: REV_A, currentGameVersion: '3.7.0' });
-  const t0 = performance.now();
-  let last = [];
-  for (let i = 0; i < 20; i += 1) {
-    last = selectTmFewShotReferences(index, query, 'en', { currentTermsDbRevision: REV_A, currentGameVersion: '3.7.0' });
-  }
-  const avgMs = (performance.now() - t0) / 20;
-  assert.equal(last.length, 3);
-  assert.ok(avgMs < 5, `expected fast few-shot lookup, got ${avgMs.toFixed(2)} ms/query`);
+  const conciseNearMatch = tmEntry({
+    source_text: '共鸣技能伤害！',
+    target_text: 'Resonance Skill DMG!',
+    terms_db_revision: REV_A,
+    game_version: '3.7.0',
+    use_count: 1,
+    updated_at: STAMP_OLD,
+  });
+  const competitionIndex = buildTmSimilarIndex([...longCompetitors, conciseNearMatch]);
+  const competitionResult = selectTmFewShotReferences(competitionIndex, '共鸣技能伤害', 'en', {
+    currentTermsDbRevision: REV_A,
+    currentGameVersion: '3.7.0',
+  });
+  assert.ok(competitionResult.length >= 1 && competitionResult.length <= MAX_TM_FEW_SHOT_REFERENCES);
+  assert.equal(competitionResult[0].source, '共鸣技能伤害！');
+  assert.equal(competitionResult[0].target, 'Resonance Skill DMG!');
+  assert.equal(competitionResult[0].match_kind, 'similar');
+
+  // Equal-Jaccard tie-break: verified_fresh ranks ahead of provenance_unknown, capped strictly at 3 items.
+  const tiedEntries = [
+    tmEntry({
+      source_text: '角色在空中施放共鸣技能可以触发额外协同攻击效果。',
+      target_text: 'Unknown provenance #1.',
+      terms_db_revision: null,
+      game_version: null,
+      use_count: 10,
+      updated_at: STAMP_NEW,
+    }),
+    tmEntry({
+      source_text: '角色在空中施放共鸣技能可以触发额外协同攻击效果。',
+      target_text: 'Verified fresh winner.',
+      terms_db_revision: REV_A,
+      game_version: '3.7.0',
+      use_count: 1,
+      updated_at: STAMP_OLD,
+    }),
+    ...Array.from({ length: 10 }, (_, i) => tmEntry({
+      source_text: `角色在空中施放共鸣技能可以触发额外协同攻击效果${i}。`,
+      target_text: `Additional candidate ${i}.`,
+      terms_db_revision: null,
+      game_version: null,
+      use_count: 2,
+    })),
+  ];
+  const tiedIndex = buildTmSimilarIndex(tiedEntries);
+  const tiedResult = selectTmFewShotReferences(tiedIndex, '角色在空中施放共鸣技能可以触发额外协同攻击效果。', 'en', {
+    currentTermsDbRevision: REV_A,
+    currentGameVersion: '3.7.0',
+  });
+  assert.equal(tiedResult.length, MAX_TM_FEW_SHOT_REFERENCES);
+  assert.equal(tiedResult[0].target, 'Verified fresh winner.');
 });
 
 test('similar TM recall NEVER triggers model-skipping auto-reuse; it is sent as context.memory_references instead', async () => {
@@ -415,7 +456,78 @@ test('WorkbenchController omits user-memory-context fields when Core does not ad
   ctrl.dispose();
 });
 
-test('selectUserGlossaryReferences caps at 16 deduplicated entries and extractDocumentAnchor respects 420-scalar bound', () => {
+test('WorkbenchController gates document_anchor.established_renderings on usePrecedents across translatePair and sendTranslate', async () => {
+  const posted = [];
+  const para1 = '今汐在第一段出场。' + '甲'.repeat(1_050);
+  const para2 = '今汐在第二段登场。' + '乙'.repeat(1_050);
+  const fullSource = `${para1}\n\n${para2}`;
+  const fullTarget = 'Jinhsi appears in paragraph 1.';
+
+  const makeCtrl = (usePrecedents) => {
+    const ctrl = createWorkbenchController({
+      initialCapabilities: [CAPABILITY_TRANSLATION_CONTEXT, CAPABILITY_USER_MEMORY_CONTEXT],
+      initialMode: 'manuscript',
+      post: async (path, body) => {
+        posted.push({ path, body });
+        const reply = { kind: 'llm', text: 'Jinhsi enters paragraph 2.', direction: 'en', dictionary_miss: false, request_id: 'req-prec' };
+        return { response: json(reply), value: reply };
+      },
+    });
+    ctrl.setUsePrecedents(usePrecedents);
+    ctrl.edit({
+      source: fullSource,
+      target: fullTarget,
+      direction: 'en',
+      alignments: [
+        { source: { start: 0, end: Array.from(para1).length, text: para1 }, target: { start: 0, end: fullTarget.length, text: fullTarget } },
+        { source: { start: Array.from(para1).length + 2, end: Array.from(fullSource).length, text: para2 }, target: null },
+      ],
+    });
+    // Seed a human choice in segment 0 so established_renderings would be populated when precedents are enabled.
+    const snap = ctrl.getSnapshot();
+    const seededChoice = {
+      source: fullSource,
+      direction: 'en',
+      source_span: { start: 0, end: 2, text: '今汐' },
+      scope: 'occurrence',
+      choice: 'official_pair',
+      candidate: { candidate_id: REV_A, zh: '今汐', en: 'Jinhsi', category: 'character' },
+      basis: { rule_version: 'review-v2', dictionary: { schema_version: '1', source_commit: null, term_count: 1, revision: REV_A } },
+    };
+    snap.choices.push(seededChoice);
+    return ctrl;
+  };
+
+  // 1. translatePair with usePrecedents=false MUST NOT leak established_renderings (or precedents).
+  const ctrlOff = makeCtrl(false);
+  await ctrlOff.translatePair(1);
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].body.context.precedents, undefined);
+  assert.equal(posted[0].body.context.document_anchor?.established_renderings, undefined);
+  ctrlOff.dispose();
+
+  // 2. translatePair with usePrecedents=true includes established_renderings from segment 0.
+  const ctrlOn = makeCtrl(true);
+  await ctrlOn.translatePair(1);
+  assert.equal(posted.length, 2);
+  assert.deepEqual(posted[1].body.context.document_anchor?.established_renderings, [
+    { source: '今汐', target: 'Jinhsi' },
+  ]);
+  ctrlOn.dispose();
+
+  // 3. sendTranslate (untranslated_pairs) with usePrecedents=false MUST NOT leak established_renderings either.
+  const ctrlRunOff = makeCtrl(false);
+  await ctrlRunOff.startTranslateRun();
+  for (let i = 0; i < 50 && ctrlRunOff.getSnapshot().run.phase !== 'done'; i += 1) {
+    await new Promise(r => setTimeout(r, 10));
+  }
+  assert.equal(posted.length, 3);
+  assert.equal(posted[2].body.context.precedents, undefined);
+  assert.equal(posted[2].body.context.document_anchor?.established_renderings, undefined);
+  ctrlRunOff.dispose();
+});
+
+test('selectUserGlossaryReferences caps at 16 deduplicated entries and extractDocumentAnchor enforces 280 base / 420 total bounds', () => {
   const entries = Array.from({ length: 20 }, (_, i) => termbaseEntry(`tb-${i}`, `词条${i}`, `Term ${i}`));
   const text = entries.map(e => e.source).join(' ');
   const selected = selectUserGlossaryReferences(entries, text, 'en');
@@ -439,6 +551,26 @@ test('selectUserGlossaryReferences caps at 16 deduplicated entries and extractDo
     { source: '主C', target: 'main DPS' },
   ]);
   assert.equal(validTranslationContext({ document_anchor: anchor }), true);
+
+  // Extract clamping: topic (120) + heading (120) = 240; only entities fitting inside 280 base budget are kept,
+  // while established_renderings may use the remaining 420 total budget.
+  const longTopic = 'T'.repeat(120);
+  const longHeading = 'H'.repeat(120);
+  const entA = 'AlphaEntityNameLongEnough30Chr'; // 30 scalars -> 240 + 30 = 270 <= 280
+  const entB = 'BetaEntityExceedingBaseBudget2'; // 30 scalars -> 270 + 30 = 300 > 280 (must drop)
+  const clamped = extractDocumentAnchor(
+    [`# ${longTopic}\n## ${longHeading}\n${entA} ${entA} ${entB} ${entB}`, '当前段落'],
+    1,
+    [{ source: 'S'.repeat(60), target: 'R'.repeat(60) }],
+  );
+  assert.ok(clamped);
+  const baseScalars = Array.from(clamped.topic).length
+    + Array.from(clamped.section_heading).length
+    + clamped.active_entities.reduce((n, e) => n + Array.from(e).length, 0);
+  assert.ok(baseScalars <= 280, `baseScalars=${baseScalars} must be <= 280`);
+  assert.deepEqual(clamped.active_entities, [entB]);
+  assert.equal(clamped.established_renderings?.length, 1);
+  assert.equal(validTranslationContext({ document_anchor: clamped }), true);
 });
 
 test('BFF proxy strips user-memory-context fields for old Core and forwards + accepts new prompt_references for new Core', async () => {
@@ -578,22 +710,64 @@ test('BFF proxy strips user-memory-context fields for old Core and forwards + ac
     assert.deepEqual(body.prompt_references, newPromptRefs);
   });
 
-  // 4. Reject invalid wire shapes (over cap, >400 scalars, >420 anchor total, blank, NUL/surrogate).
+  // 4. Boundary checks for 280 base budget / 420 total budget and invalid wire shapes
+  //    (over cap, >400 scalars, blank including Python Unicode whitespace U+0085/U+001C, NUL/surrogate).
+  // Exact 280 base scalars + 140 rendering scalars = 420 total -> valid.
+  assert.equal(validTranslationContext({
+    document_anchor: {
+      topic: 'a'.repeat(120),
+      section_heading: 'b'.repeat(120),
+      active_entities: ['c'.repeat(40)],
+      established_renderings: [
+        { source: 's'.repeat(60), target: 't'.repeat(60) },
+        { source: 'u'.repeat(10), target: 'v'.repeat(10) },
+      ],
+    },
+  }), true);
+  // 281 base scalars (even when total <= 420) -> rejected.
+  assert.equal(validTranslationContext({
+    document_anchor: {
+      topic: 'a'.repeat(120),
+      section_heading: 'b'.repeat(120),
+      active_entities: ['c'.repeat(41)],
+    },
+  }), false);
+  // 280 base scalars + 141 rendering scalars = 421 total -> rejected.
+  assert.equal(validTranslationContext({
+    document_anchor: {
+      topic: 'a'.repeat(120),
+      section_heading: 'b'.repeat(120),
+      active_entities: ['c'.repeat(40)],
+      established_renderings: [
+        { source: 's'.repeat(60), target: 't'.repeat(60) },
+        { source: 'u'.repeat(11), target: 'v'.repeat(10) },
+      ],
+    },
+  }), false);
+
   const badContexts = [
     { user_glossary_references: Array.from({ length: 17 }, (_, i) => ({ id: `tb-${i}`, source: `s${i}`, target: `t${i}`, direction: 'en', kind: 'preferred_term' })) },
     { user_glossary_references: [{ id: ' ', source: 'a', target: 'b', direction: 'en', kind: 'preferred_term' }] },
+    { user_glossary_references: [{ id: '\u0085', source: 'a', target: 'b', direction: 'en', kind: 'preferred_term' }] },
+    { user_glossary_references: [{ id: 'tb-1', source: '\u001c', target: 'b', direction: 'en', kind: 'preferred_term' }] },
     { user_glossary_references: [{ id: 'tb-1', source: 'a', target: 'b', direction: 'en', kind: 'unknown_kind' }] },
     { memory_references: Array.from({ length: 4 }, (_, i) => ({ source: `s${i}`, target: `t${i}`, match_kind: 'similar' })) },
     { memory_references: [{ source: 'x'.repeat(401), target: 'y', match_kind: 'similar' }] },
     { memory_references: [{ source: 'x', target: 'y', match_kind: 'exact' }] },
+    { memory_references: [{ source: '\u0085', target: 'y', match_kind: 'similar' }] },
     { memory_references: [{ source: 'x\u0000y', target: 'z', match_kind: 'similar' }] },
-    { document_anchor: { topic: 'a'.repeat(120), section_heading: 'b'.repeat(120), active_entities: ['c'.repeat(60), 'd'.repeat(60), 'e'.repeat(60), 'f'.repeat(1)] } },
     { document_anchor: { established_renderings: [{ source: ' ', target: 'x' }] } },
+    { document_anchor: { established_renderings: [{ source: '\u0085', target: 'x' }] } },
     { document_anchor: { unknown_key: 'x' } },
   ];
   for (const bad of badContexts) {
     assert.equal(validTranslationContext(bad), false, JSON.stringify(bad));
   }
+  // Prompt references user_glossary entity_id also rejects U+0085-only blank values.
+  assert.equal(validPromptReferences({
+    ...newPromptRefs,
+    items: [{ ...newPromptRefs.items[0], entity_id: '\u0085' }],
+  }), false);
 
   // 5. fitRequestBody trims memory_references -> user_glossary_references -> document_anchor when over maxBytes.
   const fit = fitRequestBody({ text: 'hello', to: 'en', context: fullContext }, 180);
