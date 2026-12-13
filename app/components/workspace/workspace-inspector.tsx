@@ -56,16 +56,19 @@ export type SharedToolsProps = {
   onSelectTmSegment: (index: number) => void;
   tmOpen: boolean;
   onTmOpenChange: Dispatch<SetStateAction<boolean>>;
+  documentEpoch: number;
+  getDocumentEpoch: () => number;
   getTermPromoteContext: (direction: TmDirection, sourceText: string) => {
     beforeTarget: string | null;
     promptReferences: readonly TmLexicalTermReference[];
   };
-  onConfirmedTmBaseline: (direction: TmDirection, sourceText: string, targetText: string) => void;
+  onConfirmedTmBaseline: (direction: TmDirection, sourceText: string, targetText: string, expectedEpoch?: number) => void;
   onPromoteTerm: (candidate: {
     source: string;
     target: string;
     direction: TmDirection;
     kind: TermbaseKind;
+    replaceSameSource?: boolean;
   }) => PromoteResult;
 };
 
@@ -133,6 +136,8 @@ function MemoryPanel({ tools }: { tools: SharedToolsProps }) {
     open={tools.tmOpen}
     onOpenChange={tools.onTmOpenChange}
     termbaseEntries={tools.termbaseEntries}
+    documentEpoch={tools.documentEpoch}
+    getDocumentEpoch={tools.getDocumentEpoch}
     getTermPromoteContext={tools.getTermPromoteContext}
     onConfirmedBaseline={tools.onConfirmedTmBaseline}
     onPromoteTerm={tools.onPromoteTerm}

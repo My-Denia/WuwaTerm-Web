@@ -53,6 +53,7 @@ test('extractTmLexicalTermCandidate extracts single lexical edits from prompt re
     direction: 'en',
     kind: 'preferred_term',
     beforeTargetFragment: 'main carry',
+    action: 'add',
   });
 
   // Positive 2: Quoted / book-title proper noun edited inside a sentence.
@@ -68,6 +69,7 @@ test('extractTmLexicalTermCandidate extracts single lexical edits from prompt re
     direction: 'en',
     kind: 'preferred_term',
     beforeTargetFragment: 'Dark Coast',
+    action: 'add',
   });
 
   // Positive 3: Speaker tag edited from drifted translation to preferred rendering.
@@ -83,9 +85,10 @@ test('extractTmLexicalTermCandidate extracts single lexical edits from prompt re
     direction: 'en',
     kind: 'preferred_term',
     beforeTargetFragment: 'Heart',
+    action: 'add',
   });
 
-  // Positive 4: Concise short-phrase / standalone term segment.
+  // Positive 4: Concise short-phrase / standalone term segment with shared lexical core.
   const fromShortTerm = extractTmLexicalTermCandidate({
     sourceText: '共鸣回路',
     beforeTarget: 'Resonance Circuit',
@@ -98,6 +101,7 @@ test('extractTmLexicalTermCandidate extracts single lexical edits from prompt re
     direction: 'en',
     kind: 'preferred_term',
     beforeTargetFragment: 'Resonance Circuit',
+    action: 'add',
   });
 
   // Positive 5: Keep-as-written (`do_not_translate`) when user restores original English term into zh target.
@@ -113,15 +117,18 @@ test('extractTmLexicalTermCandidate extracts single lexical edits from prompt re
     direction: 'zh',
     kind: 'do_not_translate',
     beforeTargetFragment: '强音',
+    action: 'add',
   });
 
-  // Positive 6: Existing termbase entry refined to a new rendering (not duplicate).
+  // Positive 6 (Blocker 4): Existing termbase entry refined to a new rendering proposes an in-place update
+  // so `selectUserGlossaryReferences` immediately returns the new target instead of the stale old one.
+  const existingMainCarry = [existingEntry({ source: '主C', target: 'Main Carry' })];
   const fromRefinedEntry = extractTmLexicalTermCandidate({
     sourceText: '今汐作为主C出场。',
     beforeTarget: 'Jinhsi enters as Main Carry.',
     afterTarget: 'Jinhsi enters as Main DPS.',
     direction: 'en',
-    existingTermbase: [existingEntry({ source: '主C', target: 'Main Carry' })],
+    existingTermbase: existingMainCarry,
   });
   assert.deepEqual(fromRefinedEntry, {
     source: '主C',
@@ -129,14 +136,52 @@ test('extractTmLexicalTermCandidate extracts single lexical edits from prompt re
     direction: 'en',
     kind: 'preferred_term',
     beforeTargetFragment: 'Main Carry',
+    action: 'update',
+    existingTarget: 'Main Carry',
   });
+  const updatedTermbase = promoteTermbaseEntry(
+    existingMainCarry,
+    { ...fromRefinedEntry, replaceSameSource: fromRefinedEntry.action === 'update' },
+    new Date('2026-12-02T00:00:00Z'),
+  );
+  assert.equal(updatedTermbase.status, 'updated');
+  assert.equal(updatedTermbase.previousTarget, 'Main Carry');
+  assert.equal(updatedTermbase.entries.length, 1);
+  assert.deepEqual(selectUserGlossaryReferences(updatedTermbase.entries, '今汐作为主C出场。', 'en'), [
+    {
+      id: 'tb-001',
+      source: '主C',
+      target: 'Main DPS',
+      direction: 'en',
+      kind: 'preferred_term',
+      note: '',
+    },
+  ]);
 
-  // Negative 1: Whole-sentence rewrite must return null (no noisy term suggestion).
+  // Negative 1: Whole-sentence rewrite and short-sentence full rewrite (Blocker 5) must return null.
   assert.equal(
     extractTmLexicalTermCandidate({
       sourceText: '今汐在空中释放技能，对前方造成高额伤害。',
       beforeTarget: 'Jinhsi casts her skill in mid-air, dealing high damage ahead.',
       afterTarget: 'While airborne, Jinhsi unleashes a burst that heavily strikes enemies in front of her.',
+      direction: 'en',
+    }),
+    null,
+  );
+  assert.equal(
+    extractTmLexicalTermCandidate({
+      sourceText: '我想回家',
+      beforeTarget: 'I want to go home',
+      afterTarget: 'Take me back',
+      direction: 'en',
+    }),
+    null,
+  );
+  assert.equal(
+    extractTmLexicalTermCandidate({
+      sourceText: '今天天气不错',
+      beforeTarget: 'The weather is nice today',
+      afterTarget: 'Lovely day outside',
       direction: 'en',
     }),
     null,
@@ -265,6 +310,7 @@ test('promoting an extracted TM lexical edit writes a non-binding local termbase
     direction: 'en',
     kind: 'preferred_term',
     beforeTargetFragment: 'Dark Coast',
+    action: 'add',
   });
 
   const promoted = promoteTermbaseEntry([], candidate, new Date('2026-12-01T00:00:00Z'));

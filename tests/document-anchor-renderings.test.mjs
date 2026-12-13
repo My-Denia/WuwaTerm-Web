@@ -104,6 +104,47 @@ test('extractEstablishedRenderings extracts verified prompt_references (includin
     { source: '瑝珑', target: 'Huanglong' },
   ]);
 
+  // Regression (Blocker 2): multi-line segments NEVER fall back to cross-line quote pairing.
+  assert.deepEqual(
+    extractEstablishedRenderings(
+      [
+        {
+          source: '先去《黑海岸》。\n再去今州。',
+          target: 'First visit Black Shores.\nThen visit "Jinzhou".',
+        },
+      ],
+      { direction: 'en' },
+    ),
+    [],
+  );
+
+  // Regression (Blocker 3): never greedily swallow continuous Han clause text before `（Latin）`
+  // or treat a parenthetical source gloss as verbatim preservation; bounded `Latin（Han）` still works.
+  assert.deepEqual(
+    extractEstablishedRenderings(
+      [
+        {
+          source: 'We arrived at Black Shores.',
+          target: '我们抵达了黑海岸（Black Shores）。',
+        },
+      ],
+      { direction: 'zh' },
+    ),
+    [],
+  );
+  assert.deepEqual(
+    extractEstablishedRenderings(
+      [
+        {
+          source: 'We arrived at Black Shores.',
+          target: '我们抵达了 Black Shores（黑海岸）。',
+        },
+      ],
+      { direction: 'zh' },
+    ),
+    [{ source: 'Black Shores', target: '黑海岸' }],
+  );
+
   // 2. Cap strictly at <= 6 pairs; when >6 candidates exist, currentSource relevance keeps matching pairs inside cap.
   const manySegments = Array.from({ length: 8 }, (_, i) => ({
     source: `《术语${i}》出现在本段。`,
@@ -398,6 +439,59 @@ test('WorkbenchController incrementally propagates document_anchor.established_r
     assert.equal(posted.length, 2);
     assert.ok(posted[1].context.document_anchor);
     assert.equal(Object.hasOwn(posted[1].context.document_anchor, 'established_renderings'), false);
+    ctrl.dispose();
+  }
+
+  // --- Flow 5 (Blocker 6): clearPromptReferences clears cached promptReferences from baselines so later segments cannot read them back ---
+  {
+    const posted = [];
+    const seg0 = `心在第一段出现。${padA}`;
+    const seg1 = `心在第二段出现。${padB}`;
+    const fullSource = `${seg0}\n\n${seg1}`;
+    const ctrl = createWorkbenchController({
+      initialCapabilities: [
+        CAPABILITY_TRANSLATION_CONTEXT,
+        CAPABILITY_USER_MEMORY_CONTEXT,
+        CAPABILITY_PROMPT_REFERENCES,
+      ],
+      initialMode: 'manuscript',
+      post: async (_path, body) => {
+        posted.push(body);
+        const isFirst = posted.length === 1;
+        const reply = {
+          kind: 'llm',
+          text: isFirst ? 'Hsin appears in segment one.' : 'Hsin appears in segment two.',
+          direction: 'en',
+          dictionary_miss: false,
+          request_id: `req-clear-refs-${posted.length}`,
+          prompt_references: isFirst
+            ? promptRefsPayload([{ kind: 'dictionary_reference', source: '心', zh: '心', en: 'Hsin' }])
+            : promptRefsPayload([]),
+        };
+        return { response: json(reply), value: reply };
+      },
+    });
+    ctrl.edit({
+      source: fullSource,
+      target: '',
+      direction: 'en',
+      alignments: [
+        { source: { start: 0, end: Array.from(seg0).length, text: seg0 }, target: null },
+        { source: { start: Array.from(seg0).length + 2, end: Array.from(fullSource).length, text: seg1 }, target: null },
+      ],
+    });
+    await ctrl.translatePair(0);
+    assert.equal(ctrl.getTranslationBaseline('en', seg0)?.promptReferences?.length, 1);
+
+    // User clicks "Clear records": promptReferences are purged from both snapshot and baseline, while targetText stays intact.
+    ctrl.clearPromptReferences();
+    assert.equal(ctrl.getTranslationBaseline('en', seg0)?.targetText, 'Hsin appears in segment one.');
+    assert.equal(ctrl.getTranslationBaseline('en', seg0)?.promptReferences, null);
+
+    // Translating segment 1 must NOT resurrect the cleared `心 -> Hsin` prompt_reference in established_renderings.
+    await ctrl.translatePair(1);
+    assert.equal(posted.length, 2);
+    assert.equal(posted[1].context.document_anchor?.established_renderings, undefined);
     ctrl.dispose();
   }
 });

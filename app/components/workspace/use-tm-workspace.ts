@@ -355,7 +355,17 @@ export function useTmWorkspace(options: {
     return { beforeTarget, promptReferences: refs };
   }, [doc]);
 
-  const recordConfirmedTmBaseline = useCallback((direction: TmDirection, segmentSource: string, confirmedTarget: string) => {
+  const getDocumentEpoch = useCallback(() => doc.getSnapshot().documentEpoch, [doc]);
+
+  const recordConfirmedTmBaseline = useCallback((
+    direction: TmDirection,
+    segmentSource: string,
+    confirmedTarget: string,
+    expectedEpoch?: number,
+  ) => {
+    if (expectedEpoch !== undefined && doc.getSnapshot().documentEpoch !== expectedEpoch) {
+      return;
+    }
     const existing = doc.getTranslationBaseline(direction, segmentSource);
     doc.recordTranslationBaseline(direction, segmentSource, {
       targetText: confirmedTarget,
@@ -380,6 +390,7 @@ export function useTmWorkspace(options: {
     tmPersistence,
     applyMemorySuggestion,
     getTermPromoteContext,
+    getDocumentEpoch,
     recordConfirmedTmBaseline,
   };
 }

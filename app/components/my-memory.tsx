@@ -37,7 +37,7 @@ type Feedback = { kind: 'notice' | 'error'; text: string } | null;
 
 type PromoteBarState =
   | { status: 'ready'; candidate: TmLexicalTermCandidate; scopeKey: string }
-  | { status: 'saved'; source: string; target: string; duplicate?: boolean; scopeKey: string }
+  | { status: 'saved'; source: string; target: string; previousTarget?: string; duplicate?: boolean; scopeKey: string }
   | { status: 'error'; text: string; scopeKey: string };
 
 export type ApplySuggestionOutcome = {
@@ -103,16 +103,19 @@ type Props = {
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   termbaseEntries?: readonly TermbaseEntry[];
+  documentEpoch?: number;
+  getDocumentEpoch?: () => number;
   getTermPromoteContext?: (direction: TmDirection, sourceText: string) => {
     beforeTarget: string | null;
     promptReferences: readonly TmLexicalTermReference[];
   };
-  onConfirmedBaseline?: (direction: TmDirection, sourceText: string, targetText: string) => void;
+  onConfirmedBaseline?: (direction: TmDirection, sourceText: string, targetText: string, expectedEpoch?: number) => void;
   onPromoteTerm?: (candidate: {
     source: string;
     target: string;
     direction: TmDirection;
     kind: TermbaseKind;
+    replaceSameSource?: boolean;
   }) => PromoteResult;
 };
 
@@ -151,6 +154,8 @@ export function MyMemory({
   open: controlledOpen,
   onOpenChange,
   termbaseEntries,
+  documentEpoch = 0,
+  getDocumentEpoch,
   getTermPromoteContext,
   onConfirmedBaseline,
   onPromoteTerm,
@@ -172,7 +177,7 @@ export function MyMemory({
   const [busy, setBusy] = useState(false);
   const fileBox = useRef<HTMLInputElement>(null);
 
-  const currentScopeKey = `${segmentIndex}\u0000${direction}\u0000${sourceText}\u0000${targetText}`;
+  const currentScopeKey = `${documentEpoch}\u0000${segmentIndex}\u0000${direction}\u0000${sourceText}\u0000${targetText}`;
   const visiblePromoteBar = promoteBar !== null && promoteBar.scopeKey === currentScopeKey ? promoteBar : null;
 
   const currentQuery = useMemo(
@@ -393,11 +398,20 @@ export function MyMemory({
     else failure(fill(t.errors.fieldInvalid, { field: fieldName }));
   }
 
-  function offerLexicalPromote(priorEntries: readonly TmEntry[], alreadyExactInTm: boolean) {
+  function offerLexicalPromote(
+    priorEntries: readonly TmEntry[],
+    alreadyExactInTm: boolean,
+    startEpoch: number,
+    preConfirmCtx: { beforeTarget: string | null; promptReferences: readonly TmLexicalTermReference[] } | undefined,
+  ) {
+    const liveEpoch = getDocumentEpoch ? getDocumentEpoch() : documentEpoch;
+    if (liveEpoch !== startEpoch) {
+      setPromoteBar(null);
+      return;
+    }
     const trimmedSource = sourceText.trim();
     const trimmedTarget = targetText.trim();
-    const ctx = getTermPromoteContext?.(direction, sourceText);
-    onConfirmedBaseline?.(direction, sourceText, targetText);
+    onConfirmedBaseline?.(direction, sourceText, targetText, startEpoch);
     if (!onPromoteTerm || alreadyExactInTm || !trimmedSource || !trimmedTarget) {
       setPromoteBar(null);
       return;
@@ -413,8 +427,8 @@ export function MyMemory({
         break;
       }
     }
-    const beforeTarget = ctx?.beforeTarget && ctx.beforeTarget.trim() !== trimmedTarget
-      ? ctx.beforeTarget
+    const beforeTarget = preConfirmCtx?.beforeTarget && preConfirmCtx.beforeTarget.trim() !== trimmedTarget
+      ? preConfirmCtx.beforeTarget
       : fallbackPriorTarget;
     if (!beforeTarget) {
       setPromoteBar(null);
@@ -425,7 +439,7 @@ export function MyMemory({
       beforeTarget,
       afterTarget: targetText,
       direction,
-      promptReferences: ctx?.promptReferences,
+      promptReferences: preConfirmCtx?.promptReferences,
       existingTermbase: termbaseEntries,
     });
     if (candidate) {
@@ -442,9 +456,20 @@ export function MyMemory({
       target: candidate.target,
       direction: candidate.direction,
       kind: candidate.kind,
+      replaceSameSource: candidate.action === 'update',
     });
     if (outcome.status === 'added') {
       setPromoteBar({ status: 'saved', source: outcome.entry.source, target: outcome.entry.target, scopeKey: currentScopeKey });
+      return;
+    }
+    if (outcome.status === 'updated') {
+      setPromoteBar({
+        status: 'saved',
+        source: outcome.entry.source,
+        target: outcome.entry.target,
+        previousTarget: outcome.previousTarget,
+        scopeKey: currentScopeKey,
+      });
       return;
     }
     if (outcome.status === 'duplicate') {
@@ -460,6 +485,8 @@ export function MyMemory({
       failure(storageNotReadyMessage());
       return;
     }
+    const startEpoch = getDocumentEpoch ? getDocumentEpoch() : documentEpoch;
+    const preConfirmCtx = getTermPromoteContext?.(direction, sourceText);
     const priorEntries = entries;
     const trimmedSource = sourceText.trim();
     const trimmedTarget = targetText.trim();
@@ -490,11 +517,11 @@ export function MyMemory({
         if (outcome.status === 'added') {
           setEntries(outcome.entries);
           notice(t.notices.confirmedAdded);
-          offerLexicalPromote(priorEntries, alreadyExactInTm);
+          offerLexicalPromote(priorEntries, alreadyExactInTm, startEpoch, preConfirmCtx);
         } else if (outcome.status === 'updated') {
           setEntries(outcome.entries);
           notice(fill(t.notices.confirmedUpdated, { count: outcome.entry.use_count }));
-          offerLexicalPromote(priorEntries, alreadyExactInTm);
+          offerLexicalPromote(priorEntries, alreadyExactInTm, startEpoch, preConfirmCtx);
         } else if (outcome.status === 'invalid') {
           reportConfirmInvalid(outcome);
         } else {
@@ -510,13 +537,13 @@ export function MyMemory({
     if (outcome.status === 'added') {
       setEntries(outcome.entries);
       notice(t.notices.confirmedAdded);
-      offerLexicalPromote(priorEntries, alreadyExactInTm);
+      offerLexicalPromote(priorEntries, alreadyExactInTm, startEpoch, preConfirmCtx);
       return;
     }
     if (outcome.status === 'updated') {
       setEntries(outcome.entries);
       notice(fill(t.notices.confirmedUpdated, { count: outcome.entry.use_count }));
-      offerLexicalPromote(priorEntries, alreadyExactInTm);
+      offerLexicalPromote(priorEntries, alreadyExactInTm, startEpoch, preConfirmCtx);
       return;
     }
     if (outcome.status === 'invalid') {
@@ -784,10 +811,13 @@ export function MyMemory({
                   className="secondary-button my-memory-promote-btn"
                   onClick={() => promoteDetectedTerm(visiblePromoteBar.candidate)}
                 >
-                  {fill(t.promoteTermAction, {
-                    source: visiblePromoteBar.candidate.source,
-                    target: visiblePromoteBar.candidate.target,
-                  })}
+                  {fill(
+                    visiblePromoteBar.candidate.action === 'update' ? t.promoteTermUpdateAction : t.promoteTermAction,
+                    {
+                      source: visiblePromoteBar.candidate.source,
+                      target: visiblePromoteBar.candidate.target,
+                    },
+                  )}
                 </button>
                 <button
                   type="button"
@@ -799,10 +829,16 @@ export function MyMemory({
               </>
             ) : visiblePromoteBar.status === 'saved' ? (
               <span className="my-memory-promote-text">
-                {fill(visiblePromoteBar.duplicate ? t.promoteTermDuplicate : t.promoteTermAdded, {
-                  source: visiblePromoteBar.source,
-                  target: visiblePromoteBar.target,
-                })}
+                {visiblePromoteBar.previousTarget
+                  ? fill(t.promoteTermUpdated, {
+                      source: visiblePromoteBar.source,
+                      target: visiblePromoteBar.target,
+                      previous: visiblePromoteBar.previousTarget,
+                    })
+                  : fill(visiblePromoteBar.duplicate ? t.promoteTermDuplicate : t.promoteTermAdded, {
+                      source: visiblePromoteBar.source,
+                      target: visiblePromoteBar.target,
+                    })}
               </span>
             ) : (
               <span className="my-memory-promote-text">{visiblePromoteBar.text}</span>

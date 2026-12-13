@@ -626,7 +626,20 @@ export class WorkbenchController {
   toggleUsePrecedents(): void { this.setState({ usePrecedents: !this.state.usePrecedents }); }
   setRetrievalMode(mode: TranslationRetrievalMode): void { this.setState({ retrievalMode: mode }); }
   setIncludePromptReferences(include: boolean): void { this.setState({ includePromptReferences: include }); }
-  clearPromptReferences(): void { this.setState({ documentPromptReference: null, segmentPromptReferences: {} }); }
+  clearPromptReferences(): void {
+    for (const [key, baseline] of this.translationBaselines.entries()) {
+      if (baseline.promptReferences !== null) {
+        this.translationBaselines.set(key, { targetText: baseline.targetText, promptReferences: null });
+      }
+    }
+    if (this.rt.translateRun) {
+      delete this.rt.translateRun.stepPromptReferences;
+      if (this.rt.translateRun.staged) {
+        delete this.rt.translateRun.staged.segmentPromptReferences;
+      }
+    }
+    this.setState({ documentPromptReference: null, segmentPromptReferences: {} });
+  }
   setNotice(notice: NoticeState): void { this.setState({ notice }); }
   setError(error: ErrorState): void { this.setState({ error }); }
   setCapabilities(capabilities: string[] | null): void { this.setState({ capabilities }); }

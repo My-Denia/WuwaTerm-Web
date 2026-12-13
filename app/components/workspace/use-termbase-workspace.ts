@@ -48,6 +48,7 @@ export function useTermbaseWorkspace(options: {
     direction?: TermbaseDirection;
     kind?: TermbaseKind;
     note?: string;
+    replaceSameSource?: boolean;
   }): PromoteResult => {
     const m = msg(lang);
     const targetDirection = candidate.direction ?? effectiveTermbaseDirection;
@@ -57,10 +58,20 @@ export function useTermbaseWorkspace(options: {
       direction: targetDirection,
       kind: candidate.kind ?? 'preferred_term',
       note: candidate.note,
+      replaceSameSource: candidate.replaceSameSource,
     });
     if (outcome.status === 'added') {
       setTermbaseEntries(outcome.entries);
       emitTermbaseFeedback('notice', fill(m.termbase.notices.promoted, { source: outcome.entry.source, target: outcome.entry.target }));
+      return outcome;
+    }
+    if (outcome.status === 'updated') {
+      setTermbaseEntries(outcome.entries);
+      emitTermbaseFeedback('notice', fill(m.termbase.notices.promotedUpdated, {
+        source: outcome.entry.source,
+        target: outcome.entry.target,
+        previous: outcome.previousTarget,
+      }));
       return outcome;
     }
     if (outcome.status === 'duplicate') {
