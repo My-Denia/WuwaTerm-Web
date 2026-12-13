@@ -64,8 +64,13 @@ const CAP_MULTIWORD_RE = /\b[A-Z][A-Za-z0-9'’.-]*(?:\s+(?:(?:of|the|and|in|on|
 // `document_anchor.py`): a whole-line standalone `name（译名）` line, and a Latin
 // proper name annotated with a pure-CJK name in parentheses. Mid-sentence CJK
 // left sides have no reliable word boundary and are never harvested.
-const WHOLE_LINE_BRACKET_PARTS_RE = /^(?<left>[^（(，。；：、,.!?！？「『“”"']{1,30}?)[ \t]*[（(](?<right>[^（）()，。；：、,.!?！？「『“”"']{1,30})[）)]$/u;
-const ANNOTATED_LATIN_BRACKET_RE = /(?<![A-Za-z0-9])([A-Z][A-Za-z0-9'’\-]*(?:[ \t]+[A-Z][A-Za-z0-9'’\-]*){0,3})[ \t]*[（(]([\u4e00-\u9fff]{1,12})[）)]/gu;
+// Positional capture groups only: the ES2017 target rejects named groups.
+const WHOLE_LINE_BRACKET_PARTS_RE = /^([^（(，。；：、,.!?！？「『“”"']{1,30}?)[ \t]*[（(]([^（）()，。；：、,.!?！？「『“”"']{1,30})[）)]$/u;
+// The Latin side keeps strict-Title-Case connectors (of/the/in/on/to/for/and)
+// so `City of Echoes（回音城）` annotates the full name, never just its tail
+// word; `isStrictLatinName` re-validates the captured shape. The consumed
+// prefix enforces the same left boundary as Core's lookbehind.
+const ANNOTATED_LATIN_BRACKET_RE = /(?:^|[^A-Za-z0-9])([A-Z][A-Za-z0-9'’\-]*(?:[ \t]+(?:[A-Z][A-Za-z0-9'’\-]*|of|the|in|on|to|for|and)){0,5})[ \t]*[（(]([\u4e00-\u9fff]{1,12})[）)]/gu;
 const STRICT_TITLE_CONNECTORS: ReadonlySet<string> = new Set(['of', 'the', 'in', 'on', 'to', 'for', 'and']);
 const LATIN_TOKEN_RE = /[A-Za-z][A-Za-z0-9'’\-]*/gu;
 
@@ -258,26 +263,41 @@ function isStrictLatinName(span: string, minTokens = 1): boolean {
   return true;
 }
 
-type QuoteSpan = { text: string; kind: 'book' | 'other' };
+type QuoteSpan = { text: string; kind: 'book' | 'other'; standalone: boolean };
 
 function extractQuotedProperSpans(text: string, isLatinSide: boolean): QuoteSpan[] {
   const chars = Array.from(text);
   return extractQuotedSpans(text)
     .filter(span => isProperQuotedSpan(span.text, isLatinSide))
-    .map(span => ({
-      text: span.text,
+    .map((span) => {
+      // `extractQuotedSpans` coords point at the trimmed inner text, so walk
+      // outward over padding to the real delimiters: `《 无冠者 》` is still a
+      // book title (mirrors Core's span kinds).
+      let open = span.start - 1;
+      while (open >= 0 && (chars[open] === ' ' || chars[open] === '\t')) open -= 1;
+      let close = span.end;
+      while (close < chars.length && (chars[close] === ' ' || chars[close] === '\t')) close += 1;
       // Only 《...》 is positive title evidence on its own; 「」/『』/“”/"" are
       // ordinary quotes (mirrors Core's book/other span kinds).
-      kind: chars[span.start - 1] === '《' && chars[span.end] === '》' ? 'book' as const : 'other' as const,
-    }));
+      const kind = chars[open] === '《' && chars[close] === '》' ? 'book' as const : 'other' as const;
+      const remainder = (
+        chars.slice(0, open >= 0 ? open : span.start).join('')
+        + chars.slice(close + 1).join('')
+      ).replace(/^[\s，。；！？.!?;：:]+/u, '').replace(/[\s，。；！？.!?;：:]+$/u, '');
+      return { text: span.text, kind, standalone: remainder === '' };
+    });
 }
 
 /**
  * Pair-level quote evidence (mirrors Core): a 《》 title on either side, or an
  * English side that is a >=2-word strict Title Case name. Single-word ordinary
- * quotes (`"Run"`, `"Suoming"`) and dialogue quotes never pair.
+ * quotes (`"Run"`, `"Suoming"`) and dialogue quotes never pair. A pair of
+ * ordinary quotes where either side is a standalone whole-line quote is
+ * dialogue, not a name mention (Core `_span_base_clean`); a 《》 title on
+ * either side keeps its whole-line harvest.
  */
 function hasQuoteEvidence(src: QuoteSpan, tgt: QuoteSpan): boolean {
+  if (src.kind === 'other' && tgt.kind === 'other' && (src.standalone || tgt.standalone)) return false;
   return src.kind === 'book'
     || tgt.kind === 'book'
     || isStrictLatinName(src.text, 2)
@@ -469,9 +489,9 @@ function extractSegmentCandidates(
   const wholeLineBracket = (line: string): [string, string] | null => {
     const candidate = line.trim().replace(LIST_MARKER_RE, '');
     const match = WHOLE_LINE_BRACKET_PARTS_RE.exec(candidate);
-    if (!match?.groups) return null;
-    const left = match.groups.left!.trim();
-    const right = match.groups.right!.trim();
+    if (!match) return null;
+    const left = match[1]!.trim();
+    const right = match[2]!.trim();
     if (!wholeLineSideOk(left) || !wholeLineSideOk(right)) return null;
     return left && right ? [left, right] : null;
   };
@@ -523,12 +543,15 @@ function extractSegmentCandidates(
   }
 
   // 4c. Capitalized multi-word proper nouns preserved verbatim in target prose (excluding parenthetical source glosses).
-  // A noun annotated with a parenthetical gloss on the source side is owned by
-  // the bracket step above, not by verbatim preservation.
-  const sourceAnnotatedLatins = new Set(annotatedBrackets(sourceText).map(([latin]) => latin));
+  // A noun annotated with a parenthetical gloss on either side is owned by
+  // the bracket step above, not by verbatim preservation (no self-pairs).
+  const annotatedLatins = new Set([
+    ...annotatedBrackets(sourceText).map(([latin]) => latin),
+    ...annotatedBrackets(targetText).map(([latin]) => latin),
+  ]);
   const targetWithoutParens = targetText.replace(/[（(][^()（）\n]*[)）]/gu, ' ');
   for (const noun of extractCapMultiWordNouns(sourceText)) {
-    if (sourceAnnotatedLatins.has(noun)) continue;
+    if (annotatedLatins.has(noun)) continue;
     const tgtHit = surfaceMatchInText(targetWithoutParens, noun);
     if (tgtHit && scalarCount(tgtHit) <= maxSide) {
       record(noun, tgtHit);

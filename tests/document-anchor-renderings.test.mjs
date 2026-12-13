@@ -148,6 +148,51 @@ test('extractEstablishedRenderings extracts verified prompt_references (includin
     ),
     [{ source: 'Black Shores', target: '黑海岸' }],
   );
+  // Annotated Latin names keep strict-Title-Case connectors: the full name
+  // harvests, never just its tail word, and never as a verbatim self-pair.
+  assert.deepEqual(
+    extractEstablishedRenderings(
+      [
+        {
+          source: 'we went to City of Echoes.',
+          target: '我们去了 City of Echoes（回音城）。',
+        },
+      ],
+      { direction: 'zh' },
+    ),
+    [{ source: 'City of Echoes', target: '回音城' }],
+  );
+
+  // Regression: padding inside book-title marks (`《 无冠者 》`) keeps 《》
+  // evidence, because span coords point at the trimmed inner text.
+  assert.deepEqual(
+    extractEstablishedRenderings(
+      [
+        {
+          source: '他提到了《 无冠者 》。',
+          target: 'He mentioned "Crownless".',
+        },
+      ],
+      { direction: 'en' },
+    ),
+    [{ source: '无冠者', target: 'Crownless' }],
+  );
+
+  // Regression: a standalone whole-line ordinary quote is dialogue on both
+  // sides, never an established name -- even as a strict two-word Title Case
+  // span. (A 《》 title keeps its whole-line harvest; see oversizeSide below.)
+  assert.deepEqual(
+    extractEstablishedRenderings(
+      [
+        {
+          source: '“赶快离开”',
+          target: '"Leave Quickly"',
+        },
+      ],
+      { direction: 'en' },
+    ),
+    [],
+  );
 
   // 2. Cap strictly at <= 6 pairs; when >6 candidates exist, currentSource relevance keeps matching pairs inside cap.
   const manySegments = Array.from({ length: 8 }, (_, i) => ({

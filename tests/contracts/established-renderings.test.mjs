@@ -1,21 +1,40 @@
 // Cross-checks the vendored fixture in `tests/fixtures/established-renderings-v1.json`
-// against the pinned backend checkout's own copy. The copy is vendored because the
-// current release pin (Core v0.24.0, f48597a...) predates the fixture's introduction
-// in Core 9f8b1362928f86b134f18d9bbcc58f937101982d; until the pin catches up this
-// test skips with that reason, and from then on any drift between the Web copy and
-// Core's fixture fails the contract job (including Core CI, which passes its own
-// candidate commit as the backend root). Behavior itself is pinned by
+// against the backend checkout's own copy. The copy is vendored because the current
+// release pin (Core v0.24.0, f48597a...) predates the fixture's introduction in Core
+// 9f8b1362928f86b134f18d9bbcc58f937101982d. Skipping is allowed ONLY for that known
+// old pin with the fixture absent; any other backend commit missing
+// `contracts/established-renderings-v1.json` fails, so a future fixture deletion in
+// Core can never pass here silently. Behavior itself is pinned by
 // `tests/established-renderings-contract.test.mjs`, which needs no backend checkout.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { requireBackendCheckout } from './backend-source.mjs';
 
+const KNOWN_PRE_FIXTURE_PIN = 'f48597a0a96a96c578f169b853d1f7806d42bc6a';
+
+function backendHead(root) {
+  try {
+    return execFileSync('git', ['-C', root, 'rev-parse', 'HEAD'], { stdio: ['ignore', 'pipe', 'pipe'] })
+      .toString('utf8').trim();
+  } catch {
+    return null;
+  }
+}
+
 test('vendored established-renderings fixture matches the backend checkout', (t) => {
   const backendRoot = requireBackendCheckout();
   const backendFixturePath = join(backendRoot, 'contracts', 'established-renderings-v1.json');
   if (!existsSync(backendFixturePath)) {
+    const head = backendHead(backendRoot);
+    assert.equal(
+      head,
+      KNOWN_PRE_FIXTURE_PIN,
+      `backend checkout at ${head ?? 'unknown'} is missing contracts/established-renderings-v1.json; `
+      + 'only the known pre-fixture pin f48597a0a96a96c578f169b853d1f7806d42bc6a may skip',
+    );
     t.skip('pinned backend predates contracts/established-renderings-v1.json (Core 9f8b1362); vendored copy is pinned by tests/established-renderings-contract.test.mjs');
     return;
   }
