@@ -319,3 +319,109 @@ test('diffSplice with a range hint always equals the full scan, valid hint or no
   assert.deepEqual(diffSplice('中文abc', '中文axc'), { start: 3, oldEnd: 4, newEnd: 4 });
   assert.deepEqual(diffSplice('😀a', '😀b'), { start: 1, oldEnd: 2, newEnd: 2 });
 });
+
+test('regression B1: shrinking back under the merge limit merges left', () => {
+  const draft = {
+    source: [900, 899, 400].map((len, i) => para(`P${i}-`, len)).join('\n\n'),
+    target: [900, 898, 400].map((len, i) => para(`T${i}-`, len)).join('\n\n'),
+    direction: 'en',
+    alignments: null,
+  };
+  const before = L.segmentInputs(draft);
+  // p0+p1 cores are 1801 scalars, so p0 stands alone and p1+p2 are merged.
+  assert.equal(before.items.length, 2);
+  assert.equal(scalars(before.items[0].sourceCore).length, 900);
+  const pos = scalarIndexOf(draft.source, 'P1-') + 10;
+  const after = { ...draft, source: applySplice(draft.source, pos, pos + 1, '') };
+  const got = L.segmentInputs(after, { before: draft, splices: { source: diffSplice(draft.source, after.source), target: null } });
+  assert.deepEqual(got, fullInputsOf(after));
+  // One scalar less and p0+p1 merge at exactly 1800: the window must look left.
+  assert.equal(got.items.length, 2);
+  assert.ok(got.items[0].sourceCore.includes('P1-'));
+  assert.equal(scalars(got.items[0].sourceCore).length, 1800);
+});
+
+test('regression B1: a sentence split by one inserted scalar merges left', () => {
+  const p1s = `${'甲'.repeat(899)}。${'乙'.repeat(900)}`;
+  const p1t = `${'a'.repeat(899)}.${'b'.repeat(900)}`;
+  const draft = {
+    source: [para('P0-', 500), p1s, para('P2-', 200)].join('\n\n'),
+    target: [para('T0-', 500), p1t, para('T2-', 200)].join('\n\n'),
+    direction: 'en',
+    alignments: null,
+  };
+  const before = L.segmentInputs(draft);
+  // The 1800-scalar middle paragraph is one pair; nothing merges.
+  assert.equal(before.items.length, 3);
+  const p1Start = scalarIndexOf(draft.source, '甲');
+  const p1End = scalarIndexOf(draft.source, '\n\n', p1Start);
+  assert.equal(p1End - p1Start, 1800);
+  const after = { ...draft, source: applySplice(draft.source, p1End, p1End, '乙') };
+  const got = L.segmentInputs(after, { before: draft, splices: { source: diffSplice(draft.source, after.source), target: null } });
+  assert.deepEqual(got, fullInputsOf(after));
+  // At 1801 the middle paragraph splits by sentence and its first sentence merges into P0's pair.
+  assert.equal(got.items.length, 2);
+  assert.ok(got.items[0].sourceCore.startsWith('P0-'));
+  assert.equal(scalars(got.items[0].sourceCore).length, 1402);
+  assert.ok(got.items[1].sourceCore.startsWith('乙'));
+});
+
+test('regression B2: the splice hint never applies to an unrelated cached draft', () => {
+  const beforeFresh = { ...BASE }; // never computed: no cached pairing under this object
+  const pos = scalarIndexOf(BASE.source, 'P2-') + 10;
+  const after = { ...BASE, source: applySplice(BASE.source, pos, pos, 'X') };
+  const splice = diffSplice(BASE.source, after.source);
+  // Unrelated cached draft: identical target text and paragraph lengths, different source text.
+  const unrelated = {
+    source: scalars(BASE.source).map(ch => (ch === '\n' ? '\n' : 'z')).join(''),
+    target: BASE.target,
+    direction: 'en',
+    alignments: null,
+  };
+  L.segmentInputs(unrelated);
+  const got = L.segmentInputs(after, { before: beforeFresh, splices: { source: splice, target: null } });
+  const want = fullInputsOf(after);
+  assert.deepEqual(got, want);
+  assert.equal(got.items[0].sourceCore, want.items[0].sourceCore);
+  assert.ok(got.items[0].sourceCore.startsWith('P0-'));
+});
+
+test('regression B3: one scalar across the 1800 merge boundary splits the pair', () => {
+  const draft = {
+    source: [para('P0-', 899), para('P1-', 899), para('P2-', 200)].join('\n\n'),
+    target: [para('T0-', 899), para('T1-', 899), para('T2-', 200)].join('\n\n'),
+    direction: 'en',
+    alignments: null,
+  };
+  const before = L.segmentInputs(draft);
+  assert.equal(before.items.length, 2); // [p0+p1 at exactly 1800], [p2]
+  const p1End = scalarIndexOf(draft.source, '\n\n', scalarIndexOf(draft.source, 'P1-'));
+  const after = { ...draft, source: applySplice(draft.source, p1End, p1End, 'x') };
+  const got = L.segmentInputs(after, { before: draft, splices: { source: diffSplice(draft.source, after.source), target: null } });
+  assert.deepEqual(got, fullInputsOf(after));
+  assert.equal(got.items.length, 2);
+  assert.equal(scalars(got.items[0].sourceCore).length, 899);
+  assert.ok(got.items[1].sourceCore.includes('P1-') && got.items[1].sourceCore.includes('P2-'));
+});
+
+test('regression B3: a parity-flipping merge cascade falls back instead of re-pairing quadratically', () => {
+  const n = 300;
+  const draft = {
+    source: Array.from({ length: n }, (_, i) => para(`P${i}-`, 899)).join('\n\n'),
+    target: Array.from({ length: n }, (_, i) => para(`T${i}-`, 899)).join('\n\n'),
+    direction: 'en',
+    alignments: null,
+  };
+  const before = L.segmentInputs(draft);
+  assert.equal(before.items.length, 150); // pairs merged at exactly 1800
+  const p0End = scalarIndexOf(draft.source, '\n\n');
+  assert.equal(p0End, 899);
+  const after = { ...draft, source: applySplice(draft.source, p0End, p0End, 'x') };
+  const got = L.segmentInputs(after, { before: draft, splices: { source: diffSplice(draft.source, after.source), target: null } });
+  assert.deepEqual(got, fullInputsOf(after));
+  // Merge parity flips for the rest of the manuscript: 151 pairs, the second now holding P1+P2.
+  assert.equal(got.items.length, 151);
+  assert.ok(got.items[1].sourceCore.includes('P2-'));
+  // The window never resynchronises, so the paragraph cap forces the full pairing (no reused items).
+  assert.notEqual(got.items[0], before.items[0]);
+});

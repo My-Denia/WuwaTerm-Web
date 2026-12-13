@@ -421,16 +421,6 @@ type DraftInfo = {
 };
 const infoCache = new WeakMap<Draft, DraftInfo>();
 const lastInfos: DraftInfo[] = [];
-const pendingHints = new WeakMap<Draft, { before: Draft; splices?: DraftEditSplices }>();
-
-/**
- * Remember a single-side edit (before -> after with its splice) so the next `segmentInputs(after)` can reuse the untouched
- * segments instead of re-pairing the whole manuscript.
- */
-export function noteDraftEdit(before: Draft, after: Draft, splices?: DraftEditSplices): void {
-  if (before !== after) pendingHints.set(after, { before, splices });
-}
-
 const storeInfo = (draft: Draft, info: DraftInfo): void => {
   infoCache.set(draft, info);
   const at = lastInfos.findIndex(x => x.draft === draft);
@@ -517,9 +507,7 @@ export function segmentInputs(
 ): { long: boolean; items: SegmentInput[]; version: string } {
   const cached = infoCache.get(draft);
   if (cached) return cached.value;
-  const pending = pendingHints.get(draft);
-  if (pending) pendingHints.delete(draft);
-  const inc = tryIncrementalInputs(draft, hint?.before ?? pending?.before, hint?.splices ?? pending?.splices);
+  const inc = tryIncrementalInputs(draft, hint?.before, hint?.splices);
   if (inc) {
     storeInfo(draft, inc);
     return inc.value;
@@ -571,7 +559,9 @@ function tryIncrementalInputs(
   push(beforeHint);
   for (const entry of lastInfos) push(entry.draft);
   for (const candidate of candidates) {
-    const inc = incrementalFrom(candidate, draft, splicesHint);
+    // The caller's splice describes beforeHint -> draft only; applying it to an unrelated cached draft could splice its texts
+    // into a pairing that is not this draft's. Other candidates must derive their own splice.
+    const inc = incrementalFrom(candidate, draft, candidate.draft === beforeHint ? splicesHint : undefined);
     if (inc) return inc;
   }
   return null;
@@ -581,8 +571,9 @@ function tryIncrementalInputs(
  * `segmentInputs` of `draft` incrementally from a previous draft's pairing, or null to fall back to the full pairing. Only a
  * single-side text edit under unchanged direction and automatic (null or empty) alignments, in a manuscript whose paragraphs pair
  * one to one, can take this path: the edited paragraph must stay one paragraph with the same boundaries (`paraWindowOk`), the
- * window starts at a finished-pair boundary that is also a paragraph boundary, and it ends only where the re-pairing and the old
- * pairing agree on a boundary (same pair count up to it), or at the end of the text. Windows are re-paired with `pairSegments` on
+ * window starts at a finished-pair boundary that is also a paragraph boundary (one boundary further back when the previous pair
+ * could merge rightward into the edited paragraph), and it ends only where the re-pairing and the old pairing agree on a finished
+ * boundary, or at the end of the text. Windows are re-paired with `pairSegments` on
  * their own paragraph slice, which is the same classification the whole-text pairing applies there because both counts are equal
  * and the merge state at a finished boundary is fresh. Everything else returns null and the caller pairs in full.
  */
@@ -642,18 +633,36 @@ function incrementalFrom(prevInfo: DraftInfo, draft: Draft, splicesHint: DraftEd
   };
   let wStart = ap;
   while (wStart > 0 && paraBoundaryItem(wStart) < 0) wStart -= 1;
-  const fs = paraBoundaryItem(wStart);
+  let fs = paraBoundaryItem(wStart);
   if (fs < 0) return null;
+  // The edit can also make the first re-paired raw merge left into the previous finished pair (a shrink back under the merge
+  // limit, or a new first sentence joining it), which a window starting at `ap` would miss. When that pair could merge rightward
+  // at all, widen the window one paragraph boundary further back; unchanged head items are trimmed off again below.
+  if (wStart > 0 && fs > 0) {
+    const prevPair = prevItems[fs - 1]?.pair;
+    if (prevPair && prevPair.status === 'ready' && !prevPair.hard_cut) {
+      wStart -= 1;
+      while (wStart > 0 && paraBoundaryItem(wStart) < 0) wStart -= 1;
+      fs = paraBoundaryItem(wStart);
+      if (fs < 0) return null;
+    }
+  }
+  if (ap - wStart > 128) return null;
   const winStartSrc = paraSrcNext[wStart]?.[0];
   const winStartTgt = paraTgtNext[wStart]?.[0];
   if (winStartSrc === undefined || winStartTgt === undefined) return null;
+  const winStartSrcU = scalarToRawUtf16(draft.source, winStartSrc);
+  const winStartTgtU = scalarToRawUtf16(draft.target, winStartTgt);
+  if (winStartSrcU === null || winStartTgtU === null) return null;
   const computeWindow = (wEnd: number): { pairs: Pair[]; items: SegmentInput[] } | null => {
     const srcRange = paraSrcNext[wEnd];
     const tgtRange = paraTgtNext[wEnd];
     if (!srcRange || !tgtRange) return null;
-    const winSrc = scalarSlice(draft.source, winStartSrc, srcRange[1]);
-    const winTgt = scalarSlice(draft.target, winStartTgt, tgtRange[1]);
-    if (winSrc === null || winTgt === null) return null;
+    const srcEndU = scalarToRawUtf16(draft.source, srcRange[1]);
+    const tgtEndU = scalarToRawUtf16(draft.target, tgtRange[1]);
+    if (srcEndU === null || tgtEndU === null) return null;
+    const winSrc = draft.source.slice(winStartSrcU, srcEndU);
+    const winTgt = draft.target.slice(winStartTgtU, tgtEndU);
     let localPairs: Pair[];
     try {
       localPairs = pairSegments(winSrc, winTgt, SEGMENT_LIMIT, draft.alignments).map(p => guardPairForRequest(p));
@@ -702,37 +711,80 @@ function incrementalFrom(prevInfo: DraftInfo, draft: Draft, splicesHint: DraftEd
   };
   const lastPara = pSrc.length - 1;
   let wEnd = Math.min(ap + 1, lastPara);
-  let boundaryPara = ap < lastPara ? ap + 1 : -1;
+  let step = 1;
   let windowItems: SegmentInput[] | null = null;
   let prevResyncIdx = -1;
   let newResyncIdx = -1;
+  // The window grows with doubling steps and each re-pairing is scanned for the first resynchronisation point (a paragraph
+  // start that is a finished-pair boundary in both pairings; pair counts may differ there, the tail items are re-indexed).
+  // A regrouping that flips merge parity at every following paragraph never resynchronises: growing one paragraph at a time
+  // would re-pair an ever-larger window quadratically, so past the cap the full pairing takes over.
   for (;;) {
-    if (wEnd - wStart > 512) return null;
+    if (wEnd - wStart > 128) return null;
     const win = computeWindow(wEnd);
     if (!win) return null;
-    if (boundaryPara >= 0) {
-      const bSrc = paraSrcNext[boundaryPara]?.[0];
-      const bTgt = paraTgtNext[boundaryPara]?.[0];
-      const localIdx = bSrc === undefined || bTgt === undefined ? -1
-        : win.pairs.findIndex(p => p.source.start === bSrc && p.target.start === bTgt);
-      const oldIdx = paraBoundaryItem(boundaryPara);
-      if (localIdx >= 0 && oldIdx >= 0 && fs + localIdx === oldIdx) {
-        windowItems = win.items.slice(0, localIdx);
-        prevResyncIdx = oldIdx;
-        newResyncIdx = fs + localIdx;
-        break;
-      }
+    const pairStartAt = new Map<string, number>();
+    win.pairs.forEach((p, idx) => {
+      const key = `${p.source.start}:${p.target.start}`;
+      if (!pairStartAt.has(key)) pairStartAt.set(key, idx);
+    });
+    let resynced = false;
+    for (let k = ap + 1; k <= wEnd; k++) {
+      const oldIdx = paraBoundaryItem(k);
+      if (oldIdx < 0) continue;
+      const bSrc = paraSrcNext[k]?.[0];
+      const bTgt = paraTgtNext[k]?.[0];
+      if (bSrc === undefined || bTgt === undefined) continue;
+      const localIdx = pairStartAt.get(`${bSrc}:${bTgt}`) ?? -1;
+      if (localIdx < 0) continue;
+      windowItems = win.items.slice(0, localIdx);
+      prevResyncIdx = oldIdx;
+      newResyncIdx = fs + localIdx;
+      resynced = true;
+      break;
     }
+    if (resynced) break;
     if (wEnd === lastPara) {
       windowItems = win.items;
       prevResyncIdx = prevItems.length;
       newResyncIdx = fs + win.items.length;
       break;
     }
-    boundaryPara = wEnd + 1;
-    wEnd += 1;
+    wEnd = Math.min(lastPara, wEnd + step);
+    step *= 2;
   }
   if (!windowItems || prevResyncIdx < 0) return null;
+  // When the widened-back head re-paired to exactly the old items (no left merge happened), drop that deep-equal prefix so the
+  // untouched segments keep their old objects instead of the window's copies.
+  const sameRegion = (x: Pair['source'], y: Pair['source']): boolean =>
+    x.start === y.start && x.end === y.end && x.core_start === y.core_start && x.core_end === y.core_end;
+  const sameSpan = (x: Span, y: Span): boolean => x.start === y.start && x.end === y.end && x.text === y.text;
+  const sameInput = (a: SegmentInput, b: SegmentInput): boolean =>
+    a.pair.index === b.pair.index && a.pair.status === b.pair.status && a.pair.hard_cut === b.pair.hard_cut
+    && sameRegion(a.pair.source, b.pair.source) && sameRegion(a.pair.target, b.pair.target)
+    && a.range.source_start === b.range.source_start && a.range.source_end === b.range.source_end
+    && a.range.target_start === b.range.target_start && a.range.target_end === b.range.target_end
+    && a.sourceCore === b.sourceCore && a.targetCore === b.targetCore
+    && a.sourceHash === b.sourceHash && a.targetHash === b.targetHash && a.alignmentInput === b.alignmentInput
+    && ((a.alignments === null && b.alignments === null)
+      || (a.alignments !== null && b.alignments !== null && a.alignments.length === b.alignments.length
+        && a.alignments.every((entry, i) => {
+          const other = b.alignments![i];
+          return !!other && sameSpan(entry.source, other.source)
+            && ((entry.target === null && other.target === null)
+              || (entry.target !== null && other.target !== null && sameSpan(entry.target, other.target)));
+        })));
+  let trim = 0;
+  while (trim < windowItems.length && fs + trim < prevResyncIdx) {
+    const fresh = windowItems[trim];
+    const old = prevItems[fs + trim];
+    if (!fresh || !old || !sameInput(fresh, old)) break;
+    trim += 1;
+  }
+  if (trim > 0) {
+    windowItems = windowItems.slice(trim);
+    fs += trim;
+  }
   const shiftRegion = (r: Pair['source']): Pair['source'] => ({
     start: scalarOffset(r.start + delta),
     end: scalarOffset(r.end + delta),
@@ -1236,6 +1288,7 @@ function reconcileLongFast(
   if (inc.side === 'source' ? targetSplice !== null : splice !== null) return null;
   const activeSplice = inc.side === 'source' ? splice : targetSplice;
   if (!activeSplice) return null;
+  if (activeSplice.start !== inc.splice.start || activeSplice.oldEnd !== inc.splice.oldEnd || activeSplice.newEnd !== inc.splice.newEnd) return null;
   const sourceSplice: Splice | null = inc.side === 'source' ? activeSplice : null;
   const targetSpliceActive: Splice | null = inc.side === 'target' ? activeSplice : null;
   if (inc.poolNewEnd - inc.windowItemStart !== inc.poolPrevEnd - inc.poolPrevStart) return null;
