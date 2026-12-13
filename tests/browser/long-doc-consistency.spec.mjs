@@ -6,24 +6,22 @@
 import { test, expect } from '@playwright/test';
 import { expectEditorValue, fillEditor, readEditorValue } from '../helpers/editor.mjs';
 import { msg } from '../../lib/messages.ts';
-import { downloadFrom, fillPair, openWorkbench, termPair } from '../helpers/semantic-routes.mjs';
+import { downloadFrom, fillPair, openWorkbench } from '../helpers/semantic-routes.mjs';
 
 const M = msg('zh');
 const CAPS = ['structure-check-v1'];
 const STATE = ['current', 'current', 'current', 'current'];
 
-// Layer 1 answer: one finding on each segment's first 今汐 / Jinhsi occurrence, so both editors carry real marks.
-const termSpan = (text, needle) => {
-  const at = text.indexOf(needle);
-  return at < 0 ? null : { start: at, end: at + needle.length, text: needle };
-};
-const structure = body => ({
-  request_id: 'synthetic-structure', check_version: 'structure-check-v1', checks: ['numbers'],
-  segments: body.segments.map((segment, index) => ({
-    index, segment_id: segment.segment_id, omitted_findings: 0,
-    layout: { source_paragraphs: 1, target_paragraphs: 1, source_lines: 1, target_lines: 1 },
-    findings: [{ rule_id: 'number_missing', source_span: termSpan(segment.source, '今汐'), target_span: termSpan(segment.target, 'Jinhsi') }],
-  })),
+// Long 4-paragraph fixture whose sole real Layer 1 finding per segment is a missing
+// `{0}` placeholder at offset 0 (no unmatched digits), while keeping `今汐` / `Jinhsi`
+// in every segment for term checks. Verified locally by the WASM kernel with 0 HTTP calls.
+const ZH_WORDS = ['甲', '乙', '丙', '丁'];
+const EN_WORDS = ['Alpha', 'Beta', 'Gamma', 'Delta'];
+const longBodyZh = i => Array.from({ length: 80 }, () => `本段${ZH_WORDS[i]}内容用于长稿一致性测试句子。`).join('');
+const longBodyEn = i => Array.from({ length: 34 }, () => `Paragraph ${EN_WORDS[i]} consistency test sentence text. `).join('').trim();
+const structurePair = (n = 4) => ({
+  source: Array.from({ length: n }, (_, i) => `{0}今汐在${ZH_WORDS[i]}段出场。${longBodyZh(i)}`).join('\n\n'),
+  target: Array.from({ length: n }, (_, i) => `Jinhsi appears in section ${EN_WORDS[i]}. ${longBodyEn(i)}`).join('\n\n'),
 });
 
 /** Rendered marks with their document offsets, read straight from the CM6 view (BMP-only fixture, so offsets are scalars). */
@@ -53,16 +51,17 @@ async function runStructure(page, expectedRows) {
 const undo = page => page.getByRole('button', { name: M.review.undo, exact: true }).click();
 
 test('structure highlights stay aligned through separator, in-core, cross-segment and multi-change edits', async ({ page }) => {
-  const { source, target } = termPair(4);
-  await openWorkbench(page, { capabilities: CAPS, structure });
+  const { source, target } = structurePair(4);
+  const rec = await openWorkbench(page, { capabilities: CAPS });
   await fillPair(page, source, target);
   await expect(page.locator('.segment-chip')).toHaveCount(4);
   await runStructure(page, 4);
+  expect(rec.structure).toHaveLength(0);
 
   const offsets = offsetsOf(source);
   const base = await marks(page);
   expect(base.length).toBeGreaterThan(0);
-  expect(base.map(mark => mark.text)).toEqual(base.map(() => '今汐'));
+  expect(base.map(mark => mark.text)).toEqual(base.map(() => '{0}'));
   for (const mark of base) expect(offsets).toContain(mark.from);
 
   // 1) Whitespace between two segments: outside every core, so no result is invalidated. Marks after the insertion
@@ -127,8 +126,8 @@ test('structure highlights stay aligned through separator, in-core, cross-segmen
 });
 
 test('repeated edit, segment switch, undo and redo keep segment order, review state and marks aligned', async ({ page }) => {
-  const { source, target } = termPair(4);
-  const rec = await openWorkbench(page, { capabilities: CAPS, structure });
+  const { source, target } = structurePair(4);
+  const rec = await openWorkbench(page, { capabilities: CAPS });
   await fillPair(page, source, target);
   const chips = page.locator('.segment-chip');
   await expect(chips).toHaveCount(4);
@@ -139,6 +138,7 @@ test('repeated edit, segment switch, undo and redo keep segment order, review st
   await expect(page.locator('.run-phase')).toHaveAttribute('data-run-state', 'done');
   expect(await states(page)).toEqual(STATE);
   await runStructure(page, 4);
+  expect(rec.structure).toHaveLength(0);
   const baseMarks = await marks(page);
   const baseText = await readEditorValue(page, '#review-source');
   const baseSaved = JSON.parse((await downloadFrom(page, '保存稿件')).text);
@@ -159,7 +159,7 @@ test('repeated edit, segment switch, undo and redo keep segment order, review st
     const after = await marks(page);
     expect(after.some(mark => mark.from === offsets[index])).toBe(false);
     for (const mark of after) {
-      expect(mark.text).toBe('今汐');
+      expect(mark.text).toBe('{0}');
       expect(offsetsOf(await readEditorValue(page, '#review-source'))).toContain(mark.from);
     }
 

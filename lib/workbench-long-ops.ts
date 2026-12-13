@@ -28,13 +28,14 @@ import { remapForSplice } from './manuscript.js';
 import { makeSemanticDecision } from './semantic-decisions.js';
 import { applySemanticSuggestion } from './semantic-review.js';
 import { isHandled, issueStatus, occurrenceKey, removeDecision, upsertDecision } from './semantic-state.js';
-import { CAPABILITY_STRUCTURE_CHECK, validStructureCheckResponse } from './structure-check.js';
+import { CAPABILITY_STRUCTURE_CHECK } from './structure-check.js';
+import { runStructureChecksLocalFirst } from './structure-check-runner.ts';
 import {
   validTargetedRepairResponse,
   validTargetedReviewResponse,
   verifyTargetedRepairIdentity,
 } from './targeted-review.js';
-import { emptyStructure, structurePlan, type StructureFinding, type StructureState } from './structure-layer.ts';
+import { emptyStructure, structurePlan } from './structure-layer.ts';
 import { scalarOffset } from './workbench-model.ts';
 import type {
   Decision, Draft, ParagraphCut, Region, SemanticDecisionCommand, SemanticDecisionResult,
@@ -56,35 +57,37 @@ export async function runStructureChecks(host: WorkbenchHost): Promise<void> {
   host.rt.structureAbort = abort;
   const epoch = host.rt.documentEpoch;
   const live = () => !host.rt.disposed && !abort.signal.aborted && host.rt.documentEpoch === epoch && host.rt.structureAbort === abort;
-  const keyOf = new Map(items.map(item => [item.id, item.key]));
-  const results: StructureState['results'] = {};
-  let checks: string[] = [];
   host.setState({ structure: { ...state.structure, phase: 'running', error: null } });
   try {
-    for (const batch of batches) {
-      const { response, value } = await host.post('/api/structure-checks', batch, { signal: abort.signal, allowInvalidJson: true });
-      if (!live()) return;
-      host.onPoolRefresh();
-      const body = value && typeof value === 'object' ? value as Record<string, unknown> : null;
-      if (!response.ok) {
-        const failure = runFailure(response, body);
-        host.setState({ structure: { phase: 'failed', results, skipped: skipped.length, checks, error: { reason: failure.code, ...(failure.requestId ? { requestId: failure.requestId } : {}) } } });
-        return;
-      }
-      if (!validStructureCheckResponse(body, batch)) {
-        host.setState({ structure: { phase: 'failed', results, skipped: skipped.length, checks, error: { reason: 'responseInvalid' } } });
-        return;
-      }
-      const answer = body as { checks: string[]; segments: { segment_id: string; findings: StructureFinding[]; omitted_findings: number; layout: StructureState['results'][string]['layout'] }[] };
-      checks = answer.checks;
-      for (const segment of answer.segments) {
-        const key = keyOf.get(segment.segment_id);
-        if (key) results[key] = { findings: segment.findings, omitted: segment.omitted_findings, layout: segment.layout };
-      }
+    const outcome = await runStructureChecksLocalFirst({
+      host,
+      items,
+      batches,
+      signal: abort.signal,
+      isLive: live,
+    });
+    if (outcome.status === 'aborted' || !live()) return;
+    if (outcome.status === 'failed') {
+      host.setState({
+        structure: {
+          phase: 'failed',
+          results: outcome.results,
+          skipped: skipped.length,
+          checks: outcome.checks,
+          error: outcome.error,
+        },
+      });
+      return;
     }
-    host.setState({ structure: { phase: 'done', results, skipped: skipped.length, checks, error: null } });
-  } catch {
-    if (live()) host.setState({ structure: { phase: 'failed', results, skipped: skipped.length, checks, error: { reason: 'requestFailed' } } });
+    host.setState({
+      structure: {
+        phase: 'done',
+        results: outcome.results,
+        skipped: skipped.length,
+        checks: outcome.checks,
+        error: null,
+      },
+    });
   } finally {
     if (host.rt.structureAbort === abort) host.rt.structureAbort = null;
   }

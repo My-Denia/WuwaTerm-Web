@@ -6,8 +6,9 @@ import { remapForSplice, remapForTargetFill, validAlignments, type AlignmentRema
 import { SEGMENT_LIMIT, alignmentsLeaveGaps, core, paragraphRanges, segmentText } from './segmentation.ts';
 import { contextBefore, fitRequestBody, initialRun, selectPrecedents } from './semantic-run.js';
 import { semanticSegmentViews } from './semantic-state.js';
-import { CAPABILITY_STRUCTURE_CHECK, STRUCTURE_LIMITS, structureCheckBatches, validStructureCheckResponse } from './structure-check.js';
-import type { StructureFinding, StructureState } from './structure-layer.ts';
+import { CAPABILITY_STRUCTURE_CHECK, STRUCTURE_LIMITS, structureCheckBatches } from './structure-check.js';
+import { runStructureChecksLocalFirst } from './structure-check-runner.ts';
+import type { StructureState } from './structure-layer.ts';
 import type { TmServiceBasis } from './tm-live-provenance.ts';
 import { applySegmentSuggestionResult, segmentParagraphs } from './tm-segment.ts';
 import {
@@ -751,55 +752,36 @@ export async function startIncrementalTmTranslateRun(
           if (item?.segmentIndex !== undefined) demotedSet.add(item.segmentIndex);
         }
 
-        let checkFailed = false;
         const checkedSegmentIndices = new Set<number>();
-        for (const batch of batches) {
-          try {
-            const { response, value } = await host.post('/api/structure-checks', batch, {
-              signal: abort.signal,
-              allowInvalidJson: true,
-            });
-            if (!live()) return true;
-            host.onPoolRefresh();
-            const body = value && typeof value === 'object' ? value as Record<string, unknown> : null;
-            if (!response.ok || !validStructureCheckResponse(body, batch)) {
-              checkFailed = true;
-              structureError = response.ok
-                ? { reason: 'responseInvalid' }
-                : { reason: runFailure(response, body).code };
-              break;
+        const outcome = await runStructureChecksLocalFirst({
+          host,
+          items: checkItems,
+          batches,
+          signal: abort.signal,
+          isLive: live,
+        });
+        if (outcome.status === 'aborted' || !live()) return true;
+
+        if (outcome.checks.length > 0) {
+          structureChecks = outcome.checks;
+        }
+        for (const id of outcome.checkedIds) {
+          const item = byId.get(id);
+          const result = item ? outcome.results[item.key] : undefined;
+          if (!item || !result) continue;
+          mergedStructureResults[item.key] = result;
+          if (item.segmentIndex !== undefined) {
+            checkedSegmentIndices.add(item.segmentIndex);
+            if (result.findings.length > 0 || result.omitted > 0) {
+              demotedSet.add(item.segmentIndex);
             }
-            const answer = body as {
-              checks: string[];
-              segments: { segment_id: string; findings: StructureFinding[]; omitted_findings: number; layout: StructureState['results'][string]['layout'] }[];
-            };
-            structureChecks = answer.checks;
-            for (const segment of answer.segments) {
-              const item = byId.get(segment.segment_id);
-              if (!item) continue;
-              mergedStructureResults[item.key] = {
-                findings: segment.findings,
-                omitted: segment.omitted_findings,
-                layout: segment.layout,
-              };
-              if (item.segmentIndex !== undefined) {
-                checkedSegmentIndices.add(item.segmentIndex);
-                if (segment.findings.length > 0 || segment.omitted_findings > 0) {
-                  demotedSet.add(item.segmentIndex);
-                }
-              }
-            }
-          } catch {
-            if (!live()) return true;
-            checkFailed = true;
-            structureError = { reason: 'requestFailed' };
-            break;
           }
         }
 
-        if (checkFailed) {
+        if (outcome.status === 'failed') {
           structureCheckStatus = 'failed';
           structurePhase = 'failed';
+          structureError = outcome.error;
           for (const unit of appliedReusedUnits) {
             if (!checkedSegmentIndices.has(unit.segmentIndex)) {
               demotedSet.add(unit.segmentIndex);

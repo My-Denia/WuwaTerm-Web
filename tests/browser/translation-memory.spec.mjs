@@ -855,7 +855,7 @@ test('direct /api/dictionary identity, P1-03 partial-target guard, and batch inc
   await expectEditorValue(page, '#review-target', "First: Jinhsi Energy Regen +10%.\n\nLast: ATK +30%.");
 
   // Now clear target and run incremental translation on identical 3-paragraph source:
-  // all 3 segments reuse from verified TM with 0 /api/translations calls, 1 Layer 1 structure check, and non-text receipt!
+  // all 3 segments reuse from verified TM with 0 /api/translations calls, 0 /api/structure-checks HTTP calls (verified locally via WASM), and non-text receipt!
   await fillEditor(page, '#review-target', '');
   await page.getByRole('button', { name: m.review.translateIdle, exact: true }).click();
   await expectEditorValue(
@@ -864,7 +864,7 @@ test('direct /api/dictionary identity, P1-03 partial-target guard, and batch inc
     'First: Jinhsi Energy Regen +10%.\n\nMiddle: CRIT Rate +20%.\n\nLast: ATK +30%.',
   );
   expect(traffic.translations).toHaveLength(0);
-  expect(traffic.structureChecks).toBe(1);
+  expect(traffic.structureChecks).toBe(0);
   await openInspectorTab(page, 'review');
   const receipt = page.getByTestId('tm-run-receipt');
   await expect(receipt).toBeVisible();

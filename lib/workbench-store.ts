@@ -18,6 +18,7 @@ import { msg } from './messages.ts';
 import { CAPABILITY_TRANSLATION_CONTEXT } from './semantic-review.js';
 import { longHoldsWork } from './semantic-state.js';
 import type { StructureState } from './structure-layer.ts';
+import type { LocalStructureChecker, StructureKernelClient } from './structure-worker-client.ts';
 import type { TmServiceBasis } from './tm-live-provenance.ts';
 import type { TmEntry } from './translation-memory.ts';
 import type { UiLanguage } from './ui-language.ts';
@@ -114,6 +115,10 @@ export type WorkbenchControllerOptions = {
   getTmEntries?: () => readonly TmEntry[];
   /** Freshly resolves live server dictionary identity before batch TM auto-reuse; must fail closed when unavailable. */
   resolveTmAutoReuseBasis?: (latest: Snapshot | null) => Promise<TmServiceBasis>;
+  /** Optional local structure-check runner override (defaults to the lazy WASM Web Worker client). */
+  localStructureCheck?: LocalStructureChecker;
+  /** Disable spawning the local WASM Web Worker (forces transparent HTTP fallback). */
+  disableLocalStructureWorker?: boolean;
 };
 
 export type WorkbenchSnapshot = {
@@ -247,6 +252,7 @@ export type WorkbenchRuntimeState = {
   capabilitiesAbort: AbortController | null;
   capabilitiesPromise: Promise<string[]> | null;
   structureAbort: AbortController | null;
+  structureWorker: StructureKernelClient | null;
   targetedAbort: AbortController | null;
   tmPrepareAbort: AbortController | null;
   tmPrepareGeneration: number;
@@ -269,6 +275,7 @@ export type WorkbenchHost = {
   readonly onPoolRefresh: () => void;
   readonly uid: () => string;
   readonly resolveTmAutoReuseBasis: (latest: Snapshot | null) => Promise<TmServiceBasis>;
+  readonly runLocalStructureChecks: LocalStructureChecker;
   readonly rt: WorkbenchRuntimeState;
   getState(): WorkbenchSnapshot;
   setState(update: Partial<WorkbenchSnapshot>): void;
