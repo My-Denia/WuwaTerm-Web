@@ -9,8 +9,9 @@ import {
   TM_ORIGIN_HUMAN,
   TM_SCHEMA_VERSION,
   TranslationMemoryError,
+  buildTmLookupIndex,
   confirmTranslationMemoryEntry,
-  matchTranslationMemory,
+  matchTmLookupIndex,
   mergeTranslationMemoryEntries,
   parseTranslationMemoryBytes,
   recheckTmMatchFreshness,
@@ -158,17 +159,22 @@ export function MyMemory({
     && deferredQuery.sourceText === currentQuery.sourceText
     && deferredQuery.prevSource === currentQuery.prevSource
     && deferredQuery.nextSource === currentQuery.nextSource;
+  // One snapshot index per `entries` array: keystrokes and segment switches
+  // below only re-query the buckets instead of re-normalizing and
+  // re-masking every entry on each render. A new `entries` array rebuilds
+  // the index, so lookups never read a stale snapshot.
+  const tmIndex = useMemo(() => buildTmLookupIndex(entries), [entries]);
   const matchBundle = useMemo(
     () => ({
       query: deferredQuery,
-      matches: matchTranslationMemory(entries, deferredQuery.sourceText, direction, {
+      matches: matchTmLookupIndex(tmIndex, deferredQuery.sourceText, direction, {
         prevSource: deferredQuery.prevSource,
         nextSource: deferredQuery.nextSource,
         currentTermsDbRevision,
         currentGameVersion,
       }),
     }),
-    [entries, deferredQuery, direction, currentTermsDbRevision, currentGameVersion],
+    [tmIndex, deferredQuery, direction, currentTermsDbRevision, currentGameVersion],
   );
   const matches = matchBundle.matches;
   const directionLabel = direction === 'en' ? t.directionEn : t.directionZh;
