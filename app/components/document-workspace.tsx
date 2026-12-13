@@ -22,7 +22,7 @@ import { isSelfHosted } from '../../lib/ui-runtime';
 import { resolveTmAutoReuseBasisFromRuntime } from '../../lib/tm-live-provenance';
 import { semanticSegmentViews } from '../../lib/semantic-state.js';
 import { semanticMsg } from '../../lib/semantic-messages';
-import { createWorkbenchController, documentSignature, isRunActive, workPresent } from '../../lib/workbench-controller';
+import { createWorkbenchController, isRunActive, snapshotMatchesDocument, workPresent } from '../../lib/workbench-controller';
 import type { Finding, PairView, PendingWorkfile, Resolution, Span } from '../../lib/workbench-model';
 import type { EditorEdit, EditorSurfaceHandle } from './editor-surface';
 import { INITIAL_KNOWLEDGE_PERSISTED, type KnowledgeLookupPersisted, type KnowledgeLookupRequestManager } from './knowledge-lookup';
@@ -179,7 +179,7 @@ export function DocumentWorkspace() {
     [reconciled],
   );
   const current = useMemo(
-    () => !!latest?.trusted && phase === 'success' && latest.signature === documentSignature(draft, ready),
+    () => !!latest?.trusted && phase === 'success' && snapshotMatchesDocument(latest, draft, ready),
     [latest, phase, draft, ready],
   );
   const sourceLength = useMemo(() => scalarLength(source), [source]);

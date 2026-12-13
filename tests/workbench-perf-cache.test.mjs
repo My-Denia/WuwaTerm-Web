@@ -5,7 +5,11 @@ import { RuntimeStore } from '../lib/runtime-store.ts';
 import { CAPABILITY_DICTIONARY_IDENTITY } from '../lib/semantic-review.js';
 import { structurePlan, structureViews } from '../lib/structure-layer.ts';
 import { scalarOffset } from '../lib/workbench-model.ts';
-import { documentSignature } from '../lib/workbench-store.ts';
+import {
+  historyEntryMatchesLive,
+  liveSegmentMatchesView,
+  snapshotMatchesDocument,
+} from '../lib/workbench-store.ts';
 import { proxyDictionaryRequest, proxyTermsRequest } from '../lib/wuwaterm-proxy.js';
 import { createPool, fixtureEnvironment } from './helpers/pool-fixture.mjs';
 
@@ -278,7 +282,7 @@ test('proxyTermsRequest never caches upstream errors or schema-mismatch response
   }
 });
 
-test('documentSignature detects every draft and resolution change without serializing full manuscript text', () => {
+test('snapshotMatchesDocument detects every draft and resolution change by direct comparison', () => {
   const alignA = {
     source: { start: scalarOffset(0), end: scalarOffset(4), text: '今汐巡查' },
     target: { start: scalarOffset(0), end: scalarOffset(14), text: 'Jinhsi patrols' },
@@ -294,8 +298,9 @@ test('documentSignature detects every draft and resolution change without serial
     alignments: [alignA, alignB],
   };
   const baseRes = [{ mention_id: '0:2:今汐', choice: 'official_pair', candidate_id: 'c1' }];
+  const baseSnapshot = { ...baseDraft, resolutions: baseRes };
 
-  // Distinct objects and freshly materialized strings with identical content match exactly.
+  // Distinct objects and freshly materialized strings with identical content match.
   const clonedDraft = {
     source: ['今汐', '巡查', '声骸'].join(''),
     target: ['Jinhsi', ' patrols'].join(''),
@@ -311,52 +316,80 @@ test('documentSignature detects every draft and resolution change without serial
       },
     ],
   };
-  const baseSig = documentSignature(baseDraft, baseRes);
-  assert.equal(documentSignature(clonedDraft, [{ mention_id: '0:2:今汐', choice: 'official_pair', candidate_id: 'c1' }]), baseSig);
+  assert.equal(snapshotMatchesDocument(baseSnapshot, clonedDraft, [{ mention_id: '0:2:今汐', choice: 'official_pair', candidate_id: 'c1' }]), true);
+  assert.equal(snapshotMatchesDocument(null, baseDraft, baseRes), false);
+  assert.equal(snapshotMatchesDocument({ ...baseDraft, resolutions: null }, baseDraft, []), false);
 
-  // Every field and boundary change must produce a distinct signature.
-  const variants = [
-    documentSignature({ ...baseDraft, source: '今汐巡查声骸。' }, baseRes),
-    documentSignature({ ...baseDraft, target: 'Jinhsi patrols.' }, baseRes),
-    documentSignature({ ...baseDraft, direction: 'zh' }, baseRes),
-    documentSignature({ ...baseDraft, alignments: null }, baseRes),
-    documentSignature({ ...baseDraft, alignments: [] }, baseRes),
-    documentSignature({ ...baseDraft, alignments: [alignB, alignA] }, baseRes),
-    documentSignature({ ...baseDraft, alignments: [{ ...alignA, target: { ...alignA.target, end: scalarOffset(13) } }, alignB] }, baseRes),
-    documentSignature({ ...baseDraft, alignments: [alignA, { ...alignB, target: { start: scalarOffset(0), end: scalarOffset(0), text: '' } }] }, baseRes),
-    documentSignature(baseDraft, []),
-    documentSignature(baseDraft, [{ mention_id: '0:2:今汐', choice: 'not_a_term' }]),
-  ];
-  for (const variant of variants) assert.notEqual(variant, baseSig);
-  assert.equal(new Set([baseSig, ...variants]).size, variants.length + 1);
+  // Every draft, alignment, and resolution mutation must invalidate the match.
+  assert.equal(snapshotMatchesDocument(baseSnapshot, { ...baseDraft, source: '今汐巡查声骸。' }, baseRes), false);
+  assert.equal(snapshotMatchesDocument(baseSnapshot, { ...baseDraft, target: 'Jinhsi patrols.' }, baseRes), false);
+  assert.equal(snapshotMatchesDocument(baseSnapshot, { ...baseDraft, direction: 'zh' }, baseRes), false);
+  assert.equal(snapshotMatchesDocument(baseSnapshot, { ...baseDraft, alignments: null }, baseRes), false);
+  assert.equal(snapshotMatchesDocument(baseSnapshot, { ...baseDraft, alignments: [] }, baseRes), false);
+  assert.equal(snapshotMatchesDocument({ ...baseDraft, alignments: null, resolutions: [] }, { ...baseDraft, alignments: [] }, []), false);
+  assert.equal(snapshotMatchesDocument(baseSnapshot, { ...baseDraft, alignments: [alignB, alignA] }, baseRes), false);
+  assert.equal(snapshotMatchesDocument(baseSnapshot, { ...baseDraft, alignments: [{ ...alignA, target: { ...alignA.target, end: scalarOffset(13) } }, alignB] }, baseRes), false);
+  assert.equal(snapshotMatchesDocument(baseSnapshot, { ...baseDraft, alignments: [alignA, { ...alignB, target: { start: scalarOffset(0), end: scalarOffset(0), text: '' } }] }, baseRes), false);
+  assert.equal(snapshotMatchesDocument(baseSnapshot, baseDraft, []), false);
+  assert.equal(snapshotMatchesDocument(baseSnapshot, baseDraft, [{ mention_id: '0:2:今汐', choice: 'not_a_term' }]), false);
+  assert.equal(snapshotMatchesDocument(baseSnapshot, baseDraft, [{ mention_id: '0:2:今汐', choice: 'official_pair', candidate_id: 'c2' }]), false);
 
-  // Field boundaries, CRLF vs LF, trailing NUL, astral emoji, and lone surrogates stay distinct.
-  const edgeSigs = [
-    documentSignature({ source: 'a', target: 'bc', direction: 'en', alignments: null }, []),
-    documentSignature({ source: 'ab', target: 'c', direction: 'en', alignments: null }, []),
-    documentSignature({ source: 'a\nb', target: '', direction: 'en', alignments: null }, []),
-    documentSignature({ source: 'a\r\nb', target: '', direction: 'en', alignments: null }, []),
-    documentSignature({ source: 'abc', target: '', direction: 'en', alignments: null }, []),
-    documentSignature({ source: 'abc\0', target: '', direction: 'en', alignments: null }, []),
-    documentSignature({ source: '\uD800', target: '', direction: 'en', alignments: null }, []),
-    documentSignature({ source: '\uD801', target: '', direction: 'en', alignments: null }, []),
-    documentSignature({ source: '\uFFFD', target: '', direction: 'en', alignments: null }, []),
-    documentSignature({ source: '😀', target: '', direction: 'en', alignments: null }, []),
-    documentSignature({ source: '😁', target: '', direction: 'en', alignments: null }, []),
-  ];
-  assert.equal(new Set(edgeSigs).size, edgeSigs.length);
+  // Exact UTF-16 equality distinguishes CRLF vs LF, trailing NUL, astral emoji, and lone surrogates.
+  assert.equal(snapshotMatchesDocument({ source: 'a\nb', target: '', direction: 'en', alignments: null, resolutions: [] }, { source: 'a\r\nb', target: '', direction: 'en', alignments: null }, []), false);
+  assert.equal(snapshotMatchesDocument({ source: 'abc', target: '', direction: 'en', alignments: null, resolutions: [] }, { source: 'abc\0', target: '', direction: 'en', alignments: null }, []), false);
+  assert.equal(snapshotMatchesDocument({ source: '\uD800', target: '', direction: 'en', alignments: null, resolutions: [] }, { source: '\uD801', target: '', direction: 'en', alignments: null }, []), false);
+  assert.equal(snapshotMatchesDocument({ source: '\uD800', target: '', direction: 'en', alignments: null, resolutions: [] }, { source: '\uFFFD', target: '', direction: 'en', alignments: null }, []), false);
+  assert.equal(snapshotMatchesDocument({ source: '😀', target: '', direction: 'en', alignments: null, resolutions: [] }, { source: '😁', target: '', direction: 'en', alignments: null }, []), false);
 
-  // 2,000-paragraph long manuscript: compact signature, exact cache hit on clones, detects 1-char mid-document edit.
+  // 2,000-paragraph long manuscript: exact match on clones and immediate invalidation on a 1-char mid-edit.
   const paragraphs = Array.from({ length: 2000 }, (_, i) => `第${i}段：今汐与声骸共同守望今州城。`);
   const longSource = paragraphs.join('\n\n');
   const longTarget = Array.from({ length: 2000 }, (_, i) => `Paragraph ${i}: Jinhsi and Echoes watch over Jinzhou.`).join('\n\n');
   const longDraft = { source: longSource, target: longTarget, direction: 'en', alignments: null };
-  const sig1 = documentSignature(longDraft, []);
-  const sig2 = documentSignature({ ...longDraft, source: `${longSource}` }, []);
-  assert.equal(sig1, sig2);
-  assert.ok(sig1.length < 256, `expected compact signature, got length ${sig1.length}`);
+  const longSnap = { ...longDraft, resolutions: [] };
+  assert.equal(snapshotMatchesDocument(longSnap, { ...longDraft, source: `${longSource}` }, []), true);
+  paragraphs[1000] = '第1000段：今汐与声骸共同守望今州城！';
+  assert.equal(snapshotMatchesDocument(longSnap, { ...longDraft, source: paragraphs.join('\n\n') }, []), false);
+});
 
-  paragraphs[1000] = `第1000段：今汐与声骸共同守望今州城！`;
-  const editedSig = documentSignature({ ...longDraft, source: paragraphs.join('\n\n') }, []);
-  assert.notEqual(editedSig, sig1);
+test('deferred-view live identity guards reject shifted segment and stale history actions', () => {
+  const segA = { s: `${'甲'.repeat(1100)}今汐`, t: `${'a'.repeat(1100)}Jinhsi` };
+  const segB = { s: `${'乙'.repeat(1100)}声骸`, t: `${'b'.repeat(1100)}Echo` };
+  const segC = { s: `${'丙'.repeat(1100)}今州`, t: `${'c'.repeat(1100)}Jinzhou` };
+  const beforeDraft = {
+    source: `${segA.s}\n\n${segB.s}`,
+    target: `${segA.t}\n\n${segB.t}`,
+    direction: 'en',
+    alignments: null,
+  };
+  const deferredViewSegB = { index: 1, sCore: segB.s, tCore: segB.t };
+  assert.equal(liveSegmentMatchesView(beforeDraft, deferredViewSegB), true);
+
+  // Inserting a paragraph before segment 1 shifts old segment 1 to index 2: live index 1 is now a different segment.
+  const shiftedDraft = {
+    source: `${segC.s}\n\n${segA.s}\n\n${segB.s}`,
+    target: `${segC.t}\n\n${segA.t}\n\n${segB.t}`,
+    direction: 'en',
+    alignments: null,
+  };
+  assert.equal(liveSegmentMatchesView(shiftedDraft, deferredViewSegB), false);
+
+  // Editing segment 1 in place invalidates its stale view while keeping untouched segment 0 valid.
+  const editedDraft = {
+    source: `${segA.s}\n\n${segB.s}！`,
+    target: `${segA.t}\n\n${segB.t}`,
+    direction: 'en',
+    alignments: null,
+  };
+  assert.equal(liveSegmentMatchesView(editedDraft, deferredViewSegB), false);
+  assert.equal(liveSegmentMatchesView(editedDraft, { index: 0, sCore: segA.s, tCore: segA.t }), true);
+
+  // History [A, B, C]: removing A shifts B to position 0, so a stale position-0 action for A must be rejected.
+  const entryA = { source_hash: 'h-a', source_span: { start: scalarOffset(0), end: scalarOffset(2), text: '今汐' }, choice: 'not_a_term', candidate: null };
+  const entryB = { source_hash: 'h-b', source_span: { start: scalarOffset(0), end: scalarOffset(2), text: '声骸' }, choice: 'official_pair', candidate: { candidate_id: 'c2', zh: '声骸', en: 'Echo', category: 'term' } };
+  const entryC = { source_hash: 'h-c', source_span: { start: scalarOffset(0), end: scalarOffset(2), text: '今州' }, choice: 'not_a_term', candidate: null };
+  assert.equal(historyEntryMatchesLive([entryA, entryB, entryC], 0, entryA), true);
+  assert.equal(historyEntryMatchesLive([entryB, entryC], 0, entryA), false);
+  assert.equal(historyEntryMatchesLive([entryB, entryC], 0, { ...entryB, source_span: { ...entryB.source_span } }), true);
+  assert.equal(historyEntryMatchesLive([entryB, entryC], 5, entryB), false);
 });

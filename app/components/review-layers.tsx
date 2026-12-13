@@ -275,7 +275,7 @@ export function TargetedReviewLayer({ doc, snapshot, lang, pool, locate, active 
         </p>
         <div className="finding-actions">
           <button type="button" className="text-button" onClick={() => locate('source', span)}>{m.review.jumpSource}</button>
-          {long && <button type="button" className="text-button" onClick={() => doc.selectLongSegment(flag.index)}>{l.trSelectSegment}</button>}
+          {long && <button type="button" className="text-button" onClick={() => { if (doc.getSnapshot().draft === deferred.draft) doc.selectLongSegment(flag.index); }}>{l.trSelectSegment}</button>}
         </div>
       </article>;
     })}

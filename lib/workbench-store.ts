@@ -6,7 +6,7 @@ import {
   projectPromptReferences,
   validPromptReferences,
 } from './knowledge-query.js';
-import { workfileParts, type TargetedReviewState } from './long-review.ts';
+import { sameAlignments, segmentInputs, workfileParts, type TargetedReviewState } from './long-review.ts';
 import {
   MAX_V4_CHOICES,
   canonicalManuscript,
@@ -26,7 +26,7 @@ import { semanticWorkfileParts } from './workbench-persistence.ts';
 import type {
   Choice, DocumentCheckpoint, DocumentPhase, Draft, DraftEditSplices, ErrorState,
   LongCtx, LongState, NoticeState, Pair, PairView, PromptReferenceRecord, PromptReferencesData,
-  RunItem, RunKind, RunState, SemanticActionRecord, SemanticState, SessionBasis, Snapshot, Span,
+  Resolution, RunItem, RunKind, RunState, SemanticActionRecord, SemanticState, SessionBasis, Snapshot, Span,
   TmRunReceipt, TranslationRetrievalMode, Undo,
 } from './workbench-model.ts';
 
@@ -319,125 +319,67 @@ export const defaultClock: WorkbenchClock = {
   clearInterval: id => globalThis.clearInterval(id as ReturnType<typeof setInterval>),
 };
 
-const TEXT_FINGERPRINT_CACHE_LIMIT = 16;
-const textFingerprintCache = new Map<string, string>();
-
-function rotl32(x: number, r: number): number {
-  return (x << r) | (x >>> (32 - r));
-}
-
-function fmix32(h: number): number {
-  h ^= h >>> 16;
-  h = Math.imul(h, 0x85ebca6b);
-  h ^= h >>> 13;
-  h = Math.imul(h, 0xc2b2ae35);
-  h ^= h >>> 16;
-  return h >>> 0;
+function sameResolutions(a: readonly Resolution[] | null, b: readonly Resolution[]): boolean {
+  if (a === b) return true;
+  if (a === null || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (x === y) continue;
+    if (!x || !y
+      || x.mention_id !== y.mention_id
+      || x.choice !== y.choice
+      || (x.candidate_id ?? undefined) !== (y.candidate_id ?? undefined)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
- * Allocation-free 128-bit MurmurHash3-x86-128 fingerprint over exact UTF-16 code units
- * (preserving lone surrogates, astral pairs, and CRLF vs LF) paired with exact UTF-16 length.
+ * Whether a stored report snapshot still matches the current draft and active resolutions by direct
+ * value comparison (no full-manuscript serialization or cache).
  */
-function fingerprintText(text: string): string {
-  const len = text.length;
-  const byteLen = len * 2;
-  let h1 = 0x9e3779b9;
-  let h2 = 0x85ebca6b;
-  let h3 = 0xc2b2ae35;
-  let h4 = 0x27d4eb2f;
-
-  const c1 = 0x239b961b;
-  const c2 = 0xab0e9789;
-  const c3 = 0x38b34ae5;
-  const c4 = 0xa1e38b93;
-
-  const blockEnd = len & ~7;
-  for (let i = 0; i < blockEnd; i += 8) {
-    let k1 = text.charCodeAt(i) | (text.charCodeAt(i + 1) << 16);
-    let k2 = text.charCodeAt(i + 2) | (text.charCodeAt(i + 3) << 16);
-    let k3 = text.charCodeAt(i + 4) | (text.charCodeAt(i + 5) << 16);
-    let k4 = text.charCodeAt(i + 6) | (text.charCodeAt(i + 7) << 16);
-
-    k1 = Math.imul(k1, c1); k1 = rotl32(k1, 15); k1 = Math.imul(k1, c2); h1 ^= k1;
-    h1 = rotl32(h1, 19); h1 = (h1 + h2) | 0; h1 = (Math.imul(h1, 5) + 0x561ccd1b) | 0;
-
-    k2 = Math.imul(k2, c2); k2 = rotl32(k2, 16); k2 = Math.imul(k2, c3); h2 ^= k2;
-    h2 = rotl32(h2, 17); h2 = (h2 + h3) | 0; h2 = (Math.imul(h2, 5) + 0x0bcaa747) | 0;
-
-    k3 = Math.imul(k3, c3); k3 = rotl32(k3, 17); k3 = Math.imul(k3, c4); h3 ^= k3;
-    h3 = rotl32(h3, 15); h3 = (h3 + h4) | 0; h3 = (Math.imul(h3, 5) + 0x96cd1c35) | 0;
-
-    k4 = Math.imul(k4, c4); k4 = rotl32(k4, 18); k4 = Math.imul(k4, c1); h4 ^= k4;
-    h4 = rotl32(h4, 13); h4 = (h4 + h1) | 0; h4 = (Math.imul(h4, 5) + 0x32ac3b17) | 0;
-  }
-
-  const rem = len - blockEnd;
-  if (rem > 0) {
-    let k1 = text.charCodeAt(blockEnd) | (rem > 1 ? text.charCodeAt(blockEnd + 1) << 16 : 0);
-    k1 = Math.imul(k1, c1); k1 = rotl32(k1, 15); k1 = Math.imul(k1, c2); h1 ^= k1;
-  }
-  if (rem > 2) {
-    let k2 = text.charCodeAt(blockEnd + 2) | (rem > 3 ? text.charCodeAt(blockEnd + 3) << 16 : 0);
-    k2 = Math.imul(k2, c2); k2 = rotl32(k2, 16); k2 = Math.imul(k2, c3); h2 ^= k2;
-  }
-  if (rem > 4) {
-    let k3 = text.charCodeAt(blockEnd + 4) | (rem > 5 ? text.charCodeAt(blockEnd + 5) << 16 : 0);
-    k3 = Math.imul(k3, c3); k3 = rotl32(k3, 17); k3 = Math.imul(k3, c4); h3 ^= k3;
-  }
-  if (rem > 6) {
-    let k4 = text.charCodeAt(blockEnd + 6);
-    k4 = Math.imul(k4, c4); k4 = rotl32(k4, 18); k4 = Math.imul(k4, c1); h4 ^= k4;
-  }
-
-  h1 ^= byteLen; h2 ^= byteLen; h3 ^= byteLen; h4 ^= byteLen;
-
-  h1 = (h1 + h2) | 0; h1 = (h1 + h3) | 0; h1 = (h1 + h4) | 0;
-  h2 = (h2 + h1) | 0; h3 = (h3 + h1) | 0; h4 = (h4 + h1) | 0;
-
-  h1 = fmix32(h1);
-  h2 = fmix32(h2);
-  h3 = fmix32(h3);
-  h4 = fmix32(h4);
-
-  h1 = (h1 + h2) | 0; h1 = (h1 + h3) | 0; h1 = (h1 + h4) | 0;
-  h2 = (h2 + h1) | 0; h3 = (h3 + h1) | 0; h4 = (h4 + h1) | 0;
-
-  return `${len.toString(36)}:${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}${(h3 >>> 0).toString(16).padStart(8, '0')}${(h4 >>> 0).toString(16).padStart(8, '0')}`;
+export function snapshotMatchesDocument(
+  snapshot: Pick<Snapshot, 'source' | 'target' | 'direction' | 'alignments' | 'resolutions'> | null | undefined,
+  draft: Draft,
+  resolutions: readonly Resolution[],
+): boolean {
+  if (!snapshot) return false;
+  return snapshot.direction === draft.direction
+    && snapshot.source === draft.source
+    && snapshot.target === draft.target
+    && sameAlignments(snapshot.alignments, draft.alignments)
+    && sameResolutions(snapshot.resolutions, resolutions);
 }
 
-function cachedTextFingerprint(text: string): string {
-  const cached = textFingerprintCache.get(text);
-  if (cached !== undefined) {
-    textFingerprintCache.delete(text);
-    textFingerprintCache.set(text, cached);
-    return cached;
-  }
-  const digest = fingerprintText(text);
-  if (textFingerprintCache.size >= TEXT_FINGERPRINT_CACHE_LIMIT) {
-    const oldest = textFingerprintCache.keys().next().value;
-    if (oldest !== undefined) textFingerprintCache.delete(oldest);
-  }
-  textFingerprintCache.set(text, digest);
-  return digest;
+/** Verify a deferred segment view still refers to the same segment index and core texts in the live draft. */
+export function liveSegmentMatchesView(
+  liveDraft: Draft,
+  expected: { index: number; sCore: string; tCore: string },
+): boolean {
+  const liveItem = segmentInputs(liveDraft).items[expected.index];
+  return !!liveItem
+    && liveItem.pair.index === expected.index
+    && liveItem.sourceCore === expected.sCore
+    && liveItem.targetCore === expected.tCore;
 }
 
-function alignmentSignature(alignments: Draft['alignments']): string {
-  if (alignments === null) return 'null';
-  if (alignments.length === 0) return '[]';
-  const parts = new Array<string>(alignments.length);
-  for (let i = 0; i < alignments.length; i += 1) {
-    const { source, target } = alignments[i];
-    const src = `${source.start},${source.end},${fingerprintText(source.text)}`;
-    const tgt = target === null ? 'null' : `${target.start},${target.end},${fingerprintText(target.text)}`;
-    parts[i] = `${src}>${tgt}`;
-  }
-  return `[${parts.join(';')}]`;
-}
-
-export function documentSignature(draft: Draft, resolutions: object[]): string {
-  const res = resolutions.length === 0 ? '[]' : JSON.stringify(resolutions);
-  return `v1|${draft.direction.length}:${draft.direction}|${cachedTextFingerprint(draft.source)}|${cachedTextFingerprint(draft.target)}|${alignmentSignature(draft.alignments)}|${res}`;
+/** Verify a deferred long-choice history position still refers to the same live history entry. */
+export function historyEntryMatchesLive(
+  liveHistory: readonly LongState['history'][number][],
+  position: number,
+  expectedEntry: LongState['history'][number],
+): boolean {
+  const current = liveHistory[position];
+  if (!current) return false;
+  if (current === expectedEntry) return true;
+  return current.source_hash === expectedEntry.source_hash
+    && current.source_span.start === expectedEntry.source_span.start
+    && current.source_span.end === expectedEntry.source_span.end
+    && current.source_span.text === expectedEntry.source_span.text
+    && current.choice === expectedEntry.choice
+    && (current.candidate?.candidate_id ?? null) === (expectedEntry.candidate?.candidate_id ?? null);
 }
 
 export function cleanSnapshot(snapshot: Snapshot) {

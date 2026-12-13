@@ -28,9 +28,9 @@ import { semanticExport, semanticFromWorkfile } from './workbench-persistence.ts
 import {
   canonicalOf,
   cleanSnapshot,
-  documentSignature,
   errorFrom,
   manuscriptBody,
+  snapshotMatchesDocument,
   workPresent,
   type WorkbenchHost,
 } from './workbench-store.ts';
@@ -88,7 +88,7 @@ export async function importFile(host: WorkbenchHost, file?: ImportFileLike): Pr
     const nextDraft: Draft = { source: value.source, target: value.target, direction: value.direction, alignments: value.alignments };
     const nextChoices = value.choices;
     const nextReports: Snapshot[] = value.history.map((s: Draft & { report: Report; resolutions?: Resolution[] }) => ({
-      ...s, resolutions: s.resolutions ?? null, trusted: false, signature: '',
+      ...s, resolutions: s.resolutions ?? null, trusted: false,
     }));
     const withSemantic = value.format === WORKFILE_FORMAT_V2 || value.format === WORKFILE_FORMAT_V3 || value.format === WORKFILE_FORMAT_V4
       || value.format === WORKFILE_FORMAT_V5;
@@ -219,7 +219,7 @@ export function exportResult(host: WorkbenchHost): ExportArtifact {
   const previous = reports.at(-2) ?? null;
   const reconciled = reconcileChoices(choices, draft, latest, imported);
   const ready = reconciled.flatMap(item => (item.resolution ? [item.resolution] : []));
-  const current = !!latest?.trusted && latest.signature === documentSignature(draft, ready) && phase === 'success';
+  const current = !!latest?.trusted && phase === 'success' && snapshotMatchesDocument(latest, draft, ready);
   const comparison = latest && previous ? compareReports(previous, latest) : null;
   const strip = (items: { label: string; reason: string }[]) => items.map(({ label, reason }) => ({ label, reason }));
   const long = segmentInputs(draft).long;
@@ -249,7 +249,7 @@ export function exportMarkdown(host: WorkbenchHost, lang: UiLanguage = host.getS
   const previous = reports.at(-2) ?? null;
   const reconciled = reconcileChoices(choices, draft, latest, imported);
   const ready = reconciled.flatMap(item => (item.resolution ? [item.resolution] : []));
-  const current = !!latest?.trusted && latest.signature === documentSignature(draft, ready) && phase === 'success';
+  const current = !!latest?.trusted && phase === 'success' && snapshotMatchesDocument(latest, draft, ready);
   const comparison = latest && previous ? compareReports(previous, latest) : null;
   const long = segmentInputs(draft).long;
   const parts = semanticExport(draft, semantic, basis, host.reviewFeatures());
