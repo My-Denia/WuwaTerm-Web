@@ -377,8 +377,13 @@ renderer are not migrated into it. Existing manuscript files remain usable in
 the workbench. In self-host mode, the runtime also stores confirmed translation
 memory entries in `tm.sqlite3` in the same directory as `WUWATERM_LOCAL_DB_PATH`
 (alongside the admission database), following the same `data/` persistence,
-mode-0600 permissions, and stop-before-copy backup/restore rules; the public
-Sites mode keeps zero browser storage. For a consistent quota backup, stop the Web process before
+mode-0600 permissions, and stop-before-copy backup/restore rules.
+
+Public Sites mode keeps translation memory in page memory. Only when you enable
+“Send personal references” does the browser save an opt-in flag in `localStorage`.
+The flag contains no manuscript text, terms or translations.
+
+For a consistent quota backup, stop the Web process before
 copying its SQLite databases, and restore them only while the process is stopped;
 retain their owner-only permissions. Keep the Core API's dictionary, device store
 and credentials under their own backup procedures.

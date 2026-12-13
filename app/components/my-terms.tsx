@@ -67,9 +67,10 @@ const scalars = (text: string) => Array.from(text).length;
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 /**
- * The person's own term list, kept in React page memory and nowhere else: no storage, no request, no part of the
- * manuscript. It reads the current source text and the document's direction and lists which entries occur in it. Import
- * and export are explicit file actions; a reload empties the list.
+ * The personal term list stays in page memory, outside the manuscript, and clears on reload.
+ * Editing and importing send no requests. Translation sends matching entries and notes only after
+ * explicit opt-in and only to a backend that supports personal references.
+ * Matches follow the current source text and direction. Import and export are explicit file actions.
  */
 export function MyTerms({ source, direction, entries, setEntries, open: controlledOpen, onOpenChange, draftSeed, externalFeedback, persisted, onPersistedChange }: Props) {
   const { lang } = useUiLanguage();
