@@ -52,6 +52,21 @@ const MATCH_RANK = {
   [TM_MATCH_NORMALIZED_EXACT]: 3,
 };
 
+const TM_INSTANT = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/;
+
+// Compares RFC 3339 UTC instants by whole second, then by the fractional
+// part right-padded to 9 digits. Date.parse would collapse valid
+// sub-millisecond fractions (1-9 digits) into a millisecond tie.
+function compareTmInstants(a, b) {
+  const ma = TM_INSTANT.exec(a);
+  const mb = TM_INSTANT.exec(b);
+  if (!ma || !mb) return 0;
+  if (ma[1] !== mb[1]) return ma[1] < mb[1] ? -1 : 1;
+  const fracA = (ma[2] ?? '').padEnd(9, '0');
+  const fracB = (mb[2] ?? '').padEnd(9, '0');
+  return fracA === fracB ? 0 : fracA < fracB ? -1 : 1;
+}
+
 // Test-only linear reference: scans every entry instead of using index
 // buckets, so a bucket/key omission in the index still fails these
 // differential assertions. It reuses only the exported primitives
@@ -99,7 +114,7 @@ function scanTmLookup(entries, source, direction, options = {}) {
     if (rankDiff !== 0) return rankDiff;
     const useDiff = b.match.entry.use_count - a.match.entry.use_count;
     if (useDiff !== 0) return useDiff;
-    const timeDiff = Date.parse(b.match.entry.updated_at) - Date.parse(a.match.entry.updated_at);
+    const timeDiff = compareTmInstants(b.match.entry.updated_at, a.match.entry.updated_at);
     if (timeDiff !== 0) return timeDiff;
     return a.order - b.order;
   });
@@ -374,6 +389,22 @@ test('lookup index is a snapshot of the list it was built from', () => {
     matchTmLookupIndex(buildTmLookupIndex(list), '快照句子', 'en').map(m => m.entry.target_text),
     ['after', 'before'],
   );
+});
+
+test('indexed lookup breaks updated_at ties at sub-millisecond precision like scan', () => {
+  // Same kind and use_count, same whole second: only the 9-digit fraction
+  // differs. The newer fraction must win even though it sits later in the
+  // list; a millisecond-precision comparison would tie and fall back to
+  // list order in the reference scan only.
+  const entries = [
+    makeEntry({ source_text: '亚毫秒句子', target_text: 'frac-1ns', updated_at: '2026-11-27T00:00:00.000000001Z' }),
+    makeEntry({ source_text: '亚毫秒句子', target_text: 'frac-2ns', updated_at: '2026-11-27T00:00:00.000000002Z' }),
+  ];
+  const index = buildTmLookupIndex(entries);
+  assert.deepEqual(kindsAndTargets(assertSameAsScan(index, entries, '亚毫秒句子', 'en')), [
+    ['exact', 'frac-2ns'],
+    ['exact', 'frac-1ns'],
+  ]);
 });
 
 test('indexed lookup matches scan on a deterministic 10000-entry sample', () => {
