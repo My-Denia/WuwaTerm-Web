@@ -252,7 +252,7 @@ export function WorkspaceInspector({
         {semanticOn && layer2.covered > 0 && <span className="overview-note" data-covered={layer2.covered}>{fill(sm.layers.ovCovered, { n: layer2.covered })}</span>}
         <button type="button" className="secondary-button" data-layer="3" data-on={styleOn ? 'true' : 'false'} onClick={() => scrollTo('#layer3-title')}>{styleOn ? sm.layers.ovL3On : sm.layers.ovL3Off}</button>
       </div>}
-      <StructureLayer doc={doc} snapshot={snapshot} lang={lang} pool={pool} locate={onJumpTo} />
+      <StructureLayer doc={doc} snapshot={snapshot} lang={lang} locate={onJumpTo} />
       <TargetedReviewLayer doc={doc} snapshot={snapshot} lang={lang} pool={pool} locate={onJumpTo} />
       <SemanticWorkbench
         doc={doc}

@@ -62,8 +62,7 @@ test('three layers: structure findings first, semantic issues bucketed and dedup
   await layer1.getByRole('button', { name: fill(L.l1Run, { n: 1 }), exact: true }).click();
   await expect(layer1.locator('.structure-finding[data-rule="number_missing"]')).toContainText(L.rules.number_missing);
   await expect(layer1.locator('.structure-status')).toContainText(fill(L.l1Summary, { checked: 1, segments: 1, n: 1 }));
-  expect(rec.structure).toHaveLength(1);
-  expect(rec.structure[0].segments[0]).toEqual({ segment_id: 's0', source: SOURCE, target: TARGET });
+  expect(rec.structure).toHaveLength(0);
 
   await page.getByRole('button', { name: S.start, exact: true }).click();
   const track = page.locator('.semantic-track');
@@ -154,6 +153,18 @@ test('without the capabilities the layers stay out of the way: no layer 1 panel,
   await expect.poll(() => rec.reviews.length).toBe(1);
   expect(rec.reviewHeaders[0]['x-wuwaterm-review-features']).toBe('dense-128,reason-v1');
   await expect(page.locator('details.ambiguous-mentions')).toHaveCount(0);
+});
+
+test('layer 1 falls back transparently to POST /api/structure-checks when the local WASM kernel cannot load', async ({ page }) => {
+  await page.route('**/wasm/**', route => route.abort('failed'));
+  const rec = await open(page);
+  await fillPair(page, SOURCE, TARGET);
+  const layer1 = page.locator('.layer-structure');
+  await layer1.getByRole('button', { name: fill(L.l1Run, { n: 1 }), exact: true }).click();
+  await expect(layer1.locator('.structure-finding[data-rule="number_missing"]')).toContainText(L.rules.number_missing);
+  await expect(layer1.locator('.structure-status')).toContainText(fill(L.l1Summary, { checked: 1, segments: 1, n: 1 }));
+  expect(rec.structure).toHaveLength(1);
+  expect(rec.structure[0].segments[0]).toEqual({ segment_id: 's0', source: SOURCE, target: TARGET });
 });
 
 test('the layered review keeps nothing in browser storage', async ({ page }) => {

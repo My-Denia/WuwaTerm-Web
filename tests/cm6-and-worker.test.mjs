@@ -487,6 +487,9 @@ test('split workbench controller submodules and worker libs have zero React impo
     '../lib/cm6-observer-adapter.ts',
     '../lib/canonical.worker.ts',
     '../lib/canonical-worker-client.ts',
+    '../lib/structure-kernel.worker.ts',
+    '../lib/structure-worker-client.ts',
+    '../lib/structure-check-runner.ts',
   ];
   for (const rel of files) {
     const src = readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');

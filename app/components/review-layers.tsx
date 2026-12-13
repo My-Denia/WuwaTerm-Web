@@ -38,11 +38,10 @@ function Context({ text, span }: { text: string; span: Span }) {
   return <span className="review-excerpt">{compact.clippedBefore ? '…' : null}{compact.before}<mark>{compact.hit}</mark>{compact.after}{compact.clippedAfter ? '…' : null}</span>;
 }
 
-export function StructureLayer({ doc, snapshot, lang, pool, locate }: {
+export function StructureLayer({ doc, snapshot, lang, locate }: {
   doc: WorkbenchController;
   snapshot: WorkbenchSnapshot;
   lang: UiLanguage;
-  pool: PoolView;
   locate: (side: 'source' | 'target', span: Span) => void;
 }) {
   const { draft, structure, capabilities } = snapshot;
@@ -53,7 +52,6 @@ export function StructureLayer({ doc, snapshot, lang, pool, locate }: {
   if (!capabilities?.includes(CAPABILITY_STRUCTURE_CHECK)) return null;
   const summary = structureSummary(views);
   const running = structure.phase === 'running';
-  const reviewsClosed = pool.kind === 'success' && pool.data.reviews.remaining === 0;
   const flagged = views.filter(v => v.result && (v.result.findings.length > 0 || v.result.omitted > 0));
   const shown = flagged.slice(0, SEGMENTS_SHOWN);
   const reason = structure.error ? ((m.rMsg as Record<string, string>)[structure.error.reason] ?? (m.tMsg as Record<string, string>)[structure.error.reason] ?? m.rMsg.fallback) : '';
@@ -91,7 +89,7 @@ export function StructureLayer({ doc, snapshot, lang, pool, locate }: {
     {plan.items.length === 0 ? <p className="track-note">{l.l1None}</p> : <>
       <p className="run-estimate">{fill(l.l1Cost, { n: plan.batches.length })}</p>
       <div className="actions">
-        <button type="button" className="secondary-button" disabled={running || reviewsClosed || plan.batches.length === 0} onClick={() => void doc.runStructureChecks()}>
+        <button type="button" className="secondary-button" disabled={running || plan.batches.length === 0} onClick={() => void doc.runStructureChecks()}>
           {running ? l.l1Running : fill(summary.checked ? l.l1Rerun : l.l1Run, { n: plan.items.length - plan.skipped.length })}
         </button>
       </div>
