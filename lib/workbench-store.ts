@@ -3,6 +3,7 @@
 import {
   CAPABILITY_KNOWLEDGE_RETRIEVAL,
   CAPABILITY_PROMPT_REFERENCES,
+  CAPABILITY_USER_MEMORY_CONTEXT,
   projectPromptReferences,
   validPromptReferences,
 } from './knowledge-query.js';
@@ -19,8 +20,9 @@ import { CAPABILITY_TRANSLATION_CONTEXT } from './semantic-review.js';
 import { longHoldsWork } from './semantic-state.js';
 import type { StructureState } from './structure-layer.ts';
 import type { LocalStructureChecker, StructureKernelClient } from './structure-worker-client.ts';
+import type { TermbaseEntry } from './termbase.ts';
 import type { TmServiceBasis } from './tm-live-provenance.ts';
-import type { TmEntry } from './translation-memory.ts';
+import type { TmEntry, TmSimilarIndex } from './translation-memory.ts';
 import type { UiLanguage } from './ui-language.ts';
 import { semanticWorkfileParts } from './workbench-persistence.ts';
 import type {
@@ -113,6 +115,10 @@ export type WorkbenchControllerOptions = {
   initialMode?: WorkspaceMode;
   /** Current confirmed TM entries held by the workspace (page memory or self-hosted SQLite). */
   getTmEntries?: () => readonly TmEntry[];
+  /** Current local termbase entries held by the workspace (page memory only). */
+  getTermbaseEntries?: () => readonly TermbaseEntry[];
+  /** Synchronous best-known server dictionary/game-version basis for filtering stale TM few-shot candidates. */
+  getTmServiceBasis?: (latest: Snapshot | null) => TmServiceBasis;
   /** Freshly resolves live server dictionary identity before batch TM auto-reuse; must fail closed when unavailable. */
   resolveTmAutoReuseBasis?: (latest: Snapshot | null) => Promise<TmServiceBasis>;
   /** Optional local structure-check runner override (defaults to the lazy WASM Web Worker client). */
@@ -206,6 +212,8 @@ export type TranslateRunPlan = {
   tailStart: number;
   initialBefore: { source: string; target: string } | null;
   trackTmModelCalls?: boolean;
+  /** Freshly resolved server basis captured when an incremental TM run started, used to filter stale few-shot candidates. */
+  tmBasis?: TmServiceBasis;
   /**
    * Deferred commit for `sourceDirtyForTranslation` incremental updates: keeps the user's
    * existing target untouched in the editor until the first untranslated segment succeeds.
@@ -256,6 +264,7 @@ export type WorkbenchRuntimeState = {
   targetedAbort: AbortController | null;
   tmPrepareAbort: AbortController | null;
   tmPrepareGeneration: number;
+  tmSimilarIndex: { entries: readonly TmEntry[]; index: TmSimilarIndex } | null;
   runGeneration: number;
   runAbort: AbortController | null;
   inflight: { key: string; attempt: number } | null;
@@ -280,6 +289,8 @@ export type WorkbenchHost = {
   getState(): WorkbenchSnapshot;
   setState(update: Partial<WorkbenchSnapshot>): void;
   currentTmEntries(): readonly TmEntry[];
+  currentTermbaseEntries(): readonly TermbaseEntry[];
+  currentTmServiceBasis(): TmServiceBasis;
   reviewFeatures(): string[] | null;
   longCtx(basis?: SessionBasis): LongCtx;
   requestFeatures(): Promise<string[]>;
@@ -492,11 +503,12 @@ export function resolvePromptReferences(
 export function translationRequestFlags(
   capabilities: readonly string[] | null,
   includePromptReferences: boolean,
-): { contextOn: boolean; retrievalOn: boolean; promptRefsOn: boolean } {
+): { contextOn: boolean; retrievalOn: boolean; userMemoryContextOn: boolean; promptRefsOn: boolean } {
   const contextOn = Boolean(capabilities?.includes(CAPABILITY_TRANSLATION_CONTEXT));
   return {
     contextOn,
     retrievalOn: contextOn && Boolean(capabilities?.includes(CAPABILITY_KNOWLEDGE_RETRIEVAL)),
+    userMemoryContextOn: contextOn && Boolean(capabilities?.includes(CAPABILITY_USER_MEMORY_CONTEXT)),
     promptRefsOn: Boolean(capabilities?.includes(CAPABILITY_PROMPT_REFERENCES) && includePromptReferences),
   };
 }

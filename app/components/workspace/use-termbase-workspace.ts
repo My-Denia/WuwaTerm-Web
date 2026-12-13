@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { fill, msg } from '../../../lib/messages';
 import {
   inferDirection,
@@ -10,10 +10,12 @@ import {
   type TermbaseKind,
 } from '../../../lib/termbase';
 import type { UiLanguage } from '../../../lib/ui-language';
+import type { WorkbenchController } from '../../../lib/workbench-controller';
 import type { Span } from '../../../lib/workbench-model';
 import type { TermbaseDraftSeed, TermbaseExternalFeedback } from '../my-terms';
 
 export function useTermbaseWorkspace(options: {
+  doc: WorkbenchController;
   lang: UiLanguage;
   quick: boolean;
   autoDirection: boolean;
@@ -21,12 +23,16 @@ export function useTermbaseWorkspace(options: {
   direction: 'en' | 'zh';
   onOpenTermsInspector: () => void;
 }) {
-  const { lang, quick, autoDirection, source, direction, onOpenTermsInspector } = options;
+  const { doc, lang, quick, autoDirection, source, direction, onOpenTermsInspector } = options;
   const [termbaseEntries, setTermbaseEntries] = useState<TermbaseEntry[]>([]);
   const [termbaseOpen, setTermbaseOpen] = useState(false);
   const [termbaseDraftSeed, setTermbaseDraftSeed] = useState<TermbaseDraftSeed | null>(null);
   const [termbaseFeedback, setTermbaseFeedback] = useState<TermbaseExternalFeedback | null>(null);
   const termbaseSeq = useRef(0);
+
+  useEffect(() => {
+    doc.setTermbaseEntries(termbaseEntries);
+  }, [doc, termbaseEntries]);
 
   const effectiveTermbaseDirection: TermbaseDirection = quick && autoDirection ? inferDirection(source) : direction;
 

@@ -46,6 +46,26 @@ export const MAX_TM_ENTRIES = 10_000;
 export const MAX_TM_BYTES = 8 * 1_048_576;
 export const MAX_LOOKUP_LIMIT = 50;
 export const MAX_USE_COUNT = 2_147_483_647;
+export const MAX_TM_FEW_SHOT_REFERENCES = 3;
+export const MAX_TM_FEW_SHOT_SIDE_SCALARS = 400;
+export const TM_SIMILAR_CANDIDATE_LIMIT = 32;
+export const TM_SIMILAR_DEFAULT_MIN_SCORE = 0.15;
+
+export const MEMORY_REFERENCE_MATCH_KINDS = ['similar', 'normalized', 'masked'] as const;
+export type MemoryReferenceMatchKind = (typeof MEMORY_REFERENCE_MATCH_KINDS)[number];
+
+export type TmFewShotReference = {
+  source: string;
+  target: string;
+  match_kind: MemoryReferenceMatchKind;
+};
+
+export type TmFewShotOptions = {
+  currentTermsDbRevision?: string | null;
+  currentGameVersion?: string | null;
+  limit?: number;
+  minScore?: number;
+};
 
 export const TM_LIMITS = {
   source: { min: 1, max: 2_000 },
@@ -681,6 +701,23 @@ function exactKind(
     : TM_MATCH_EXACT;
 }
 
+function staleBasisDrift(
+  entry: Pick<TmEntry, 'terms_db_revision' | 'game_version'>,
+  currentTermsDbRevision: string | null,
+  currentGameVersion: string | null,
+): { termsChanged: boolean; gameChanged: boolean } {
+  return {
+    termsChanged:
+      currentTermsDbRevision !== null &&
+      entry.terms_db_revision !== null &&
+      entry.terms_db_revision !== currentTermsDbRevision,
+    gameChanged:
+      currentGameVersion !== null &&
+      entry.game_version !== null &&
+      entry.game_version !== currentGameVersion,
+  };
+}
+
 function buildMatch(
   entry: TmEntry,
   matchKind: TmMatchKind,
@@ -688,14 +725,7 @@ function buildMatch(
   currentGameVersion: string | null,
 ): TmMatch {
   const staleReasons: TmStaleReason[] = [];
-  const termsChanged =
-    currentTermsDbRevision !== null &&
-    entry.terms_db_revision !== null &&
-    entry.terms_db_revision !== currentTermsDbRevision;
-  const gameChanged =
-    currentGameVersion !== null &&
-    entry.game_version !== null &&
-    entry.game_version !== currentGameVersion;
+  const { termsChanged, gameChanged } = staleBasisDrift(entry, currentTermsDbRevision, currentGameVersion);
   if (termsChanged) {
     staleReasons.push(TM_STALE_TERMS_REVISION);
   }
@@ -887,4 +917,263 @@ export function matchTmLookupIndex(
   visit(index.byNormalizedSource.get(`${prefix}${query.norm}`));
   visit(index.byNumericMaskedSource.get(`${prefix}${query.masked}`));
   return rankTmCandidates(candidates, query.limit);
+}
+
+// ---- few-shot style retrieval (user-memory-context-v1) ----
+
+const TM_SIMILAR_STOP_POSTING_LIMIT = 2_000;
+
+function extractCharNgrams(normalizedLower: string): string[] {
+  const chars = Array.from(normalizedLower);
+  const len = chars.length;
+  if (len < 2) return [];
+  const seen = new Set<string>();
+  for (let i = 0; i + 1 < len; i += 1) {
+    seen.add(chars[i]! + chars[i + 1]!);
+    if (i + 2 < len) {
+      seen.add(chars[i]! + chars[i + 1]! + chars[i + 2]!);
+    }
+  }
+  return [...seen];
+}
+
+export type TmSimilarIndexEntry = {
+  entry: TmEntry;
+  order: number;
+  normalizedSource: string;
+  numericMaskedSource: string;
+  grams: ReadonlySet<string>;
+};
+
+type TmSimilarDirectionBucket = {
+  entries: readonly TmSimilarIndexEntry[];
+  postings: ReadonlyMap<string, readonly number[]>;
+  byNormalized: ReadonlyMap<string, readonly number[]>;
+  byNumericMasked: ReadonlyMap<string, readonly number[]>;
+};
+
+/**
+ * Direction-scoped character 2/3-gram inverted index over confirmed TM entries
+ * eligible for read-only few-shot style references (`<= 400` scalars/side).
+ * Never used for model-skipping auto-reuse; rebuild when entries change.
+ */
+export type TmSimilarIndex = {
+  size: number;
+  byDirection: Readonly<Record<TmDirection, TmSimilarDirectionBucket>>;
+};
+
+function eligibleForFewShot(entry: TmEntry): boolean {
+  if (!(TM_ORIGIN_VALUES as readonly string[]).includes(entry.origin)) return false;
+  if (
+    entry.source_text.includes('\u0000')
+    || entry.target_text.includes('\u0000')
+    || LONE_SURROGATE.test(entry.source_text)
+    || LONE_SURROGATE.test(entry.target_text)
+  ) {
+    return false;
+  }
+  if (!normalizeSource(entry.source_text) || !normalizeSource(entry.target_text)) return false;
+  return (
+    scalarLength(entry.source_text) <= MAX_TM_FEW_SHOT_SIDE_SCALARS
+    && scalarLength(entry.target_text) <= MAX_TM_FEW_SHOT_SIDE_SCALARS
+  );
+}
+
+/** Builds a direction-scoped 2/3-gram inverted index for sub-millisecond few-shot style retrieval. */
+export function buildTmSimilarIndex(entries: readonly TmEntry[]): TmSimilarIndex {
+  const buckets: Record<
+    TmDirection,
+    {
+      entries: TmSimilarIndexEntry[];
+      postings: Map<string, number[]>;
+      byNormalized: Map<string, number[]>;
+      byNumericMasked: Map<string, number[]>;
+    }
+  > = {
+    en: { entries: [], postings: new Map(), byNormalized: new Map(), byNumericMasked: new Map() },
+    zh: { entries: [], postings: new Map(), byNormalized: new Map(), byNumericMasked: new Map() },
+  };
+  const pushMap = (map: Map<string, number[]>, key: string, idx: number) => {
+    const list = map.get(key);
+    if (list) list.push(idx);
+    else map.set(key, [idx]);
+  };
+
+  let indexedCount = 0;
+  entries.forEach((entry, order) => {
+    if (!eligibleForFewShot(entry)) return;
+    const bucket = buckets[entry.direction];
+    if (!bucket) return;
+    const normalizedSource = normalizeSource(entry.source_text);
+    const numericMaskedSource = numericMask(entry.source_text);
+    const gramList = extractCharNgrams(normalizedSource.toLowerCase());
+    const denseIdx = bucket.entries.length;
+    bucket.entries.push({
+      entry,
+      order,
+      normalizedSource,
+      numericMaskedSource,
+      grams: new Set(gramList),
+    });
+    indexedCount += 1;
+    pushMap(bucket.byNormalized, normalizedSource, denseIdx);
+    pushMap(bucket.byNumericMasked, numericMaskedSource, denseIdx);
+    for (const gram of gramList) {
+      pushMap(bucket.postings, gram, denseIdx);
+    }
+  });
+
+  return { size: indexedCount, byDirection: buckets };
+}
+
+const FEW_SHOT_KIND_RANK: Record<MemoryReferenceMatchKind, number> = {
+  normalized: 0,
+  masked: 1,
+  similar: 2,
+};
+
+/**
+ * Selects up to 3 read-only style references (`<= 400` scalars/side) from a `TmSimilarIndex`.
+ * Hard guardrails:
+ * - Strictly filters out any entry whose staleness includes `terms_revision_changed` or `game_version_changed`.
+ * - Bounded to Top-32 Jaccard candidates and at most 3 returned items.
+ * - Read-only style reference only: never triggers model-skipping auto-reuse.
+ */
+export function selectTmFewShotReferences(
+  index: TmSimilarIndex,
+  source: string,
+  direction: TmDirection,
+  options: TmFewShotOptions = {},
+): TmFewShotReference[] {
+  if (!index.size || !source) return [];
+  const bucket = index.byDirection[direction];
+  if (!bucket || bucket.entries.length === 0) return [];
+  const queryNorm = normalizeSource(source);
+  if (!queryNorm || source.includes('\u0000') || LONE_SURROGATE.test(source) || scalarLength(source) > TM_LIMITS.source.max) {
+    return [];
+  }
+  const limit = Math.max(1, Math.min(MAX_TM_FEW_SHOT_REFERENCES, Math.trunc(options.limit ?? MAX_TM_FEW_SHOT_REFERENCES)));
+  const minScore = Number.isFinite(options.minScore) ? Math.max(0, Math.min(1, options.minScore!)) : TM_SIMILAR_DEFAULT_MIN_SCORE;
+  const currentTermsDbRevision = options.currentTermsDbRevision ?? null;
+  const currentGameVersion = options.currentGameVersion ?? null;
+
+  const isEligibleFresh = (entry: TmEntry): { ok: boolean; verifiedFresh: boolean } => {
+    const { termsChanged, gameChanged } = staleBasisDrift(entry, currentTermsDbRevision, currentGameVersion);
+    if (termsChanged || gameChanged) return { ok: false, verifiedFresh: false };
+    const verifiedFresh =
+      currentTermsDbRevision !== null
+      && entry.terms_db_revision !== null
+      && (currentGameVersion === null) === (entry.game_version === null);
+    return { ok: true, verifiedFresh };
+  };
+
+  type ScoredCandidate = {
+    record: TmSimilarIndexEntry;
+    matchKind: MemoryReferenceMatchKind;
+    score: number;
+    verifiedFresh: boolean;
+  };
+
+  const candidates = new Map<number, ScoredCandidate>();
+  const registerDirect = (denseIndices: readonly number[] | undefined, matchKind: 'normalized' | 'masked') => {
+    if (!denseIndices) return;
+    for (const idx of denseIndices) {
+      if (candidates.has(idx)) continue;
+      const record = bucket.entries[idx]!;
+      const fresh = isEligibleFresh(record.entry);
+      if (!fresh.ok) continue;
+      candidates.set(idx, {
+        record,
+        matchKind,
+        score: 1,
+        verifiedFresh: fresh.verifiedFresh,
+      });
+    }
+  };
+
+  const queryMasked = numericMask(source);
+  registerDirect(bucket.byNormalized.get(queryNorm), 'normalized');
+  registerDirect(bucket.byNumericMasked.get(queryMasked), 'masked');
+
+  const queryGrams = extractCharNgrams(queryNorm.toLowerCase());
+  if (queryGrams.length > 0) {
+    const hitCounts = new Map<number, number>();
+    let skippedStopGram = false;
+    for (const gram of queryGrams) {
+      const list = bucket.postings.get(gram);
+      if (!list) continue;
+      if (list.length > TM_SIMILAR_STOP_POSTING_LIMIT) {
+        skippedStopGram = true;
+        continue;
+      }
+      for (let i = 0; i < list.length; i += 1) {
+        const idx = list[i]!;
+        if (candidates.has(idx)) continue;
+        hitCounts.set(idx, (hitCounts.get(idx) ?? 0) + 1);
+      }
+    }
+    if (hitCounts.size > 0) {
+      // Collect non-stale similar candidates and keep Top-32 by posting overlap before exact Jaccard ranking.
+      const pool: { idx: number; hits: number; record: TmSimilarIndexEntry; verifiedFresh: boolean }[] = [];
+      for (const [idx, hits] of hitCounts) {
+        const record = bucket.entries[idx]!;
+        const fresh = isEligibleFresh(record.entry);
+        if (!fresh.ok) continue;
+        pool.push({ idx, hits, record, verifiedFresh: fresh.verifiedFresh });
+      }
+      pool.sort((a, b) =>
+        b.hits - a.hits
+        || Number(b.verifiedFresh) - Number(a.verifiedFresh)
+        || b.record.entry.use_count - a.record.entry.use_count
+        || a.record.order - b.record.order);
+      const topPool = pool.length > TM_SIMILAR_CANDIDATE_LIMIT ? pool.slice(0, TM_SIMILAR_CANDIDATE_LIMIT) : pool;
+      for (const item of topPool) {
+        let intersection = item.hits;
+        if (skippedStopGram) {
+          intersection = 0;
+          for (let i = 0; i < queryGrams.length; i += 1) {
+            if (item.record.grams.has(queryGrams[i]!)) intersection += 1;
+          }
+        }
+        const union = queryGrams.length + item.record.grams.size - intersection;
+        const jaccard = union > 0 ? intersection / union : 0;
+        if (jaccard < minScore) continue;
+        candidates.set(item.idx, {
+          record: item.record,
+          matchKind: 'similar',
+          score: jaccard,
+          verifiedFresh: item.verifiedFresh,
+        });
+      }
+    }
+  }
+
+  if (candidates.size === 0) return [];
+  const ranked = [...candidates.values()].sort((a, b) => {
+    const kindDiff = FEW_SHOT_KIND_RANK[a.matchKind] - FEW_SHOT_KIND_RANK[b.matchKind];
+    if (kindDiff !== 0) return kindDiff;
+    if (b.score !== a.score) return b.score - a.score;
+    const freshDiff = Number(b.verifiedFresh) - Number(a.verifiedFresh);
+    if (freshDiff !== 0) return freshDiff;
+    const useDiff = b.record.entry.use_count - a.record.entry.use_count;
+    if (useDiff !== 0) return useDiff;
+    const timeDiff = compareInstants(b.record.entry.updated_at, a.record.entry.updated_at);
+    if (timeDiff !== 0) return timeDiff;
+    return a.record.order - b.record.order;
+  });
+
+  const out: TmFewShotReference[] = [];
+  const seenPairs = new Set<string>();
+  for (const item of ranked) {
+    const pairKey = `${item.record.entry.source_text}\u0000${item.record.entry.target_text}`;
+    if (seenPairs.has(pairKey)) continue;
+    seenPairs.add(pairKey);
+    out.push({
+      source: item.record.entry.source_text,
+      target: item.record.entry.target_text,
+      match_kind: item.matchKind,
+    });
+    if (out.length >= limit) break;
+  }
+  return out;
 }

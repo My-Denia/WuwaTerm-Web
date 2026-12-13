@@ -1,5 +1,6 @@
 // Segmented translation planning, incremental TM auto-reuse (ADR 0023),
 // and per-pair translation for WorkbenchController. Zero React imports.
+import { extractDocumentAnchor, type DocumentAnchorRenderingPayload } from './document-anchor.ts';
 import { CAPABILITY_PROMPT_REFERENCES } from './knowledge-query.js';
 import { contentHash, isLong, sameAlignments, segmentInputs } from './long-review.ts';
 import { remapForSplice, remapForTargetFill, validAlignments, type AlignmentRemap } from './manuscript.js';
@@ -9,6 +10,7 @@ import { semanticSegmentViews } from './semantic-state.js';
 import { CAPABILITY_STRUCTURE_CHECK, STRUCTURE_LIMITS, structureCheckBatches } from './structure-check.js';
 import { runStructureChecksLocalFirst } from './structure-check-runner.ts';
 import type { StructureState } from './structure-layer.ts';
+import { selectUserGlossaryReferences } from './termbase.ts';
 import type { TmServiceBasis } from './tm-live-provenance.ts';
 import { applySegmentSuggestionResult, segmentParagraphs } from './tm-segment.ts';
 import {
@@ -17,8 +19,11 @@ import {
   TM_FRESHNESS_VERIFIED,
   TM_MATCH_CONTEXT_EXACT,
   buildTmLookupIndex,
+  buildTmSimilarIndex,
   matchTmLookupIndex,
+  selectTmFewShotReferences,
   type TmEntry,
+  type TmSimilarIndex,
 } from './translation-memory.ts';
 import { scalarOffset } from './workbench-model.ts';
 import type {
@@ -160,6 +165,98 @@ export function hasResumableTranslate(
   return buildTranslatePlan(host, d, semanticState, basis) !== null;
 }
 
+function cachedTmSimilarIndex(host: WorkbenchHost, entries: readonly TmEntry[]): TmSimilarIndex {
+  const cached = host.rt.tmSimilarIndex;
+  if (cached && cached.entries === entries) return cached.index;
+  const index = buildTmSimilarIndex(entries);
+  host.rt.tmSimilarIndex = { entries, index };
+  return index;
+}
+
+function resolveFewShotTmBasis(host: WorkbenchHost, planBasis?: TmServiceBasis | null): TmServiceBasis {
+  const fromOpt = host.currentTmServiceBasis();
+  const state = host.getState();
+  const fromReceipt = state.tmReceipt;
+  const fromSession = state.basis && typeof state.basis === 'object' ? state.basis.dictionary.revision : null;
+  const fromReport = state.reports.at(-1)?.trusted ? state.reports.at(-1)!.report.dictionary.revision : null;
+  return {
+    currentTermsDbRevision: planBasis?.currentTermsDbRevision
+      ?? fromOpt.currentTermsDbRevision
+      ?? fromReceipt?.termsDbRevision
+      ?? fromSession
+      ?? fromReport
+      ?? null,
+    currentGameVersion: planBasis?.currentGameVersion
+      ?? fromOpt.currentGameVersion
+      ?? fromReceipt?.gameVersion
+      ?? null,
+  };
+}
+
+function collectEstablishedRenderings(
+  host: WorkbenchHost,
+  draft: Draft,
+  semantic: SemanticState,
+  currentSegmentIndex: number,
+  currentCoreStart: number,
+): DocumentAnchorRenderingPayload[] {
+  const out: DocumentAnchorRenderingPayload[] = [];
+  for (const item of host.precedentItems(draft, semantic)) {
+    if (item.choice === 'not_a_term' || !item.rendering || item.span.end > currentCoreStart) continue;
+    out.push({ source: item.span.text, target: item.rendering });
+  }
+  for (let i = Math.min(currentSegmentIndex, semantic.long.records.length) - 1; i >= 0; i -= 1) {
+    const rec = semantic.long.records[i];
+    if (!rec) continue;
+    for (const c of rec.choices) {
+      if (c.choice !== 'official_pair' || !c.candidate) continue;
+      const target = draft.direction === 'en' ? c.candidate.en : c.candidate.zh;
+      if (c.source_span.text && target) {
+        out.push({ source: c.source_span.text, target });
+      }
+    }
+  }
+  return out;
+}
+
+export function buildUserMemoryContext(
+  host: WorkbenchHost,
+  options: {
+    coreText: string;
+    direction: 'en' | 'zh';
+    docSegments?: readonly string[];
+    currentSegmentIndex?: number;
+    establishedRenderings?: readonly DocumentAnchorRenderingPayload[];
+    planBasis?: TmServiceBasis | null;
+  },
+): Record<string, unknown> {
+  const extra: Record<string, unknown> = {};
+  const termbaseEntries = host.currentTermbaseEntries();
+  if (termbaseEntries.length > 0) {
+    const glossary = selectUserGlossaryReferences(termbaseEntries, options.coreText, options.direction);
+    if (glossary.length > 0) extra.user_glossary_references = glossary;
+  }
+  if (options.docSegments && options.currentSegmentIndex !== undefined) {
+    const anchor = extractDocumentAnchor(
+      options.docSegments,
+      options.currentSegmentIndex,
+      options.establishedRenderings,
+    );
+    if (anchor !== null) extra.document_anchor = anchor;
+  }
+  const tmEntries = host.currentTmEntries();
+  if (tmEntries.length > 0) {
+    const basis = resolveFewShotTmBasis(host, options.planBasis);
+    const similarIndex = cachedTmSimilarIndex(host, tmEntries);
+    const memoryRefs = selectTmFewShotReferences(similarIndex, options.coreText, options.direction, {
+      currentTermsDbRevision: basis.currentTermsDbRevision,
+      currentGameVersion: basis.currentGameVersion,
+    });
+    if (memoryRefs.length > 0) extra.memory_references = memoryRefs;
+  }
+  return extra;
+}
+
 export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: AbortSignal, generation: number, epoch: number): Promise<void> {
   const live = () => !host.rt.disposed && host.rt.runGeneration === generation && host.rt.documentEpoch === epoch && !signal.aborted;
   const inOrder = (failure: ReturnType<typeof runFailure>) => (
@@ -181,7 +278,7 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
     return;
   }
   const sc = chars(d.source);
-  const { contextOn, retrievalOn, promptRefsOn } = translationRequestFlags(state.capabilities, state.includePromptReferences);
+  const { contextOn, retrievalOn, userMemoryContextOn, promptRefsOn } = translationRequestFlags(state.capabilities, state.includePromptReferences);
   let coreText = '';
   let contextPayload: Record<string, unknown> = {};
   if (step.kind === 'blank') {
@@ -194,9 +291,19 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
       target: chars(previousPiece.trim()).slice(-400).join(''),
     } : null;
     if (contextOn) {
+      const userMemory = userMemoryContextOn
+        ? buildUserMemoryContext(host, {
+            coreText,
+            direction: plan.direction,
+            docSegments: plan.steps.map(s => (s.kind === 'blank' ? slice(sc, s.segment.core_start, s.segment.core_end) : '')),
+            currentSegmentIndex: item.index,
+            planBasis: plan.tmBasis,
+          })
+        : {};
       contextPayload = {
         context: {
           ...(before ? { before } : {}),
+          ...userMemory,
           ...(retrievalOn ? { retrieval_mode: state.retrievalMode } : {}),
         },
       };
@@ -216,9 +323,30 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
           }
         : null;
     if (contextOn) {
+      const userMemory = userMemoryContextOn
+        ? (() => {
+            const prefixSegments = paragraphRanges(sc)
+              .filter(([, end]) => end <= plan.tailStart)
+              .map(([start, end]) => {
+                const [cs, ce] = core(sc, start, end);
+                return slice(sc, cs, ce);
+              });
+            const tailSegments = plan.steps.map(s => (
+              s.kind === 'partial_tail' ? slice(tailSc, s.segment.core_start, s.segment.core_end) : ''
+            ));
+            return buildUserMemoryContext(host, {
+              coreText,
+              direction: plan.direction,
+              docSegments: [...prefixSegments, ...tailSegments],
+              currentSegmentIndex: prefixSegments.length + item.index,
+              planBasis: plan.tmBasis,
+            });
+          })()
+        : {};
       contextPayload = {
         context: {
           ...(before ? { before } : {}),
+          ...userMemory,
           ...(retrievalOn ? { retrieval_mode: state.retrievalMode } : {}),
         },
       };
@@ -240,15 +368,33 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
     }
     coreText = pairView.sCore;
     if (contextOn) {
-      const list = segmentInputs(pairDraft).items.map(entry => entry.pair);
+      const segEntries = segmentInputs(pairDraft).items;
+      const list = segEntries.map(entry => entry.pair);
       const before = contextBefore({ pairs: list, segmentIndex: pairView.pair.index, source: pairDraft.source, target: pairDraft.target });
       const precedents = state.usePrecedents
         ? selectPrecedents({ items: host.precedentItems(pairDraft, state.semantic), source: pairDraft.source, pairs: list, segmentIndex: pairView.pair.index })
         : [];
+      const userMemory = userMemoryContextOn
+        ? buildUserMemoryContext(host, {
+            coreText,
+            direction: plan.direction,
+            docSegments: segEntries.map(entry => entry.sourceCore),
+            currentSegmentIndex: pairView.pair.index,
+            establishedRenderings: collectEstablishedRenderings(
+              host,
+              pairDraft,
+              state.semantic,
+              pairView.pair.index,
+              pairView.pair.source.core_start,
+            ),
+            planBasis: plan.tmBasis,
+          })
+        : {};
       contextPayload = {
         context: {
           ...(before ? { before } : {}),
           ...(precedents.length ? { precedents } : {}),
+          ...userMemory,
           ...(retrievalOn ? { retrieval_mode: state.retrievalMode } : {}),
         },
       };
@@ -902,6 +1048,7 @@ export async function startIncrementalTmTranslateRun(
     }
 
     built.plan.trackTmModelCalls = true;
+    built.plan.tmBasis = basis;
     if (options.stageUntilFirstSuccess && updatedDraft !== startDraft) {
       const { sourceRevision: stagedSourceRevision, targetRevision: stagedTargetRevision } = nextDraftRevisions(
         curStateAfterCheck,
@@ -971,17 +1118,34 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
   if (view.pair.status !== 'untranslated' && (!isRetranslate || view.pair.hard_cut)) return;
   const d = state.draft;
   const epoch = host.rt.documentEpoch;
-  const list = segmentInputs(d).items.map(item => item.pair);
+  const segEntries = segmentInputs(d).items;
+  const list = segEntries.map(item => item.pair);
   const before = contextBefore({ pairs: list, segmentIndex: view.pair.index, source: d.source, target: d.target });
   const precedents = state.usePrecedents
     ? selectPrecedents({ items: host.precedentItems(d, state.semantic), source: d.source, pairs: list, segmentIndex: view.pair.index })
     : [];
-  const { contextOn, retrievalOn, promptRefsOn } = translationRequestFlags(state.capabilities, state.includePromptReferences);
+  const { contextOn, retrievalOn, userMemoryContextOn, promptRefsOn } = translationRequestFlags(state.capabilities, state.includePromptReferences);
+  const userMemory = userMemoryContextOn
+    ? buildUserMemoryContext(host, {
+        coreText: view.sCore,
+        direction: d.direction,
+        docSegments: segEntries.map(entry => entry.sourceCore),
+        currentSegmentIndex: view.pair.index,
+        establishedRenderings: collectEstablishedRenderings(
+          host,
+          d,
+          state.semantic,
+          view.pair.index,
+          view.pair.source.core_start,
+        ),
+      })
+    : {};
   const context = contextOn
     ? {
         context: {
           ...(before ? { before } : {}),
           ...(precedents.length ? { precedents } : {}),
+          ...userMemory,
           ...(retrievalOn ? { retrieval_mode: state.retrievalMode } : {}),
         },
       }

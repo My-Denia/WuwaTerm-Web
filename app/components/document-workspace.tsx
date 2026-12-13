@@ -19,7 +19,7 @@ import { CAPABILITY_STRUCTURE_CHECK } from '../../lib/structure-check.js';
 import { useRuntime, useRuntimeStore } from '../../lib/runtime-provider';
 import { numberLocale } from '../../lib/ui-language';
 import { isSelfHosted } from '../../lib/ui-runtime';
-import { resolveTmAutoReuseBasisFromRuntime } from '../../lib/tm-live-provenance';
+import { resolveTmAutoReuseBasisFromRuntime, tmDisplayMatchBasis } from '../../lib/tm-live-provenance';
 import { semanticSegmentViews } from '../../lib/semantic-state.js';
 import { semanticMsg } from '../../lib/semantic-messages';
 import { createWorkbenchController, isRunActive, snapshotMatchesDocument, workPresent } from '../../lib/workbench-controller';
@@ -62,6 +62,10 @@ export function DocumentWorkspace() {
     fetchCapabilities: () => runtime.capabilities(),
     onPoolRefresh: () => runtime.refreshPool(),
     resolveTmAutoReuseBasis: (liveLatest) => resolveTmAutoReuseBasisFromRuntime(runtime, liveLatest),
+    getTmServiceBasis: (liveLatest) => {
+      const live = runtime.getSnapshot();
+      return tmDisplayMatchBasis(live.dictionary, live.meta, liveLatest);
+    },
   }));
   const snapshot = useSyncExternalStore(doc.subscribe, doc.getSnapshot, doc.getSnapshot);
   const {
@@ -148,7 +152,7 @@ export function DocumentWorkspace() {
     onFocusTarget: () => targetEditor.current?.focus(),
   });
   const termbase = useTermbaseWorkspace({
-    lang, quick, autoDirection, source, direction,
+    doc, lang, quick, autoDirection, source, direction,
     onOpenTermsInspector: () => setInspectorTab('terms'),
   });
   const rev = useRevisionDialog({
