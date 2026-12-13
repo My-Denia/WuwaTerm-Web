@@ -278,6 +278,47 @@ test('TM few-shot retrieval ranks by Jaccard before Top-32 (32 long-prefix compe
   assert.equal(tiedResult[0].target, 'Verified fresh winner.');
 });
 
+test('TM few-shot retrieval restores skipped high-frequency grams before Top-32 so 2,001 stale prefix entries cannot evict concise near-match', () => {
+  // Exact counterexample: 2,001 stale entries push all grams of "共鸣技能伤" over the 2,000 posting cap,
+  // while 32 short competitors ("能伤害+单字") share the remaining low-frequency grams with the query.
+  // Restoring skipped query grams before Top-32 ranking ensures "共鸣技能伤害！" still wins at rank #1.
+  const staleHighFreqFlood = Array.from({ length: 2_001 }, (_, i) => tmEntry({
+    source_text: `共鸣技能伤旧版本记录${i}`,
+    target_text: `Stale high-freq entry ${i}.`,
+    terms_db_revision: REV_B,
+    game_version: '3.6.0',
+    use_count: 20,
+    updated_at: STAMP_NEW,
+  }));
+  const shortCompetitors = Array.from({ length: 32 }, (_, i) => tmEntry({
+    source_text: `能伤害${String.fromCharCode(0x4e00 + i)}`,
+    target_text: `Short competitor ${i}.`,
+    terms_db_revision: REV_A,
+    game_version: '3.7.0',
+    use_count: 50,
+    updated_at: STAMP_NEW,
+  }));
+  const conciseNearMatch = tmEntry({
+    source_text: '共鸣技能伤害！',
+    target_text: 'Resonance Skill DMG!',
+    terms_db_revision: REV_A,
+    game_version: '3.7.0',
+    use_count: 1,
+    updated_at: STAMP_OLD,
+  });
+
+  const index = buildTmSimilarIndex([...staleHighFreqFlood, ...shortCompetitors, conciseNearMatch]);
+  const refs = selectTmFewShotReferences(index, '共鸣技能伤害', 'en', {
+    currentTermsDbRevision: REV_A,
+    currentGameVersion: '3.7.0',
+  });
+  assert.ok(refs.length >= 1 && refs.length <= MAX_TM_FEW_SHOT_REFERENCES);
+  assert.equal(refs[0].source, '共鸣技能伤害！');
+  assert.equal(refs[0].target, 'Resonance Skill DMG!');
+  assert.equal(refs[0].match_kind, 'similar');
+  assert.ok(refs.every(r => !r.target.includes('Stale high-freq')));
+});
+
 test('similar TM recall NEVER triggers model-skipping auto-reuse; it is sent as context.memory_references instead', async () => {
   const posted = [];
   const similarTm = [

@@ -1098,12 +1098,12 @@ export function selectTmFewShotReferences(
   const queryGrams = extractCharNgrams(queryNorm.toLowerCase());
   if (queryGrams.length > 0) {
     const hitCounts = new Map<number, number>();
-    let skippedStopGram = false;
+    const skippedGrams: string[] = [];
     for (const gram of queryGrams) {
       const list = bucket.postings.get(gram);
       if (!list) continue;
       if (list.length > TM_SIMILAR_STOP_POSTING_LIMIT) {
-        skippedStopGram = true;
+        skippedGrams.push(gram);
         continue;
       }
       for (let i = 0; i < list.length; i += 1) {
@@ -1112,19 +1112,43 @@ export function selectTmFewShotReferences(
         hitCounts.set(idx, (hitCounts.get(idx) ?? 0) + 1);
       }
     }
+    // Score every non-stale hit by exact Jaccard BEFORE truncating to Top-32, restoring any
+    // skipped high-frequency query grams via O(1) Set lookup on `record.grams` so neither
+    // long-prefix competitors nor >2,000 stale entries can evict a concise near-match.
+    const pool: { idx: number; score: number; record: TmSimilarIndexEntry; verifiedFresh: boolean }[] = [];
     if (hitCounts.size > 0) {
-      // Score every non-stale hit by Jaccard directly using the inverted-index overlap count and stored set size
-      // before taking Top-32, so long entries with a shared prefix cannot evict concise near-matches.
-      const pool: { idx: number; score: number; record: TmSimilarIndexEntry; verifiedFresh: boolean }[] = [];
       for (const [idx, hits] of hitCounts) {
         const record = bucket.entries[idx]!;
         const fresh = isEligibleFresh(record.entry);
         if (!fresh.ok) continue;
-        const union = queryGrams.length + record.grams.size - hits;
-        const score = union > 0 ? hits / union : 0;
-        if (!skippedStopGram && score < minScore) continue;
+        let intersection = hits;
+        for (let i = 0; i < skippedGrams.length; i += 1) {
+          if (record.grams.has(skippedGrams[i]!)) intersection += 1;
+        }
+        const union = queryGrams.length + record.grams.size - intersection;
+        const score = union > 0 ? intersection / union : 0;
+        if (score < minScore) continue;
         pool.push({ idx, score, record, verifiedFresh: fresh.verifiedFresh });
       }
+    } else if (skippedGrams.length === queryGrams.length) {
+      // Every query gram exceeded the posting cap; scan fresh entries directly for exact Jaccard.
+      for (let idx = 0; idx < bucket.entries.length; idx += 1) {
+        if (candidates.has(idx)) continue;
+        const record = bucket.entries[idx]!;
+        const fresh = isEligibleFresh(record.entry);
+        if (!fresh.ok) continue;
+        let intersection = 0;
+        for (let i = 0; i < queryGrams.length; i += 1) {
+          if (record.grams.has(queryGrams[i]!)) intersection += 1;
+        }
+        if (intersection === 0) continue;
+        const union = queryGrams.length + record.grams.size - intersection;
+        const score = union > 0 ? intersection / union : 0;
+        if (score < minScore) continue;
+        pool.push({ idx, score, record, verifiedFresh: fresh.verifiedFresh });
+      }
+    }
+    if (pool.length > 0) {
       pool.sort((a, b) =>
         b.score - a.score
         || Number(b.verifiedFresh) - Number(a.verifiedFresh)
@@ -1133,20 +1157,10 @@ export function selectTmFewShotReferences(
         || a.record.order - b.record.order);
       const topPool = pool.length > TM_SIMILAR_CANDIDATE_LIMIT ? pool.slice(0, TM_SIMILAR_CANDIDATE_LIMIT) : pool;
       for (const item of topPool) {
-        let jaccard = item.score;
-        if (skippedStopGram) {
-          let intersection = 0;
-          for (let i = 0; i < queryGrams.length; i += 1) {
-            if (item.record.grams.has(queryGrams[i]!)) intersection += 1;
-          }
-          const union = queryGrams.length + item.record.grams.size - intersection;
-          jaccard = union > 0 ? intersection / union : 0;
-          if (jaccard < minScore) continue;
-        }
         candidates.set(item.idx, {
           record: item.record,
           matchKind: 'similar',
-          score: jaccard,
+          score: item.score,
           verifiedFresh: item.verifiedFresh,
         });
       }
