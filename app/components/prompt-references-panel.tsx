@@ -18,6 +18,8 @@ const ITEM_GROUPS: ReadonlyArray<PromptReferenceItem['kind']> = [
   'locked_term',
   'dictionary_reference',
   'domain_knowledge',
+  'user_glossary',
+  'memory_reference',
 ];
 
 function noModelReason(
@@ -94,6 +96,8 @@ export function PromptReferencesPanel({
     locked_term: [],
     dictionary_reference: [],
     domain_knowledge: [],
+    user_glossary: [],
+    memory_reference: [],
   };
   for (const item of items) {
     grouped[item.kind].push(item);
@@ -102,7 +106,16 @@ export function PromptReferencesPanel({
   const groupHeading = (kind: PromptReferenceItem['kind']) => {
     if (kind === 'locked_term') return p.groupLocked;
     if (kind === 'dictionary_reference') return p.groupDictionary;
-    return p.groupKnowledge;
+    if (kind === 'domain_knowledge') return p.groupKnowledge;
+    if (kind === 'user_glossary') return p.groupUserGlossary;
+    return p.groupMemoryReference;
+  };
+
+  const itemCategoryLabel = (item: PromptReferenceItem) => {
+    if (!item.category) return null;
+    if (item.kind === 'user_glossary') return m.termbase.kinds[item.category] ?? item.category;
+    if (item.kind === 'memory_reference') return p.memoryMatchKinds[item.category] ?? item.category;
+    return categoryLabel(lang, item.category);
   };
 
   return (
@@ -243,7 +256,10 @@ export function PromptReferencesPanel({
                           </div>
                           <p className="my-terms-meta">
                             {item.source}
-                            {item.category ? ` · ${fill(p.itemCategory, { category: categoryLabel(lang, item.category) })}` : ''}
+                            {(() => {
+                              const label = itemCategoryLabel(item);
+                              return label ? ` · ${fill(p.itemCategory, { category: label })}` : '';
+                            })()}
                             {item.entity_type ? ` · ${fill(p.itemEntityType, { type: categoryLabel(lang, item.entity_type) })}` : ''}
                             {item.trust_tier ? ` · ${fill(p.itemTrustTier, { tier: k.trustTiers[item.trust_tier] ?? item.trust_tier })}` : ''}
                             {item.retrieval_channel ? ` · ${fill(p.itemChannel, { channel: k.channels[item.retrieval_channel] ?? item.retrieval_channel })}` : ''}

@@ -7,6 +7,7 @@ import { initialRun } from './semantic-run.js';
 import { emptySemantic, mapSemanticEdit, reconcileState, semanticSegmentViews } from './semantic-state.js';
 import { emptyStructure } from './structure-layer.ts';
 import { createStructureKernelClient, type LocalStructureChecker } from './structure-worker-client.ts';
+import type { TermbaseEntry } from './termbase.ts';
 import type { TmServiceBasis } from './tm-live-provenance.ts';
 import type { TmEntry } from './translation-memory.ts';
 import type { TmApplySegmentResult } from './tm-segment.ts';
@@ -165,10 +166,13 @@ export class WorkbenchController {
   private readonly onPoolRefresh: () => void;
   private readonly uid: () => string;
   private readonly getTmEntriesOption?: () => readonly TmEntry[];
+  private readonly getTermbaseEntriesOption?: () => readonly TermbaseEntry[];
+  private readonly getTmServiceBasisOption?: (latest: Snapshot | null) => TmServiceBasis;
   private readonly resolveTmAutoReuseBasis: (latest: Snapshot | null) => Promise<TmServiceBasis>;
   private readonly localStructureCheckOption?: LocalStructureChecker;
   private readonly disableLocalStructureWorker: boolean;
   private tmEntries: readonly TmEntry[] = [];
+  private termbaseEntries: readonly TermbaseEntry[] = [];
 
   private state: WorkbenchSnapshot;
   private readonly listeners = new Set<() => void>();
@@ -182,6 +186,8 @@ export class WorkbenchController {
     this.onPoolRefresh = options.onPoolRefresh ?? (() => {});
     this.uid = options.uid ?? defaultUid;
     this.getTmEntriesOption = options.getTmEntries;
+    this.getTermbaseEntriesOption = options.getTermbaseEntries;
+    this.getTmServiceBasisOption = options.getTmServiceBasis;
     this.resolveTmAutoReuseBasis = options.resolveTmAutoReuseBasis ?? (async () => ({ currentTermsDbRevision: null, currentGameVersion: null }));
     this.localStructureCheckOption = options.localStructureCheck;
     this.disableLocalStructureWorker = options.disableLocalStructureWorker === true;
@@ -203,6 +209,7 @@ export class WorkbenchController {
       targetedAbort: null,
       tmPrepareAbort: null,
       tmPrepareGeneration: 0,
+      tmSimilarIndex: null,
       runGeneration: 0,
       runAbort: null,
       inflight: null,
@@ -269,6 +276,10 @@ export class WorkbenchController {
       getState: () => this.state,
       setState: update => this.setState(update),
       currentTmEntries: () => (this.getTmEntriesOption ? this.getTmEntriesOption() : this.tmEntries),
+      currentTermbaseEntries: () => (this.getTermbaseEntriesOption ? this.getTermbaseEntriesOption() : this.termbaseEntries),
+      currentTmServiceBasis: () => (this.getTmServiceBasisOption
+        ? this.getTmServiceBasisOption(this.state.reports.at(-1) ?? null)
+        : { currentTermsDbRevision: null, currentGameVersion: null }),
       reviewFeatures: () => this.reviewFeatures(),
       longCtx: basis => this.longCtx(basis),
       requestFeatures: () => this.requestFeatures(),
@@ -613,6 +624,7 @@ export class WorkbenchController {
   setError(error: ErrorState): void { this.setState({ error }); }
   setCapabilities(capabilities: string[] | null): void { this.setState({ capabilities }); }
   setTmEntries(entries: readonly TmEntry[]): void { this.tmEntries = entries; }
+  setTermbaseEntries(entries: readonly TermbaseEntry[]): void { this.termbaseEntries = entries; }
   reviewFeatures(): string[] | null { return sessionReviewFeatures(this.state.capabilities); }
   runStructureChecks(): Promise<void> { return longRunStructureChecks(this.host); }
   runTargetedReview(): Promise<void> { return longRunTargetedReview(this.host); }

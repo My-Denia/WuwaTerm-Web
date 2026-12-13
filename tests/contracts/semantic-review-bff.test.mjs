@@ -1,19 +1,25 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { parseSemanticReviewRequest, proxySemanticReviewRequest } from '../../lib/wuwaterm-proxy.js';
 import { SEMANTIC_WIRE_KEYS } from '../../lib/semantic-review.js';
 import {
+  CAPABILITY_USER_MEMORY_CONTEXT,
   KNOWLEDGE_EVIDENCE_KINDS,
   KNOWLEDGE_RELATION_DIRECTIONS,
   KNOWLEDGE_RETRIEVAL_CHANNELS,
   KNOWLEDGE_TRUST_TIERS,
   KNOWLEDGE_WIRE_KEYS,
+  MEMORY_REFERENCE_MATCH_KINDS,
   PROMPT_CALL_ATTEMPT_KINDS,
   PROMPT_CALL_OUTCOMES,
   PROMPT_REFERENCE_KINDS,
+  PROMPT_REFERENCE_KINDS_BASE,
   TRANSLATION_RETRIEVAL_MODES,
+  USER_GLOSSARY_DIRECTIONS,
+  USER_GLOSSARY_KINDS,
+  USER_MEMORY_CONTEXT_WIRE_KEYS,
 } from '../../lib/knowledge-query.js';
 import { STRUCTURE_RULES, STRUCTURE_CHECKS, STRUCTURE_WIRE_KEYS } from '../../lib/structure-check.js';
 import {
@@ -79,9 +85,18 @@ test('the fixtures include the 56,651-byte max response and the byte-limit respo
   assert.ok(bytes('max-response.json').length > 56_000);
 });
 
-test('Web wire key sets equal Core OpenAPI schemas', { skip: !existsSync(join(root, 'docs/api/openapi.json')) && 'no OpenAPI snapshot in the pinned backend' }, () => {
+test('Web wire key sets equal Core OpenAPI schemas', () => {
   const schemas = JSON.parse(readFileSync(join(root, 'docs/api/openapi.json'), 'utf8')).components.schemas;
-  for (const [name, keys] of Object.entries({ ...SEMANTIC_WIRE_KEYS, ...STRUCTURE_WIRE_KEYS, ...KNOWLEDGE_WIRE_KEYS, ...TARGETED_WIRE_KEYS })) {
+  const capabilitiesEnum = schemas.CapabilitiesResponseBody?.properties?.capabilities?.items?.enum ?? [];
+  const hasUserMemoryContext = Array.isArray(capabilitiesEnum) && capabilitiesEnum.includes(CAPABILITY_USER_MEMORY_CONTEXT);
+  const wireKeys = {
+    ...SEMANTIC_WIRE_KEYS,
+    ...STRUCTURE_WIRE_KEYS,
+    ...KNOWLEDGE_WIRE_KEYS,
+    ...TARGETED_WIRE_KEYS,
+    ...(hasUserMemoryContext ? USER_MEMORY_CONTEXT_WIRE_KEYS : {}),
+  };
+  for (const [name, keys] of Object.entries(wireKeys)) {
     assert.ok(schemas[name], `${name} missing from Core OpenAPI`);
     assert.deepEqual([...keys].sort(), Object.keys(schemas[name].properties).sort(), name);
   }
@@ -96,9 +111,17 @@ test('Web wire key sets equal Core OpenAPI schemas', { skip: !existsSync(join(ro
   assert.deepEqual([...KNOWLEDGE_RETRIEVAL_CHANNELS], schemas.KnowledgeHitBody.properties.retrieval_channel.enum);
   assert.deepEqual([...KNOWLEDGE_EVIDENCE_KINDS], schemas.KnowledgeMatchReasonBody.properties.evidence_kind.enum);
   assert.deepEqual([...KNOWLEDGE_RELATION_DIRECTIONS], schemas.KnowledgeRelationBody.properties.direction.enum);
-  assert.deepEqual([...PROMPT_REFERENCE_KINDS], schemas.PromptReferenceItemBody.properties.kind.enum);
+  assert.deepEqual(
+    hasUserMemoryContext ? [...PROMPT_REFERENCE_KINDS] : [...PROMPT_REFERENCE_KINDS_BASE],
+    schemas.PromptReferenceItemBody.properties.kind.enum,
+  );
   assert.deepEqual([...PROMPT_CALL_ATTEMPT_KINDS], schemas.PromptReferenceCallBody.properties.attempt_kind.enum);
   assert.deepEqual([...PROMPT_CALL_OUTCOMES], schemas.PromptReferenceCallBody.properties.outcome.enum);
+  if (hasUserMemoryContext) {
+    assert.deepEqual([...USER_GLOSSARY_DIRECTIONS], schemas.UserGlossaryReferenceBody.properties.direction.enum);
+    assert.deepEqual([...USER_GLOSSARY_KINDS], schemas.UserGlossaryReferenceBody.properties.kind.enum);
+    assert.deepEqual([...MEMORY_REFERENCE_MATCH_KINDS], schemas.MemoryReferenceBody.properties.match_kind.enum);
+  }
   // Web deliberately supports a strict subset of Core's retrieval_mode enum (auto/off/lexical; no hybrid).
   const coreRetrievalEnum = schemas.TranslationContextBody.properties.retrieval_mode.anyOf.find(s => Array.isArray(s.enum)).enum;
   for (const mode of TRANSLATION_RETRIEVAL_MODES) assert.ok(coreRetrievalEnum.includes(mode), mode);

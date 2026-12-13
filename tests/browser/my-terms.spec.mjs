@@ -5,7 +5,8 @@ import { fixture, freshApiReport } from '../fixtures/manuscript.mjs';
 import { openInspectorTab } from '../helpers/editor.mjs';
 
 // My terms (reference): a person's own term list held in page memory. It is imported and exported as a file, shown as a
-// reference when the current text contains an entry, and never stored, sent or written into a manuscript.
+// reference when the current text contains an entry, never stored or written into a manuscript, and never sent when the
+// service does not advertise `user-memory-context-v1`.
 const BASE = process.env.WUWATERM_BROWSER_URL ?? '';
 const m = msg('zh');
 const t = m.termbase;
@@ -99,7 +100,7 @@ test('import, add, edit and delete entries; a match is labelled as the user’s 
   await expect(hits(page).nth(1)).toContainText(t.hitOccurrences.replace('{n}', '2'));
   for (const badge of await page.locator('.my-terms-badge').all()) await expect(badge).toHaveText(t.hitBadge);
   await expect(page.locator('.my-terms-badge').first()).toContainText('非官方词典');
-  await expect(page.locator('.my-terms-badge').first()).toContainText('不参与机器翻译或术语锁定');
+  await expect(page.locator('.my-terms-badge').first()).toContainText('不触发术语锁定');
   await expect(panel(page).getByTestId('my-terms-counts')).toContainText(t.hitCount.replace('{n}', '2'));
 
   // English source: the automatic direction follows the text, so the zh entry is read instead.

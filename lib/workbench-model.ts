@@ -206,7 +206,7 @@ export type PromptReferenceCall = {
 };
 
 export type PromptReferenceItem = {
-  kind: 'locked_term' | 'dictionary_reference' | 'domain_knowledge';
+  kind: 'locked_term' | 'dictionary_reference' | 'domain_knowledge' | 'user_glossary' | 'memory_reference';
   source: string;
   zh: string;
   en: string;

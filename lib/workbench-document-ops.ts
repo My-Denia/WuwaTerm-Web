@@ -17,10 +17,12 @@ import {
 } from './manuscript.js';
 import { CAPABILITY_PROMPT_REFERENCES } from './knowledge-query.js';
 import { highlightSegments, revisionOf } from './review-report.js';
-import { diffSplice } from './semantic-run.js';
+import { diffSplice, fitRequestBody } from './semantic-run.js';
 import { emptySemantic, freshSemantic, mapSemanticEdit } from './semantic-state.js';
 import { spliceOccurrence } from './target-revision.js';
+import { inferDirection } from './termbase.ts';
 import { applySegmentSuggestionResult, segmentParagraphs, type TmApplySegmentResult } from './tm-segment.ts';
+import { buildUserMemoryContext } from './workbench-tm-translate.ts';
 import { scalarOffset } from './workbench-model.ts';
 import type {
   Candidate, Draft, ErrorState, Finding, NoticeState, PendingWorkfile,
@@ -711,16 +713,26 @@ export async function translateInReviewDocument(host: WorkbenchHost, options: { 
     const known = host.getState().capabilities ?? await (host.rt.capabilitiesPromise ?? Promise.resolve([]));
     if (host.rt.disposed || abort.signal.aborted || host.rt.docGeneration !== mine) return;
     const beforePost = host.getState();
-    const { contextOn, retrievalOn, promptRefsOn } = translationRequestFlags(known, beforePost.includePromptReferences);
-    const context = contextOn
-      ? { context: retrievalOn ? { retrieval_mode: beforePost.retrievalMode } : {} }
+    const { contextOn, retrievalOn, userMemoryContextOn, promptRefsOn } = translationRequestFlags(known, beforePost.includePromptReferences);
+    const effectiveDirection = auto ? inferDirection(source) : direction;
+    const userMemory = userMemoryContextOn
+      ? buildUserMemoryContext(host, { coreText: source, direction: effectiveDirection })
       : {};
-    const body = {
+    const context = contextOn
+      ? {
+          context: {
+            ...userMemory,
+            ...(retrievalOn ? { retrieval_mode: beforePost.retrievalMode } : {}),
+          },
+        }
+      : {};
+    const rawBody = {
       text: source,
       ...(auto ? {} : { to: direction }),
       ...context,
       ...(promptRefsOn ? { include_prompt_references: true } : {}),
     };
+    const body = userMemoryContextOn ? fitRequestBody(rawBody).body : rawBody;
     const { response, value } = await host.post('/api/translations', body, { signal: abort.signal });
     if (host.rt.disposed || abort.signal.aborted || host.rt.docGeneration !== mine) return;
     if (!response.ok || !value || typeof value !== 'object' || typeof (value as { text?: unknown }).text !== 'string') {

@@ -1,8 +1,8 @@
 // The local user termbase, format `wuwaterm-termbase-v1` (contracts/termbase-v1/SPEC.md).
 //
-// Everything here is pure and in memory: a strict reader, a canonical writer and a literal reference matcher. Nothing in
-// this module touches storage, the network or the manuscript; the termbase is a reference list the person keeps, never a
-// dictionary and never an input to a translation or a review.
+// Everything here is pure and in memory: a strict reader, a canonical writer, a literal reference matcher, and a bounded
+// selector for non-binding `user_glossary_references` when the backend advertises `user-memory-context-v1`. Nothing in
+// this module touches storage, the network, or the manuscript; official dictionary entries and review verdicts always win.
 import {
   TERMBASE_DIRECTION_VALUES, TERMBASE_FORMAT, TERMBASE_KIND_VALUES, TERMBASE_LIMITS, TERMBASE_SCHEMA_VERSION,
 } from './generated/termbase-contract.ts';
@@ -418,8 +418,8 @@ function surfaceRegExp(surface: string): RegExp {
 
 /**
  * The entries of one direction whose source surface occurs literally in `text`, case-insensitively and, where the surface
- * begins or ends with a letter or digit, only as a whole word. Offsets are scalar offsets into the scanned text. This is a
- * reading aid and nothing else: a match changes no translation, review verdict or dictionary lookup.
+ * begins or ends with a letter or digit, only as a whole word. Offsets are scalar offsets into the scanned text. Matched
+ * entries are non-binding user references: they never lock terms, override official dictionary pairs, or alter review verdicts.
  */
 export function matchTermbase(entries: readonly TermbaseEntry[], text: string, direction: TermbaseDirection): TermbaseMatches {
   if (!entries.length || !text) return { matches: [], truncated: false };
@@ -459,4 +459,60 @@ export function matchTermbase(entries: readonly TermbaseEntry[], text: string, d
   }
   matches.sort((a, b) => a.spans[0]!.start - b.spans[0]!.start);
   return { matches, truncated };
+}
+
+export const MAX_USER_GLOSSARY_REFERENCES = 16;
+
+export type UserGlossaryReferencePayload = {
+  id: string;
+  source: string;
+  target: string;
+  direction: TermbaseDirection;
+  kind: TermbaseKind;
+  note: string;
+};
+
+/**
+ * Selects up to 16 matched local termbase entries for one segment in Core's `UserGlossaryReferenceBody` wire shape
+ * (`user-memory-context-v1`). Deduplicates by casefolded source surface and enforces all wire scalar/control bounds.
+ */
+export function selectUserGlossaryReferences(
+  entries: readonly TermbaseEntry[],
+  text: string,
+  direction: TermbaseDirection,
+  limit = MAX_USER_GLOSSARY_REFERENCES,
+): UserGlossaryReferencePayload[] {
+  if (!entries.length || !text) return [];
+  const cap = Math.max(1, Math.min(MAX_USER_GLOSSARY_REFERENCES, Math.trunc(limit)));
+  const { matches } = matchTermbase(entries, text, direction);
+  if (!matches.length) return [];
+  const seen = new Set<string>();
+  const out: UserGlossaryReferencePayload[] = [];
+  for (const hit of matches) {
+    const e = hit.entry;
+    if (
+      !e.id.trim() || !e.source.trim() || !e.target.trim()
+      || e.id.includes('\u0000') || e.source.includes('\u0000') || e.target.includes('\u0000') || e.note.includes('\u0000')
+      || LONE_SURROGATE.test(e.id) || LONE_SURROGATE.test(e.source) || LONE_SURROGATE.test(e.target) || LONE_SURROGATE.test(e.note)
+      || scalarLength(e.id) > TERMBASE_LIMITS.id.max
+      || scalarLength(e.source) > TERMBASE_LIMITS.source.max
+      || scalarLength(e.target) > TERMBASE_LIMITS.target.max
+      || scalarLength(e.note) > TERMBASE_LIMITS.note.max
+    ) {
+      continue;
+    }
+    const key = e.source.trim().toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      id: e.id,
+      source: e.source,
+      target: e.target,
+      direction: e.direction,
+      kind: e.kind,
+      note: e.note,
+    });
+    if (out.length >= cap) break;
+  }
+  return out;
 }
