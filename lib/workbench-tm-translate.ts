@@ -16,7 +16,8 @@ import {
   TM_FRESHNESS_UNKNOWN,
   TM_FRESHNESS_VERIFIED,
   TM_MATCH_CONTEXT_EXACT,
-  matchTranslationMemory,
+  buildTmLookupIndex,
+  matchTmLookupIndex,
   type TmEntry,
 } from './translation-memory.ts';
 import { scalarOffset } from './workbench-model.ts';
@@ -568,8 +569,12 @@ export async function startIncrementalTmTranslateRun(
     let staleOrUnknown = 0;
     const reusedUnits: (CandidateUnit & { targetText: string })[] = [];
 
+    // One index over the whole TM for this batch: each entry is normalized
+    // and numeric-masked once here instead of once per candidate segment.
+    const tmIndex = buildTmLookupIndex(tmEntries);
+
     for (const unit of candidates) {
-      const matches = matchTranslationMemory(tmEntries, unit.sourceText, startDraft.direction, {
+      const matches = matchTmLookupIndex(tmIndex, unit.sourceText, startDraft.direction, {
         prevSource: unit.prevSource,
         nextSource: unit.nextSource,
         currentTermsDbRevision: basis.currentTermsDbRevision,
