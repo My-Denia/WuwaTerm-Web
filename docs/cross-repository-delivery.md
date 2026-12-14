@@ -36,9 +36,9 @@ reader and the v4 schema (`tests/manuscript-v5.test.mjs`).
 localization skeleton and the paragraphs a person edited or confirmed, and still writes a
 lower format when neither is present. `contracts/manuscript-v7/` adds session entity
 profiles as its 17th top-level key under the same minimal-version rule. Both are authored
-here with their shared fixtures; the Windows client starts consuming them at the commit
-recorded in `contracts/windows-ref.txt` when it follows, so the parity statements above
-cover v1 to v5 only.
+here with their shared fixtures, and the Windows client pinned in
+`contracts/windows-ref.txt` reads, writes and rejects them alike, so the parity
+statements above cover v1 to v7.
 
 The structure-check and ambiguous-mention contracts also run against the live Core: a
 review sent with `ambiguous-mention-v1` returns the unsettled name last and unjudged, an

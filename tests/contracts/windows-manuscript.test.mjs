@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { WORKFILE_FORMAT, WORKFILE_FORMAT_V2, WORKFILE_FORMAT_V3, makeChoice, parseWorkfile, reconcileChoice, reconcileChoices, semanticPartsOf, serializeWorkfile } from '../../lib/manuscript.js';
+import { WORKFILE_FORMAT, WORKFILE_FORMAT_V2, WORKFILE_FORMAT_V3, WORKFILE_FORMAT_V7, makeChoice, parseWorkfile, reconcileChoice, reconcileChoices, semanticPartsOf, serializeWorkfile } from '../../lib/manuscript.js';
 import * as L from '../../lib/long-review.ts';
 import { parseWorkfile as parseWeb045 } from '../legacy/web-0.4.5/manuscript.js';
 import { runWebTrace } from '../helpers/operation-trace-runner.mjs';
@@ -1070,4 +1070,101 @@ test('every invalid v6 fixture: Web and Windows give its code', () => {
     if (web !== c.error || fromWindows !== c.error) differing.push(`${c.file}: expected ${c.error}, Web ${web}, Windows ${fromWindows}`);
   }
   assert.deepEqual(differing, []);
+});
+
+// ---- Manuscript v7: both consumers read, write and reject it alike -----------------------------------------------------------
+// The v7 container adds entity_profiles (contracts/manuscript-v7/SPEC.md): session character profiles, not tied to a
+// paragraph. A manuscript without profiles keeps its lower format, so the shared fixtures are exchanged as whole files.
+
+const v7Dir = fileURLToPath(new URL('../../contracts/manuscript-v7/', import.meta.url));
+const v7Cases = JSON.parse(readFileSync(join(v7Dir, 'cases.json'), 'utf8'));
+const readV7 = file => readFileSync(join(v7Dir, file), 'utf8');
+const contentOfV7 = c => (c.pad_to_bytes ? readV7(c.file) + ' '.repeat(c.pad_to_bytes - Buffer.byteLength(readV7(c.file), 'utf8')) : readV7(c.file));
+
+test('every valid v7 fixture: Web and Windows read it alike and write its canonical bytes, in a lower format where one holds it', () => {
+  const written = new Set();
+  for (const c of v7Cases.valid) {
+    const content = contentOfV7(c);
+    const web = parseWorkfile(content);
+    const canonical = readV7(c.canonical);
+    assert.equal(serializeWorkfile(web), canonical, `${c.file}: Web bytes`);
+    const fromWindows = windows({ operation: 'parse', content });
+    assert.ok(fromWindows.result, `${c.file}: Windows rejected it (${fromWindows.error})`);
+    assert.deepEqual(fromWindows.result, web, `${c.file}: Windows parse differs from Web parse`);
+    assert.equal(windows({ operation: 'serialize', payload: fromWindows.result }).result, canonical, `${c.file}: Windows bytes`);
+    written.add(formatOf(canonical));
+  }
+  // fits-v6 and fits-v5 write their companions back, so v5 and v6 bytes are written from v7 input too.
+  assert.deepEqual([...written].sort(), [5, 6, 7].map(n => `wuwaterm-manuscript-v${n}`));
+});
+
+test('every invalid v7 fixture: Web and Windows give its code', () => {
+  const differing = [];
+  for (const c of v7Cases.invalid) {
+    const content = contentOfV7(c);
+    let web = null;
+    try { parseWorkfile(content); } catch (cause) { web = cause.code; }
+    const fromWindows = windows({ operation: 'parse', content }).error ?? null;
+    if (web !== c.error || fromWindows !== c.error) differing.push(`${c.file}: expected ${c.error}, Web ${web}, Windows ${fromWindows}`);
+  }
+  assert.deepEqual(differing, []);
+});
+
+// One and six profiles, with every one of the four fields (name, rendering, pronoun, address) exercised.
+const LIVE_PROFILES = [
+  [{ name: '今汐', rendering: 'Jinhsi', pronoun: 'she', address: '大人' }],
+  [
+    { name: '今汐', rendering: 'Jinhsi', pronoun: 'she', address: '大人' },
+    { name: '长离', rendering: 'Changli', pronoun: 'she', address: '' },
+    { name: '漂泊者', rendering: 'Rover', pronoun: 'they', address: '旅行者' },
+    { name: '忌炎', rendering: 'Jiyan', pronoun: 'he', address: '' },
+    { name: '吟霖', rendering: 'Yinlin', pronoun: 'it', address: '小姐' },
+    { name: '维里奈', rendering: 'Verina', pronoun: 'she', address: '' },
+  ],
+];
+
+test('v7 with one and six profiles: Web -> Windows -> Web and Windows -> Web -> Windows keep every field and the bytes', () => {
+  const { payload } = sample();
+  for (const profiles of LIVE_PROFILES) {
+    const webFile = serializeWorkfile({ ...payload, entity_profiles: profiles });
+    assert.equal(formatOf(webFile), WORKFILE_FORMAT_V7);
+    // Web -> Windows: every field arrives verbatim, and Windows writes the Web bytes back.
+    const onWindows = windows({ operation: 'parse', content: webFile });
+    assert.ok(onWindows.result, onWindows.error);
+    assert.deepEqual(onWindows.result.entity_profiles, profiles);
+    const windowsFile = windows({ operation: 'serialize', payload: onWindows.result }).result;
+    assert.equal(windowsFile, webFile, 'Windows rewrite differs from the Web bytes');
+    // Windows -> Web -> Windows: Web reopens the Windows bytes and writes the same file back.
+    const onWeb = parseWorkfile(windowsFile);
+    assert.deepEqual(onWeb.entity_profiles, profiles);
+    assert.equal(serializeWorkfile(onWeb), windowsFile, 'Web rewrite of the Windows bytes drifted');
+    assert.deepEqual(windows({ operation: 'parse', content: serializeWorkfile(onWeb) }).result, onWindows.result);
+  }
+});
+
+test('empty or absent entity_profiles keep the lowest format that holds the payload; a profile upgrades it to v7', () => {
+  const rich = parseWorkfile(readV7('valid-v7-one-profile.json'));
+  const enclosed = parseWorkfile(readV7('valid-v7-fits-v6.json'));
+  const bare = parseWorkfile(readV7('valid-v7-fits-v5.json'));
+  const expectations = [
+    [rich, WORKFILE_FORMAT_V7],
+    [{ ...rich, entity_profiles: [] }, 'wuwaterm-manuscript-v5'],
+    [{ ...rich, entity_profiles: undefined }, 'wuwaterm-manuscript-v5'],
+    [enclosed, 'wuwaterm-manuscript-v6'],
+    [{ ...enclosed, entity_profiles: [] }, 'wuwaterm-manuscript-v6'],
+    [bare, 'wuwaterm-manuscript-v5'],
+  ];
+  for (const [payload, format] of expectations) {
+    const content = serializeWorkfile(payload);
+    assert.equal(formatOf(content), format);
+    assert.equal(windows({ operation: 'serialize', payload }).result, content, format);
+  }
+  // A non-empty list upgrades the v6 file to v7 and is never dropped to fit; any other value is refused instead.
+  const upgraded = { ...enclosed, entity_profiles: rich.entity_profiles };
+  assert.equal(formatOf(serializeWorkfile(upgraded)), WORKFILE_FORMAT_V7);
+  assert.equal(windows({ operation: 'serialize', payload: upgraded }).result, serializeWorkfile(upgraded));
+  for (const bad of [null, { name: '今汐' }, '今汐']) {
+    assert.throws(() => serializeWorkfile({ ...rich, entity_profiles: bad }), { code: 'workfile_invalid_content' });
+    assert.equal(windows({ operation: 'serialize', payload: { ...rich, entity_profiles: bad } }).error, 'workfile_invalid_content');
+  }
 });
