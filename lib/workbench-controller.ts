@@ -758,7 +758,11 @@ export class WorkbenchController {
   clearPromptReferences(): void {
     for (const [key, baseline] of this.translationBaselines.entries()) {
       if (baseline.promptReferences !== null) {
-        this.translationBaselines.set(key, { targetText: baseline.targetText, promptReferences: null });
+        this.translationBaselines.set(key, {
+          targetText: baseline.targetText,
+          promptReferences: null,
+          ...(baseline.origin ? { origin: baseline.origin } : {}),
+        });
       }
     }
     if (this.rt.translateRun) {
@@ -784,6 +788,7 @@ export class WorkbenchController {
     this.translationBaselines.set(key, {
       targetText: baseline.targetText,
       promptReferences: baseline.promptReferences ? [...baseline.promptReferences] : null,
+      ...(baseline.origin ? { origin: baseline.origin } : {}),
     });
     if (this.translationBaselines.size > 128) {
       const oldest = this.translationBaselines.keys().next().value;

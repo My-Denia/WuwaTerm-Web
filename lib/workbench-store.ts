@@ -228,6 +228,7 @@ export type TranslateRunStep =
 export type TranslationBaseline = {
   targetText: string;
   promptReferences: readonly PromptReferenceItem[] | null;
+  origin?: 'machine' | 'human';
 };
 
 export type TranslateRunPlan = {
@@ -290,6 +291,7 @@ export type CachedEstablishedRenderingSegment = {
   source: string;
   target: string;
   authority: DocumentAnchorRenderingAuthority;
+  baselineTarget: string | null;
   promptReferences: readonly EstablishedRenderingPromptRef[] | null;
 };
 

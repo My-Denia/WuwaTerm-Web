@@ -239,6 +239,7 @@ export function applyMemorySuggestion(host: WorkbenchHost, activeIndex: number, 
   host.recordTranslationBaseline(draft.direction, segmentSourceText, {
     targetText: suggestionText,
     promptReferences: null,
+    origin: 'human',
   });
   host.commit({
     draft: nextDraft,
@@ -917,6 +918,7 @@ export async function translateInReviewDocument(host: WorkbenchHost, options: { 
     host.recordTranslationBaseline(nextDirection, source, {
       targetText: translated,
       promptReferences: refItems,
+      origin: 'machine',
     });
     const srcParas = segmentParagraphs(source);
     if (srcParas.length > 1 && srcParas.length === tgtParas.length) {
@@ -924,6 +926,7 @@ export async function translateInReviewDocument(host: WorkbenchHost, options: { 
         host.recordTranslationBaseline(nextDirection, srcParas[i]!.text, {
           targetText: tgtParas[i]!.text,
           promptReferences: refItems,
+          origin: 'machine',
         });
       }
     }

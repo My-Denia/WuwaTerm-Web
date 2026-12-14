@@ -9,8 +9,10 @@ import {
   boundedSectionPath,
   createEstablishedRenderingAccumulator,
   extractDocumentAnchor,
+  extractDocumentAnchorBase,
   extractEstablishedRenderings,
   extractSectionPath,
+  finalizeDocumentAnchor,
   validateEntityProfileDraft,
 } from '../lib/document-anchor.ts';
 import {
@@ -1051,19 +1053,19 @@ test('entity_profiles validation, session clear on manuscript switch, and Workbe
   assert.deepEqual(seg11New.entity_profiles, [{ name: '今汐', rendering: 'Jinhsi', pronoun: 'she', address: 'Miss' }]);
   assert.equal(validTranslationContext(newPosted[11].context), true);
 
-  // Retranslation of segment 11 after manual edit of segment 0 marks segment 0's pairs as `human` ahead of `auto` pairs.
+  // Retranslation of segment 11 after manual edit of ONLY `Hsin -> Xin` in segment 0 marks ONLY
+  // the modified pair (`心 -> Xin`) as `human`; untouched pairs (`瑝珑纪事`, `黑海岸`) remain `auto`.
   const retrNew = newPosted[12].context.document_anchor;
   assert.ok(retrNew);
   assert.equal(validTranslationContext(newPosted[12].context), true);
   assert.equal(retrNew.established_renderings.length, 12);
   assert.deepEqual(retrNew.established_renderings[0], { source: '心', target: 'Xin', authority: 'human' });
-  assert.deepEqual(
-    retrNew.established_renderings.slice(0, 3).map(item => item.authority),
-    ['human', 'human', 'human'],
+  assert.ok(
+    retrNew.established_renderings.slice(1).every(item => item.authority === 'auto'),
+    `expected untouched pairs to remain auto, got ${JSON.stringify(retrNew.established_renderings.slice(0, 4))}`,
   );
-  assert.ok(retrNew.established_renderings.slice(0, 3).some(item => item.source === '黑海岸' && item.target === 'Black Shores'));
-  assert.equal(retrNew.established_renderings[3].authority, 'auto');
-  assert.equal(retrNew.established_renderings[3].source, '遗迹10');
+  assert.equal(retrNew.established_renderings[1].source, '遗迹10');
+  assert.equal(retrNew.established_renderings[1].authority, 'auto');
 
   // Old Core (without long-doc-ledger-v1): degrades cleanly to deepest section_heading, 6 pairs without authority, no entity_profiles.
   const oldPosted = await runScenario(false);
@@ -1106,6 +1108,220 @@ test('entity_profiles validation, session clear on manuscript switch, and Workbe
     } else {
       assert.equal(singlePosted[0].context.document_anchor, undefined);
     }
+    ctrl.dispose();
+  }
+});
+
+test('PR #135 regressions: pair-level edit authority (including partial_tail), current-segment hits survive 12 unrelated human pairs, and exact remaining budget prevents tail-dropping current hits', async () => {
+  // --- Regression 1 (Blocker 1): pair-level human authority on partial edits + partial_tail + explicit confirmation ---
+  {
+    const acc = createEstablishedRenderingAccumulator({ direction: 'en' });
+    acc.addSegment({
+      source: '# 瑝珑纪事\n心：前往《黑海岸》。',
+      target: '# Huanglong Chronicles\nXin: Head to "Black Shores".',
+      authority: 'human',
+      baselineTarget: '# Huanglong Chronicles\nHsin: Head to "Black Shores".',
+    });
+    assert.deepEqual(acc.project({ longDocLedger: true }), [
+      { source: '心', target: 'Xin', authority: 'human' },
+      { source: '黑海岸', target: 'Black Shores', authority: 'auto' },
+      { source: '瑝珑纪事', target: 'Huanglong Chronicles', authority: 'auto' },
+    ]);
+
+    // partial_tail: edited MT prefix promotes only the edited pair (`心 -> Xin`), while untouched
+    // `黑海岸 -> Black Shores` remains `auto`; explicitly confirming seg0 in TM promotes all pairs to `human`.
+    const pad = '甲'.repeat(1_050);
+    const seg0 = `心：前往《黑海岸》。${pad}`;
+    const seg1 = `心与《黑海岸》在第二段登场。${pad}`;
+    const partialPosted = [];
+    const { confirmTranslationMemoryEntry } = await import('../lib/translation-memory.ts');
+    let tmEntries = [];
+    const ctrl = createWorkbenchController({
+      initialCapabilities: [
+        CAPABILITY_TRANSLATION_CONTEXT,
+        CAPABILITY_USER_MEMORY_CONTEXT,
+        CAPABILITY_LONG_DOC_LEDGER,
+      ],
+      initialMode: 'manuscript',
+      getTmEntries: () => tmEntries,
+      post: async (_path, body) => {
+        partialPosted.push(body);
+        const reply = {
+          kind: 'llm',
+          text: 'Xin and "Black Shores" appear in segment two.',
+          direction: 'en',
+          dictionary_miss: false,
+          request_id: `req-partial-auth-${partialPosted.length}`,
+        };
+        return { response: json(reply), value: reply };
+      },
+    });
+    // Record MT baseline for seg0, then edit ONLY `Hsin -> Xin` in target prefix and run partial_tail.
+    ctrl.recordTranslationBaseline('en', seg0, {
+      targetText: 'Hsin: Head to "Black Shores".',
+      promptReferences: null,
+      origin: 'machine',
+    });
+    ctrl.edit({
+      source: `${seg0}\n\n${seg1}`,
+      target: 'Xin: Head to "Black Shores".',
+      direction: 'en',
+      alignments: null,
+    });
+    await ctrl.startTranslateRun();
+    await waitRunDone(ctrl);
+
+    assert.equal(partialPosted.length, 1);
+    assert.deepEqual(partialPosted[0].context.document_anchor?.established_renderings, [
+      { source: '心', target: 'Xin', authority: 'human' },
+      { source: '黑海岸', target: 'Black Shores', authority: 'auto' },
+    ]);
+    assert.equal(validTranslationContext(partialPosted[0].context), true);
+
+    // Explicitly confirming seg0 in TM invalidates incremental cache and promotes all pairs in seg0 to `human`.
+    const confirmed = confirmTranslationMemoryEntry([], {
+      sourceText: seg0,
+      targetText: 'Xin: Head to "Black Shores".',
+      direction: 'en',
+      prevSource: null,
+      nextSource: seg1,
+      origin: 'human_confirmed',
+      termsDbRevision: REV_A,
+      gameVersion: '3.7.0',
+    });
+    assert.equal(confirmed.status, 'added');
+    tmEntries = confirmed.entries;
+    await ctrl.translatePair(1);
+    assert.equal(partialPosted.length, 2);
+    assert.deepEqual(partialPosted[1].context.document_anchor?.established_renderings, [
+      { source: '心', target: 'Xin', authority: 'human' },
+      { source: '黑海岸', target: 'Black Shores', authority: 'human' },
+    ]);
+    ctrl.dispose();
+  }
+
+  // --- Regression 2 (Blocker 2): 12 unrelated historical human pairs must NOT starve a current-segment auto hit ---
+  {
+    const explicit = Array.from({ length: 12 }, (_, i) => ({
+      source: `旧词${i}`,
+      target: `OldTerm ${i}`,
+      authority: 'human',
+    }));
+    const acc = createEstablishedRenderingAccumulator({ direction: 'en', explicit });
+    acc.addSegment({
+      source: '心：你好。',
+      target: 'Hsin: Hello.',
+      authority: 'auto',
+    });
+    assert.equal(acc.poolSize(), 13);
+    const projected = acc.project({
+      currentSource: '心回来了。',
+      longDocLedger: true,
+    });
+    assert.equal(projected.length, 12);
+    assert.equal(projected.some(item => item.source === '心' && item.target === 'Hsin' && item.authority === 'auto'), true);
+    // Selected human pairs are emitted before selected auto pairs (Core authority output order).
+    assert.deepEqual(
+      projected.slice(0, 11).every(item => item.authority === 'human'),
+      true,
+    );
+    assert.deepEqual(projected[11], { source: '心', target: 'Hsin', authority: 'auto' });
+  }
+
+  // --- Regression 3 (Blocker 3): exact remaining scalar budget prevents secondary blind tail truncation ---
+  {
+    const wide12 = Array.from({ length: 12 }, (_, i) => ({
+      source: `名${i}`,
+      target: `${'T'.repeat(49)}${i}`,
+      authority: 'human',
+    }));
+    const topicText = '标'.repeat(100);
+    const pathText = '节'.repeat(100);
+    const segments = [`# ${topicText}\n## ${pathText}\n首段内容。`, '本段重点提及名11的去向。'];
+    const sectionPath = [pathText];
+
+    // 3a. Single-pass base budget -> accumulator.project(remainingRenderingScalars) -> finalizeDocumentAnchor.
+    const base = extractDocumentAnchorBase(segments, 1, { longDocLedger: true, sectionPath });
+    assert.ok(base);
+    assert.equal(base.baseUsedScalars, 200);
+    assert.equal(base.remainingRenderingScalars, 520);
+    const acc = createEstablishedRenderingAccumulator({ direction: 'en', explicit: wide12 });
+    const projected = acc.project({
+      currentSource: segments[1],
+      longDocLedger: true,
+      maxTotalScalars: base.remainingRenderingScalars,
+    });
+    assert.equal(projected.some(item => item.source === '名11'), true);
+    const anchorFromBase = finalizeDocumentAnchor(base, projected, {
+      longDocLedger: true,
+      currentSource: segments[1],
+    });
+    assert.ok(anchorFromBase);
+    assert.equal(anchorFromBase.established_renderings?.some(item => item.source === '名11'), true);
+    assert.equal(validTranslationContext({ document_anchor: anchorFromBase }), true);
+
+    // 3b. Direct extractDocumentAnchor call with raw 12 pairs also preserves the current-segment hit `名11`.
+    const anchorDirect = extractDocumentAnchor(segments, 1, wide12, {
+      longDocLedger: true,
+      sectionPath,
+    });
+    assert.ok(anchorDirect);
+    assert.equal(anchorDirect.established_renderings?.some(item => item.source === '名11'), true);
+    assert.equal(validTranslationContext({ document_anchor: anchorDirect }), true);
+    const totalDirectScalars = Array.from(anchorDirect.topic).length
+      + (anchorDirect.section_path ?? []).reduce((n, l) => n + Array.from(l).length, 0)
+      + anchorDirect.active_entities.reduce((n, e) => n + Array.from(e).length, 0)
+      + (anchorDirect.established_renderings ?? []).reduce((n, p) => n + Array.from(p.source).length + Array.from(p.target).length, 0);
+    assert.ok(totalDirectScalars <= 720, `expected <= 720 scalars, got ${totalDirectScalars}`);
+
+    // 3c. End-to-end WorkbenchController with large heading + section_path + entity_profiles still keeps current-segment hit `名11`.
+    const pad = '甲'.repeat(1_050);
+    const posted = [];
+    const ctrl = createWorkbenchController({
+      initialCapabilities: [
+        CAPABILITY_TRANSLATION_CONTEXT,
+        CAPABILITY_USER_MEMORY_CONTEXT,
+        CAPABILITY_LONG_DOC_LEDGER,
+      ],
+      initialMode: 'manuscript',
+      post: async (_path, body) => {
+        const idx = posted.length;
+        posted.push(body);
+        const text = idx === 0
+          ? `# ${'A'.repeat(40)}\n## ${'B'.repeat(40)}\n${Array.from({ length: 12 }, (_, i) => `Saw "${'T'.repeat(47)}${String(i).padStart(2, '0')}" here.`).join('\n')}`
+          : 'Mentioning Name11 again.';
+        const reply = {
+          kind: 'llm',
+          text,
+          direction: 'en',
+          dictionary_miss: false,
+          request_id: `req-budget-${idx}`,
+        };
+        return { response: json(reply), value: reply };
+      },
+    });
+    const seg0Lines = [
+      `# ${topicText}`,
+      `## ${pathText}`,
+      ...Array.from({ length: 12 }, (_, i) => `提到了《名${i}》。`),
+    ].join('\n') + pad;
+    const seg1Text = `本段再次提到名11。${pad}`;
+    ctrl.edit({ source: `${seg0Lines}\n\n${seg1Text}`, target: '', direction: 'en', alignments: null });
+    ctrl.upsertEntityProfile({ name: '今汐', rendering: 'Jinhsi', pronoun: 'she', address: 'Miss' });
+    await ctrl.startTranslateRun();
+    await waitRunDone(ctrl);
+
+    assert.equal(posted.length, 2);
+    const seg1Anchor = posted[1].context.document_anchor;
+    assert.ok(seg1Anchor);
+    assert.equal(validTranslationContext(posted[1].context), true);
+    // Scalar budget (720 - base 200 - profile 15 = 505) forces trimming below 12 pairs, yet 名11 survives!
+    assert.ok((seg1Anchor.established_renderings?.length ?? 0) < 12);
+    assert.equal(
+      seg1Anchor.established_renderings?.some(item => item.source === '名11'),
+      true,
+      `expected 名11 to survive exact remaining budget, got ${JSON.stringify(seg1Anchor.established_renderings?.map(p => p.source))}`,
+    );
     ctrl.dispose();
   }
 });

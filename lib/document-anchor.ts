@@ -109,8 +109,16 @@ export type EstablishedRenderingSegment = {
   source: string;
   target: string;
   promptReferences?: readonly EstablishedRenderingPromptRef[] | null;
-  /** Source authority of this segment's translation (`human` for confirmed/edited/manual text, `auto` for untouched model output). */
+  /**
+   * Source authority of this segment's translation:
+   * - `'human'` for explicitly confirmed segments or human-edited segments; when `baselineTarget`
+   *   is also provided, only candidates whose target changed from the baseline extraction are
+   *   marked `'human'`, while unchanged candidates remain `'auto'`.
+   * - `'auto'` (default) for untouched model output or unconfirmed text.
+   */
   authority?: DocumentAnchorRenderingAuthority;
+  /** Optional pre-edit machine baseline target used for pair-level edit attribution. */
+  baselineTarget?: string | null;
 };
 
 export const ESTABLISHED_RENDERINGS_POOL_LIMIT = 256;
@@ -427,30 +435,29 @@ function activeEntitiesOf(segments: readonly string[]): string[] {
     .map(([name]) => name);
 }
 
+export type DocumentAnchorBase = {
+  topic: string;
+  sectionHeading: string;
+  sectionPath: string[];
+  useSectionPath: boolean;
+  activeEntities: string[];
+  entityProfiles: DocumentAnchorEntityProfilePayload[];
+  baseUsedScalars: number;
+  maxPairs: number;
+  maxTotalScalars: number;
+  remainingRenderingScalars: number;
+};
+
 /**
- * Extracts a bounded, read-only `DocumentAnchorBody` for segment `currentIndex` of `segments`,
- * optionally carrying established `(source, target)` renderings, a Markdown `sectionPath`,
- * and session `entityProfiles`.
- *
- * When `options.longDocLedger` is true (`long-doc-ledger-v1`, Core ADR 0026):
- * - Emits `section_path` (omitting `section_heading`) when a non-empty breadcrumb is available;
- * - Clamps `established_renderings` to at most 12 pairs and 720 total scalars with `authority`,
- *   ranking `human` strictly ahead of `auto` (and replacing `auto` with `human` for the same source);
- * - Emits `entity_profiles` (at most 6 entries / 180 scalars).
- *
- * When `options.longDocLedger` is false/omitted (pre-ledger Core):
- * - Falls back the deepest level of `sectionPath` to `section_heading` and omits `section_path`;
- * - Clamps `established_renderings` to 6 pairs / 420 scalars without `authority` (`human` still prioritized);
- * - Omits `entity_profiles`.
- *
- * Returns `null` when nothing is populated (e.g. first segment with no preceding context or profiles).
+ * Computes the base document anchor fields (`topic`, `section_heading`/`section_path`,
+ * `active_entities`, and `entity_profiles` in `longDocLedger` mode) plus the exact
+ * remaining scalar budget available for `established_renderings`.
  */
-export function extractDocumentAnchor(
+export function extractDocumentAnchorBase(
   segments: readonly string[],
   currentIndex: number,
-  establishedRenderings: readonly DocumentAnchorRenderingPayload[] = [],
   options: ExtractDocumentAnchorOptions = {},
-): DocumentAnchorPayload | null {
+): DocumentAnchorBase | null {
   if (!Number.isInteger(currentIndex) || currentIndex < 0 || currentIndex >= segments.length) {
     return null;
   }
@@ -526,21 +533,55 @@ export function extractDocumentAnchor(
   const maxPairs = longDocLedger
     ? LONG_DOC_LEDGER_LIMITS.documentAnchorEstablishedRenderings
     : USER_MEMORY_CONTEXT_LIMITS.documentAnchorEstablishedRenderings;
-  const maxTotal = longDocLedger
+  const maxTotalScalars = longDocLedger
     ? LONG_DOC_LEDGER_LIMITS.documentAnchorTotal
     : USER_MEMORY_CONTEXT_LIMITS.documentAnchorTotal;
 
   // Reserve explicit user-authored character profiles first in long-doc mode
   // (<= 180 scalars, and base <= 280 -> 460 <= 720) so auto-harvested renderings never crowd them out.
   const entityProfiles = longDocLedger
-    ? sanitizeEntityProfilesForAnchor(options.entityProfiles, maxTotal - used)
+    ? sanitizeEntityProfilesForAnchor(options.entityProfiles, maxTotalScalars - used)
     : [];
   const profileScalars = entityProfiles.reduce((sum, p) => sum + entityProfileScalarCount(p), 0);
   used += profileScalars;
 
-  // Deduplicate established renderings by source (one rendering per source; `human` replaces `auto`),
-  // then apply cap strictly `human` before `auto` (mirrors Core `_bounded_renderings`).
-  const merged = new Map<string, { source: string; target: string; authority: DocumentAnchorRenderingAuthority }>();
+  return {
+    topic,
+    sectionHeading,
+    sectionPath: boundedPath,
+    useSectionPath,
+    activeEntities,
+    entityProfiles,
+    baseUsedScalars: used,
+    maxPairs,
+    maxTotalScalars,
+    remainingRenderingScalars: Math.max(0, maxTotalScalars - used),
+  };
+}
+
+/**
+ * Attaches bounded `established_renderings` to a precomputed `DocumentAnchorBase`.
+ * In `longDocLedger` mode, if raw renderings still exceed `base.remainingRenderingScalars`
+ * or `base.maxPairs`, selects current-segment hits first (then `human` before `auto` within
+ * each tier) before emitting selected pairs in Core's authority order (`human` before `auto`).
+ */
+export function finalizeDocumentAnchor(
+  base: DocumentAnchorBase,
+  establishedRenderings: readonly DocumentAnchorRenderingPayload[] = [],
+  options: { longDocLedger?: boolean; currentSource?: string } = {},
+): DocumentAnchorPayload | null {
+  const longDocLedger = options.longDocLedger === true;
+
+  // Deduplicate established renderings by source (one rendering per source; `human` replaces `auto`).
+  type MergedEntry = {
+    key: string;
+    source: string;
+    target: string;
+    authority: DocumentAnchorRenderingAuthority;
+    pairLen: number;
+    originalIndex: number;
+  };
+  const merged = new Map<string, MergedEntry>();
   const mergedOrder: string[] = [];
   for (const item of establishedRenderings) {
     const source = trimUnicode(clipScalars(cleanControlText(item.source), USER_MEMORY_CONTEXT_LIMITS.documentAnchorRenderingSide));
@@ -548,53 +589,117 @@ export function extractDocumentAnchor(
     if (!source || !target) continue;
     const authority: DocumentAnchorRenderingAuthority = isRenderingAuthority(item.authority) ? item.authority : 'auto';
     const key = source.toLowerCase();
+    const pairLen = scalarCount(source) + scalarCount(target);
     const existing = merged.get(key);
     if (!existing) {
-      merged.set(key, { source, target, authority });
+      merged.set(key, { key, source, target, authority, pairLen, originalIndex: mergedOrder.length });
       mergedOrder.push(key);
     } else if (authority === 'human' && existing.authority !== 'human') {
-      merged.set(key, { source, target, authority });
+      merged.set(key, { key, source, target, authority, pairLen, originalIndex: existing.originalIndex });
     }
   }
-  const orderedKeys = longDocLedger
-    ? [
-        ...mergedOrder.filter(key => merged.get(key)!.authority === 'human'),
-        ...mergedOrder.filter(key => merged.get(key)!.authority !== 'human'),
-      ]
-    : mergedOrder;
 
-  const renderings: DocumentAnchorRenderingPayload[] = [];
-  for (const key of orderedKeys) {
-    if (renderings.length >= maxPairs) break;
-    const entry = merged.get(key)!;
-    const pairLen = scalarCount(entry.source) + scalarCount(entry.target);
-    if (used + pairLen > maxTotal) break;
-    renderings.push(
-      longDocLedger
-        ? { source: entry.source, target: entry.target, authority: entry.authority }
-        : { source: entry.source, target: entry.target },
-    );
-    used += pairLen;
+  let renderings: DocumentAnchorRenderingPayload[];
+  if (longDocLedger) {
+    const entries = mergedOrder.map(key => merged.get(key)!);
+    const totalScalars = entries.reduce((sum, entry) => sum + entry.pairLen, 0);
+    const needsTrim = entries.length > base.maxPairs || totalScalars > base.remainingRenderingScalars;
+    let selected: MergedEntry[];
+    if (!needsTrim) {
+      selected = entries;
+    } else {
+      const currentSource = options.currentSource ?? '';
+      const ranked = entries.map(entry => ({
+        entry,
+        inCurrent: currentSource.length > 0 && surfaceMatchInText(currentSource, entry.source) !== null ? 0 : 1,
+        authorityRank: entry.authority === 'human' ? 0 : 1,
+      }));
+      ranked.sort((a, b) => (
+        (a.inCurrent - b.inCurrent)
+        || (a.authorityRank - b.authorityRank)
+        || (a.entry.originalIndex - b.entry.originalIndex)
+      ));
+      selected = [];
+      let usedScalars = 0;
+      for (const { entry } of ranked) {
+        if (selected.length >= base.maxPairs) break;
+        if (usedScalars + entry.pairLen > base.remainingRenderingScalars) continue;
+        selected.push(entry);
+        usedScalars += entry.pairLen;
+      }
+    }
+    const orderedOut = [
+      ...selected.filter(entry => entry.authority === 'human'),
+      ...selected.filter(entry => entry.authority !== 'human'),
+    ];
+    renderings = orderedOut.map(entry => ({
+      source: entry.source,
+      target: entry.target,
+      authority: entry.authority,
+    }));
+  } else {
+    renderings = [];
+    let usedScalars = 0;
+    for (const key of mergedOrder) {
+      if (renderings.length >= base.maxPairs) break;
+      const entry = merged.get(key)!;
+      if (usedScalars + entry.pairLen > base.remainingRenderingScalars) break;
+      renderings.push({ source: entry.source, target: entry.target });
+      usedScalars += entry.pairLen;
+    }
   }
 
   if (
-    !topic
-    && !sectionHeading
-    && !useSectionPath
-    && activeEntities.length === 0
+    !base.topic
+    && !base.sectionHeading
+    && !base.useSectionPath
+    && base.activeEntities.length === 0
     && renderings.length === 0
-    && entityProfiles.length === 0
+    && base.entityProfiles.length === 0
   ) {
     return null;
   }
 
   return {
-    topic,
-    ...(useSectionPath ? { section_path: boundedPath } : { section_heading: sectionHeading }),
-    active_entities: activeEntities,
+    topic: base.topic,
+    ...(base.useSectionPath ? { section_path: base.sectionPath } : { section_heading: base.sectionHeading }),
+    active_entities: base.activeEntities,
     ...(renderings.length > 0 ? { established_renderings: renderings } : {}),
-    ...(entityProfiles.length > 0 ? { entity_profiles: entityProfiles } : {}),
+    ...(base.entityProfiles.length > 0 ? { entity_profiles: base.entityProfiles } : {}),
   };
+}
+
+/**
+ * Extracts a bounded, read-only `DocumentAnchorBody` for segment `currentIndex` of `segments`,
+ * optionally carrying established `(source, target)` renderings, a Markdown `sectionPath`,
+ * and session `entityProfiles`.
+ *
+ * When `options.longDocLedger` is true (`long-doc-ledger-v1`, Core ADR 0026):
+ * - Emits `section_path` (omitting `section_heading`) when a non-empty breadcrumb is available;
+ * - Clamps `established_renderings` to at most 12 pairs and the exact remaining scalar budget
+ *   after base anchor and `entity_profiles` (total <= 720), selecting current-segment hits first
+ *   and emitting selected pairs in Core's authority order (`human` before `auto`);
+ * - Emits `entity_profiles` (at most 6 entries / 180 scalars).
+ *
+ * When `options.longDocLedger` is false/omitted (pre-ledger Core):
+ * - Falls back the deepest level of `sectionPath` to `section_heading` and omits `section_path`;
+ * - Clamps `established_renderings` to 6 pairs / 420 scalars without `authority`;
+ * - Omits `entity_profiles`.
+ *
+ * Returns `null` when nothing is populated (e.g. first segment with no preceding context or profiles).
+ */
+export function extractDocumentAnchor(
+  segments: readonly string[],
+  currentIndex: number,
+  establishedRenderings: readonly DocumentAnchorRenderingPayload[] = [],
+  options: ExtractDocumentAnchorOptions = {},
+): DocumentAnchorPayload | null {
+  const base = extractDocumentAnchorBase(segments, currentIndex, options);
+  if (base === null) return null;
+  return finalizeDocumentAnchor(base, establishedRenderings, {
+    longDocLedger: options.longDocLedger === true,
+    currentSource: segments[currentIndex] ?? '',
+  });
 }
 
 function isProperQuotedSpan(span: string, isLatinSide: boolean): boolean {
@@ -1109,6 +1214,9 @@ export function createEstablishedRenderingAccumulator(
       const segmentAuthority: DocumentAnchorRenderingAuthority = isRenderingAuthority(segment.authority)
         ? segment.authority
         : 'auto';
+      const baselineText = typeof segment.baselineTarget === 'string' && segment.baselineTarget.trim()
+        ? cleanControlText(segment.baselineTarget)
+        : null;
       const touchedInSegment = new Set<string>();
       for (const entry of entries) {
         entry.surfaceRe ??= buildSurfaceRegExp(entry.source, false);
@@ -1118,10 +1226,44 @@ export function createEstablishedRenderingAccumulator(
           touchedInSegment.add(entry.key);
         }
       }
-      for (const item of extractSegmentRenderingCandidates(segment, options.direction, seenSources, {
+      // When an edited machine-translated segment provides its pre-edit baseline target,
+      // extract baseline candidates first (against the exact same `seenSources`) so ONLY
+      // pairs whose target actually changed from the baseline are promoted to `'human'`,
+      // while untouched auto-harvested pairs remain `'auto'`.
+      let baselineTargetsBySource: Map<string, Set<string>> | null = null;
+      if (segmentAuthority === 'human' && baselineText !== null) {
+        baselineTargetsBySource = new Map<string, Set<string>>();
+        const baselineCandidates = extractSegmentRenderingCandidates(
+          { source: segment.source, target: baselineText, promptReferences: segment.promptReferences },
+          options.direction,
+          seenSources,
+          { includeKnownHits: true },
+        );
+        for (const baseItem of baselineCandidates) {
+          const baseKey = trimUnicode(cleanControlText(baseItem.source)).toLowerCase();
+          const baseTarget = trimUnicode(cleanControlText(baseItem.target));
+          if (!baseKey || !baseTarget) continue;
+          let set = baselineTargetsBySource.get(baseKey);
+          if (!set) {
+            set = new Set<string>();
+            baselineTargetsBySource.set(baseKey, set);
+          }
+          set.add(baseTarget);
+        }
+      }
+      const candidates = extractSegmentRenderingCandidates(segment, options.direction, seenSources, {
         includeKnownHits: segmentAuthority === 'human',
-      })) {
-        pushPair(item.source, item.target, false, seq, segmentAuthority, touchedInSegment);
+      });
+      for (const item of candidates) {
+        let itemAuthority: DocumentAnchorRenderingAuthority = segmentAuthority;
+        if (baselineTargetsBySource !== null) {
+          const itemKey = trimUnicode(cleanControlText(item.source)).toLowerCase();
+          const itemTarget = trimUnicode(cleanControlText(item.target));
+          if (baselineTargetsBySource.get(itemKey)?.has(itemTarget)) {
+            itemAuthority = 'auto';
+          }
+        }
+        pushPair(item.source, item.target, false, seq, itemAuthority, touchedInSegment);
       }
     },
 
@@ -1144,75 +1286,89 @@ export function createEstablishedRenderingAccumulator(
       if (maxPairs === 0 || maxTotal === 0 || entries.length === 0) return [];
 
       const needsTrim = entries.length > maxPairs || totalPoolScalars > maxTotal;
-      const orderWithinAuthority = (group: PoolEntry[]): PoolEntry[] => {
-        if (group.length <= 1) return group;
-        if (!needsTrim) return group;
-        if (proj.currentSource) {
-          const currentSource = proj.currentSource;
-          if (!longDocLedger) {
-            const hits: PoolEntry[] = [];
-            const misses: PoolEntry[] = [];
-            for (const entry of group) {
-              entry.surfaceRe ??= buildSurfaceRegExp(entry.source, false);
-              if (entry.surfaceRe.test(currentSource)) hits.push(entry);
-              else misses.push(entry);
-            }
-            misses.sort((a, b) => (b.lastSeenSeq - a.lastSeenSeq) || (b.orderIndex - a.orderIndex));
-            return [...hits, ...misses];
-          }
-          // Long-doc ledger ranking (mirrors Core `_rendering_rank`):
-          // Tier 0: hits current segment; Tier 1: seen in just-finished segment;
-          // Tier 2: recurring across >= 2 segments (by supportCount desc, recency desc);
-          // Tier 3: one-off harvests (by recency desc).
-          const tierOf = (entry: PoolEntry): number => {
-            entry.surfaceRe ??= buildSurfaceRegExp(entry.source, false);
-            if (entry.surfaceRe.test(currentSource)) return 0;
-            if (seq > 0 && entry.lastSeenSeq === seq) return 1;
-            if (entry.supportCount >= 2) return 2;
-            return 3;
-          };
-          const annotated = group.map(entry => ({ entry, tier: tierOf(entry) }));
-          annotated.sort((a, b) => (
-            (a.tier - b.tier)
-            || (a.tier === 0
-              ? (b.entry.supportCount - a.entry.supportCount) || (a.entry.orderIndex - b.entry.orderIndex)
-              : a.tier === 1
-                ? (b.entry.supportCount - a.entry.supportCount) || (b.entry.orderIndex - a.entry.orderIndex)
-                : a.tier === 2
-                  ? (b.entry.supportCount - a.entry.supportCount) || (b.entry.lastSeenSeq - a.entry.lastSeenSeq) || (a.entry.orderIndex - b.entry.orderIndex)
-                  : (b.entry.lastSeenSeq - a.entry.lastSeenSeq) || (b.entry.orderIndex - a.entry.orderIndex))
-          ));
-          return annotated.map(item => item.entry);
-        }
-        if (longDocLedger) {
-          // Without currentSource, recurring names (>= 2 segments) still outrank one-off guesses.
-          return [...group].sort((a, b) => {
-            const aRec = a.supportCount >= 2 ? 0 : 1;
-            const bRec = b.supportCount >= 2 ? 0 : 1;
-            if (aRec !== bRec) return aRec - bRec;
-            if (aRec === 0) {
-              return (b.supportCount - a.supportCount) || (b.lastSeenSeq - a.lastSeenSeq) || (a.orderIndex - b.orderIndex);
-            }
-            return a.orderIndex - b.orderIndex;
-          });
-        }
-        return group;
-      };
 
-      let ordered: PoolEntry[];
       if (longDocLedger) {
-        const humanEntries: PoolEntry[] = [];
-        const autoEntries: PoolEntry[] = [];
-        for (const entry of entries) {
-          if (entry.authority === 'human') humanEntries.push(entry);
-          else autoEntries.push(entry);
+        let selected: PoolEntry[];
+        if (!needsTrim) {
+          selected = [...entries];
+        } else {
+          // Select within exact remaining budget by relevance first (Tier 0: hits currentSource,
+          // Tier 1: seen in just-finished segment, Tier 2: earlier segments), and strictly
+          // `human` before `auto` inside each relevance tier (so unrelated historical `human`
+          // pairs never starve a current-segment hit).
+          const currentSource = proj.currentSource ?? '';
+          const hasCurrent = currentSource.length > 0;
+          const annotated = entries.map((entry) => {
+            let tier: number;
+            if (hasCurrent) {
+              entry.surfaceRe ??= buildSurfaceRegExp(entry.source, false);
+              if (entry.surfaceRe.test(currentSource)) tier = 0;
+              else if (seq > 0 && entry.lastSeenSeq === seq) tier = 1;
+              else tier = 2;
+            } else {
+              tier = 2;
+            }
+            return {
+              entry,
+              tier,
+              authorityRank: entry.authority === 'human' ? 0 : 1,
+              recurringRank: entry.supportCount >= 2 ? 0 : 1,
+            };
+          });
+          annotated.sort((a, b) => {
+            if (a.tier !== b.tier) return a.tier - b.tier;
+            if (a.authorityRank !== b.authorityRank) return a.authorityRank - b.authorityRank;
+            if (a.tier === 0) {
+              return (b.entry.supportCount - a.entry.supportCount) || (a.entry.orderIndex - b.entry.orderIndex);
+            }
+            if (a.tier === 1) {
+              return (b.entry.supportCount - a.entry.supportCount) || (b.entry.orderIndex - a.entry.orderIndex);
+            }
+            if (a.recurringRank !== b.recurringRank) return a.recurringRank - b.recurringRank;
+            if (a.recurringRank === 0) {
+              return (b.entry.supportCount - a.entry.supportCount)
+                || (b.entry.lastSeenSeq - a.entry.lastSeenSeq)
+                || (a.entry.orderIndex - b.entry.orderIndex);
+            }
+            return hasCurrent
+              ? (b.entry.lastSeenSeq - a.entry.lastSeenSeq) || (b.entry.orderIndex - a.entry.orderIndex)
+              : (a.entry.orderIndex - b.entry.orderIndex);
+          });
+          selected = [];
+          let usedScalars = 0;
+          for (const { entry } of annotated) {
+            if (selected.length >= maxPairs) break;
+            if (usedScalars + entry.pairScalars > maxTotal) continue;
+            selected.push(entry);
+            usedScalars += entry.pairScalars;
+          }
         }
-        ordered = [
-          ...orderWithinAuthority(humanEntries),
-          ...orderWithinAuthority(autoEntries),
+        // Emit selected entries in Core's authority order (`human` before `auto`), preserving
+        // selection order inside each authority group.
+        const orderedOut = [
+          ...selected.filter(entry => entry.authority === 'human'),
+          ...selected.filter(entry => entry.authority !== 'human'),
         ];
-      } else {
-        ordered = orderWithinAuthority(entries);
+        return orderedOut.map(pair => ({
+          source: pair.source,
+          target: pair.target,
+          authority: pair.authority,
+        }));
+      }
+
+      // Pre-ledger mode (6 pairs / 420 scalars, no authority): preserve legacy hit + recency order.
+      let ordered: readonly PoolEntry[] = entries;
+      if (proj.currentSource && needsTrim) {
+        const currentSource = proj.currentSource;
+        const hits: PoolEntry[] = [];
+        const misses: PoolEntry[] = [];
+        for (const entry of entries) {
+          entry.surfaceRe ??= buildSurfaceRegExp(entry.source, false);
+          if (entry.surfaceRe.test(currentSource)) hits.push(entry);
+          else misses.push(entry);
+        }
+        misses.sort((a, b) => (b.lastSeenSeq - a.lastSeenSeq) || (b.orderIndex - a.orderIndex));
+        ordered = [...hits, ...misses];
       }
 
       const out: DocumentAnchorRenderingPayload[] = [];
@@ -1220,11 +1376,7 @@ export function createEstablishedRenderingAccumulator(
       for (const pair of ordered) {
         if (out.length >= maxPairs) break;
         if (usedScalars + pair.pairScalars > maxTotal) continue;
-        out.push(
-          longDocLedger
-            ? { source: pair.source, target: pair.target, authority: pair.authority }
-            : { source: pair.source, target: pair.target },
-        );
+        out.push({ source: pair.source, target: pair.target });
         usedScalars += pair.pairScalars;
       }
       return out;
