@@ -478,7 +478,7 @@ export function ConsistencyLqaLayer({
     ? feedback
     : null;
 
-  if (!active || (scan.issues.length === 0 && !activeFeedback && !scanError)) return null;
+  if (!active || (scan.issues.length === 0 && !activeFeedback && !scanError && !scan.truncated)) return null;
 
   const c = msg(lang).consistency;
   const shown = scan.issues.slice(0, CONSISTENCY_SHOWN);
@@ -542,6 +542,7 @@ export function ConsistencyLqaLayer({
                 <button
                   type="button"
                   className="secondary-button"
+                  disabled={Boolean(scan.truncated)}
                   onClick={() => {
                     void doc.propagateConsistencyFix(
                       { kind: 'source_rendering_inconsistency', source: issue.source, chosenTarget: variant.display },
@@ -587,6 +588,7 @@ export function ConsistencyLqaLayer({
         <button
           type="button"
           className="secondary-button"
+          disabled={Boolean(scan.truncated)}
           onClick={() => {
             void doc.propagateConsistencyFix(
               {
@@ -626,6 +628,11 @@ export function ConsistencyLqaLayer({
       <h3 id="consistency-lqa-title">{fill(c.title, { n: scan.issues.length })}</h3>
       <p className="track-note">{c.note}</p>
     </div>}
+    {scan.truncated && (
+      <p className="track-note" role="status" data-consistency-truncated="true">
+        {c.scanTruncated}
+      </p>
+    )}
     {scanError && (
       <p className="track-note" role="alert">
         {c.scanFailed}

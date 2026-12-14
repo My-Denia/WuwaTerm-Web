@@ -20,6 +20,7 @@ import { semanticSegmentViews } from './semantic-state.js';
 import { CAPABILITY_STRUCTURE_CHECK, STRUCTURE_LIMITS, structureCheckBatches } from './structure-check.js';
 import { runStructureChecksLocalFirst } from './structure-check-runner.ts';
 import type { StructureState } from './structure-layer.ts';
+import { TextKernelUnavailableError } from './structure-worker-client.ts';
 import { selectUserGlossaryReferences } from './termbase.ts';
 import type { TmServiceBasis } from './tm-live-provenance.ts';
 import { applySegmentSuggestionResult, segmentParagraphs } from './tm-segment.ts';
@@ -266,7 +267,7 @@ function samePromptRefs(
  * sequential translation steps, reusing the verified prefix and rebuilding whenever an
  * earlier segment, prompt reference, or explicit choice changes.
  */
-function projectIncrementalEstablishedRenderings(
+async function projectIncrementalEstablishedRenderings(
   host: WorkbenchHost,
   options: {
     direction: 'en' | 'zh';
@@ -275,12 +276,16 @@ function projectIncrementalEstablishedRenderings(
     currentSource: string;
     longDocLedger?: boolean;
     maxTotalScalars?: number;
+    signal?: AbortSignal;
   },
-): DocumentAnchorRenderingPayload[] {
+): Promise<DocumentAnchorRenderingPayload[]> {
   const explicit = options.explicit ?? [];
   const segments = options.segments;
   if (explicit.length === 0 && segments.length === 0) return [];
+  if (options.signal?.aborted || host.rt.disposed) return [];
 
+  const startEpoch = host.rt.documentEpoch;
+  const startState = host.getState();
   let cache = host.rt.establishedRenderingsCache;
   let matchLen = 0;
   if (
@@ -310,6 +315,7 @@ function projectIncrementalEstablishedRenderings(
     cache = null;
   }
 
+  const reusedCache = cache;
   if (!cache) {
     cache = {
       direction: options.direction,
@@ -327,21 +333,60 @@ function projectIncrementalEstablishedRenderings(
     matchLen = 0;
   }
 
+  const pendingSegments: EstablishedRenderingSegment[] = [];
   for (let i = matchLen; i < segments.length; i += 1) {
     const seg = segments[i]!;
-    const authority: DocumentAnchorRenderingAuthority = seg.authority ?? 'auto';
-    const baselineTarget = seg.baselineTarget ?? null;
-    cache.accumulator.addSegment({ ...seg, authority, baselineTarget });
-    cache.segments.push({
-      source: seg.source,
-      target: seg.target,
-      authority,
-      baselineTarget,
-      promptReferences: seg.promptReferences ? [...seg.promptReferences] : null,
+    pendingSegments.push({
+      ...seg,
+      authority: seg.authority ?? 'auto',
+      baselineTarget: seg.baselineTarget ?? null,
     });
   }
 
-  host.rt.establishedRenderingsCache = cache;
+  let extractionSucceeded = true;
+  if (pendingSegments.length > 0) {
+    try {
+      await cache.accumulator.addSegments(pendingSegments, options.signal);
+    } catch (error) {
+      if (
+        options.signal?.aborted
+        || (error instanceof TextKernelUnavailableError && error.reason === 'aborted')
+      ) {
+        return [];
+      }
+      // Established renderings are optional read-only prompt background: if the local
+      // WASM kernel fails temporarily, degrade to explicit / already-cached pairs
+      // without blocking translation or marking unextracted segments as cached.
+      extractionSucceeded = false;
+    }
+    if (options.signal?.aborted || host.rt.disposed || host.rt.documentEpoch !== startEpoch) {
+      return [];
+    }
+  }
+
+  const liveState = host.getState();
+  const cacheStillValid =
+    !host.rt.disposed
+    && host.rt.documentEpoch === startEpoch
+    && liveState.draft === startState.draft
+    && liveState.segmentPromptReferences === startState.segmentPromptReferences
+    && (reusedCache === null || host.rt.establishedRenderingsCache === reusedCache);
+
+  if (extractionSucceeded) {
+    for (const seg of pendingSegments) {
+      cache.segments.push({
+        source: seg.source,
+        target: seg.target,
+        authority: seg.authority ?? 'auto',
+        baselineTarget: seg.baselineTarget ?? null,
+        promptReferences: seg.promptReferences ? [...seg.promptReferences] : null,
+      });
+    }
+    if (cacheStillValid) {
+      host.rt.establishedRenderingsCache = cache;
+    }
+  }
+
   return cache.accumulator.project({
     currentSource: options.currentSource,
     longDocLedger: options.longDocLedger === true,
@@ -445,7 +490,7 @@ function classifySegmentRenderingAuthority(
   return { authority: 'human', baselineTarget: baseline.targetText };
 }
 
-function collectEstablishedRenderings(
+async function collectEstablishedRenderings(
   host: WorkbenchHost,
   draft: Draft,
   semantic: SemanticState,
@@ -459,8 +504,9 @@ function collectEstablishedRenderings(
     untouchedMachineTargetSegments?: readonly number[];
     longDocLedger?: boolean;
     maxTotalScalars?: number;
+    signal?: AbortSignal;
   } = {},
-): DocumentAnchorRenderingPayload[] {
+): Promise<DocumentAnchorRenderingPayload[]> {
   const explicit: DocumentAnchorRenderingPayload[] = [];
   for (const item of host.precedentItems(draft, semantic)) {
     if (item.choice === 'not_a_term' || !item.rendering || item.span.end > currentCoreStart) continue;
@@ -527,10 +573,11 @@ function collectEstablishedRenderings(
     currentSource,
     longDocLedger: options.longDocLedger === true,
     maxTotalScalars: options.maxTotalScalars,
+    signal: options.signal,
   });
 }
 
-export function buildUserMemoryContext(
+export async function buildUserMemoryContext(
   host: WorkbenchHost,
   options: {
     coreText: string;
@@ -539,11 +586,13 @@ export function buildUserMemoryContext(
     currentSegmentIndex?: number;
     sectionPath?: readonly string[];
     establishedRenderings?: readonly DocumentAnchorRenderingPayload[];
-    projectEstablishedRenderings?: (maxTotalScalars: number) => DocumentAnchorRenderingPayload[];
+    projectEstablishedRenderings?: (
+      maxTotalScalars: number,
+    ) => Promise<DocumentAnchorRenderingPayload[]> | DocumentAnchorRenderingPayload[];
     longDocLedger?: boolean;
     planBasis?: TmServiceBasis | null;
   },
-): Record<string, unknown> {
+): Promise<Record<string, unknown>> {
   const extra: Record<string, unknown> = {};
   const { usePrecedents, sendUserMemoryReferences, entityProfiles } = host.getState();
   const longDocLedger = options.longDocLedger === true;
@@ -557,7 +606,7 @@ export function buildUserMemoryContext(
       });
       if (base !== null) {
         const renderings = options.projectEstablishedRenderings
-          ? options.projectEstablishedRenderings(base.remainingRenderingScalars)
+          ? await options.projectEstablishedRenderings(base.remainingRenderingScalars)
           : (options.establishedRenderings ?? []);
         const anchor = finalizeDocumentAnchor(base, renderings, {
           longDocLedger,
@@ -633,7 +682,7 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
     } : null;
     if (contextOn) {
       const userMemory = userMemoryContextOn
-        ? (() => {
+        ? await (() => {
             const docSegments = cachedBlankDocSegments(plan, sc);
             return buildUserMemoryContext(host, {
               coreText,
@@ -661,6 +710,7 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
                       currentSource: coreText,
                       longDocLedger: longDocLedgerOn,
                       maxTotalScalars,
+                      signal,
                     });
                   }
                 : undefined,
@@ -669,6 +719,7 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
             });
           })()
         : {};
+      if (!live()) return;
       contextPayload = {
         context: {
           ...(before ? { before } : {}),
@@ -693,7 +744,7 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
         : null;
     if (contextOn) {
       const userMemory = userMemoryContextOn
-        ? (() => {
+        ? await (() => {
             const { prefixSegments, prefixTargetSegments, tailSegments } = cachedPartialDocSegments(plan, sc, tailSc);
             return buildUserMemoryContext(host, {
               coreText,
@@ -747,6 +798,7 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
                       currentSource: coreText,
                       longDocLedger: longDocLedgerOn,
                       maxTotalScalars,
+                      signal,
                     });
                   }
                 : undefined,
@@ -755,6 +807,7 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
             });
           })()
         : {};
+      if (!live()) return;
       contextPayload = {
         context: {
           ...(before ? { before } : {}),
@@ -787,7 +840,7 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
         ? selectPrecedents({ items: host.precedentItems(pairDraft, state.semantic), source: pairDraft.source, pairs: list, segmentIndex: pairView.pair.index })
         : [];
       const userMemory = userMemoryContextOn
-        ? buildUserMemoryContext(host, {
+        ? await buildUserMemoryContext(host, {
             coreText,
             direction: plan.direction,
             docSegments: segEntries.map(entry => entry.sourceCore),
@@ -807,6 +860,7 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
                     untouchedMachineTargetSegments: plan.staged ? [] : state.untouchedMachineTargetSegments,
                     longDocLedger: longDocLedgerOn,
                     maxTotalScalars,
+                    signal,
                   },
                 )
               : undefined,
@@ -814,6 +868,7 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
             planBasis: plan.tmBasis,
           })
         : {};
+      if (!live()) return;
       contextPayload = {
         context: {
           ...(before ? { before } : {}),
@@ -823,6 +878,21 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
         },
       };
     }
+  }
+  if (!live()) return;
+  const prePostDraft = host.getState().draft;
+  const prePostStagedChanged = plan.staged !== undefined
+    && !sameAlignments(prePostDraft.alignments, plan.staged.baseAlignments);
+  if (
+    host.rt.translateRun !== plan
+    || prePostDraft.source !== plan.source
+    || prePostDraft.direction !== plan.direction
+    || prePostDraft.target !== plan.expectedTarget
+    || prePostStagedChanged
+  ) {
+    host.failRun({ type: 'failed', key: item.key, code: 'translateTargetChanged', classification: { action: 'stop' }, now: host.clock.now() });
+    host.commit({ semantic: x => x, notice: 'sem:translateTargetChanged', remember: false });
+    return;
   }
   const fitted = fitRequestBody({
     text: coreText,
@@ -1615,54 +1685,66 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
     ? selectPrecedents({ items: host.precedentItems(d, state.semantic), source: d.source, pairs: list, segmentIndex: view.pair.index })
     : [];
   const { contextOn, retrievalOn, userMemoryContextOn, longDocLedgerOn, promptRefsOn } = translationRequestFlags(state.capabilities, state.includePromptReferences);
-  const userMemory = userMemoryContextOn
-    ? buildUserMemoryContext(host, {
-        coreText: view.sCore,
-        direction: d.direction,
-        docSegments: segEntries.map(entry => entry.sourceCore),
-        currentSegmentIndex: view.pair.index,
-        projectEstablishedRenderings: state.usePrecedents
-          ? (maxTotalScalars) => collectEstablishedRenderings(
-              host,
-              d,
-              state.semantic,
-              view.pair.index,
-              view.pair.source.core_start,
-              view.sCore,
-              {
-                segEntries,
-                segmentPromptReferences: state.segmentPromptReferences,
-                untouchedMachineTargetSegments: state.untouchedMachineTargetSegments,
-                longDocLedger: longDocLedgerOn,
-                maxTotalScalars,
-              },
-            )
-          : undefined,
-        longDocLedger: longDocLedgerOn,
-      })
-    : {};
-  const context = contextOn
-    ? {
-        context: {
-          ...(before ? { before } : {}),
-          ...(precedents.length ? { precedents } : {}),
-          ...userMemory,
-          ...(retrievalOn ? { retrieval_mode: state.retrievalMode } : {}),
-        },
-      }
-    : {};
-  const fitted = fitRequestBody({
-    text: view.sCore,
-    to: d.direction,
-    ...context,
-    ...(promptRefsOn ? { include_prompt_references: true } : {}),
-  });
-  if (!fitted.fits) return;
-
   const abort = new AbortController();
   host.rt.pairAbort = abort;
   host.setState({ pairTranslating: view.pair.index, tmReceipt: null });
   try {
+    const userMemory = userMemoryContextOn
+      ? await buildUserMemoryContext(host, {
+          coreText: view.sCore,
+          direction: d.direction,
+          docSegments: segEntries.map(entry => entry.sourceCore),
+          currentSegmentIndex: view.pair.index,
+          projectEstablishedRenderings: state.usePrecedents
+            ? (maxTotalScalars) => collectEstablishedRenderings(
+                host,
+                d,
+                state.semantic,
+                view.pair.index,
+                view.pair.source.core_start,
+                view.sCore,
+                {
+                  segEntries,
+                  segmentPromptReferences: state.segmentPromptReferences,
+                  untouchedMachineTargetSegments: state.untouchedMachineTargetSegments,
+                  longDocLedger: longDocLedgerOn,
+                  maxTotalScalars,
+                  signal: abort.signal,
+                },
+              )
+            : undefined,
+          longDocLedger: longDocLedgerOn,
+        })
+      : {};
+    if (host.rt.disposed || host.rt.documentEpoch !== epoch || abort.signal.aborted) return;
+    const prePostDraft = host.getState().draft;
+    if (
+      prePostDraft.source !== d.source
+      || prePostDraft.target !== d.target
+      || prePostDraft.direction !== d.direction
+      || !sameAlignments(prePostDraft.alignments, d.alignments)
+    ) {
+      host.commit({ semantic: x => x, notice: 'sem:segmentChanged', remember: false });
+      return;
+    }
+    const context = contextOn
+      ? {
+          context: {
+            ...(before ? { before } : {}),
+            ...(precedents.length ? { precedents } : {}),
+            ...userMemory,
+            ...(retrievalOn ? { retrieval_mode: state.retrievalMode } : {}),
+          },
+        }
+      : {};
+    const fitted = fitRequestBody({
+      text: view.sCore,
+      to: d.direction,
+      ...context,
+      ...(promptRefsOn ? { include_prompt_references: true } : {}),
+    });
+    if (!fitted.fits) return;
+
     const { response, value } = await host.post('/api/translations', fitted.body, { signal: abort.signal, allowInvalidJson: true });
     const body = value && typeof value === 'object' ? value as Record<string, unknown> : null;
     if (!host.rt.disposed) host.onPoolRefresh();

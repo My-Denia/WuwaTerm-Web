@@ -25,6 +25,7 @@ import {
   validTranslationContext,
 } from '../lib/semantic-review.js';
 import { CAPABILITY_STRUCTURE_CHECK } from '../lib/structure-check.js';
+import { setSharedTextKernelClientOverride } from '../lib/structure-worker-client.ts';
 import { createWorkbenchController } from '../lib/workbench-controller.ts';
 
 const REV_A = 'a'.repeat(64);
@@ -62,14 +63,14 @@ async function waitRunDone(ctrl) {
   assert.equal(ctrl.getSnapshot().run.phase, 'done');
 }
 
-test('extractEstablishedRenderings extracts verified prompt_references (including single-char 心), speaker tags, quoted/book-title proper nouns, and capitalized multi-word nouns with first-wins deduplication and 6-pair / 60-scalar / 420-total bounds', () => {
-  // 1. Multi-signal extraction + first-wins deduplication (segment 0 wins over drifted segment 1),
-  //    plus ZH/EN modifier-order inversion safety when eliminating an already-established quoted term.
-  const extracted = extractEstablishedRenderings(
+test('extractEstablishedRenderings delegates to shared Rust WASM anchorExtract with first-wins deduplication and 6-pair / 60-scalar / 420-total bounds', async () => {
+  // 1. Multi-signal extraction (verified prompt_references, speaker tags, book-title quotes,
+  //    short headings) + first-wins deduplication (segment 0 wins over drifted segment 1).
+  const extracted = await extractEstablishedRenderings(
     [
       {
-        source: '## 乘霄山\n心：我们先去《黑海岸》查看 Black Shores Archive。\n秧秧：随后调查“鸣式”。',
-        target: '## Mt. Firmament\nHsin: Let us head to "Black Shores" to check Black Shores Archive.\nYangyang: Then investigate "Threnodian".',
+        source: '## 乘霄山\n心：准备出发。\n我们先去《黑海岸》查看 Black Shores Archive。\n秧秧：随后调查“鸣式”。',
+        target: '## Mt. Firmament\nHsin: Ready to depart.\nWe head to "Black Shores" to check Black Shores Archive.\nYangyang: Then investigate "Threnodian".',
         promptReferences: [
           { kind: 'dictionary_reference', source: '心', zh: '心', en: 'Hsin' },
           // Unmatched prompt reference (neither in source nor target) must be ignored.
@@ -79,10 +80,10 @@ test('extractEstablishedRenderings extracts verified prompt_references (includin
         ],
       },
       {
-        // Later drift for 心 and 黑海岸 must NOT overwrite segment 0's established renderings;
-        // reversed quote order (`《黑海岸》附近的《瑝珑》` -> `"Huanglong" near "Black Shores"`) must still align 瑝珑 -> Huanglong.
-        source: '心：这里不是《黑海岸》，而是《黑海岸》附近的《瑝珑》。',
-        target: 'Heart: This is not "Black Shores", it is "Huanglong" near "Black Shores".',
+        // Later drift for 心 must NOT overwrite segment 0's established rendering;
+        // a single book-title span on a separate line harvests `瑝珑 -> Huanglong`.
+        source: '心：这里不是旧址。\n情报指向《瑝珑》。',
+        target: 'Heart: This is not the old site.\nIntel points to "Huanglong".',
         promptReferences: [
           { kind: 'dictionary_reference', source: '心', zh: '心', en: 'Heart' },
         ],
@@ -91,35 +92,42 @@ test('extractEstablishedRenderings extracts verified prompt_references (includin
     { direction: 'en' },
   );
 
-  // `“鸣式”` / `"Threnodian"` no longer harvests: a single-word ordinary quote
-  // is dialogue, never an established name (Core `established-renderings-v1`
-  // cases `single_word_ordinary_quote_rejected` / `standalone_dialogue_quote_rejected`).
-  // The freed cap slot lets segment 1's reversed-order `瑝珑 -> Huanglong` resolve here too.
+  // Core `document-anchor-extract-v1` never harvests single-word ordinary quotes
+  // (`“鸣式”` / `"Threnodian"`), ordinary quotes after a speaker colon, or identical
+  // self-pairs (`Black Shores Archive`).
   assert.deepEqual(extracted, [
     { source: '心', target: 'Hsin' },
     { source: '秧秧', target: 'Yangyang' },
     { source: '黑海岸', target: 'Black Shores' },
     { source: '乘霄山', target: 'Mt. Firmament' },
-    { source: 'Black Shores Archive', target: 'Black Shores Archive' },
     { source: '瑝珑', target: 'Huanglong' },
   ]);
 
-  // Verify reversed-order quote elimination resolves 瑝珑 -> Huanglong unambiguously when within cap.
-  const reversedResolved = extractEstablishedRenderings(
-    [
-      { source: '我们抵达《黑海岸》。', target: 'We arrived at "Black Shores".' },
-      { source: '情报指向《黑海岸》附近的《瑝珑》。', target: 'Intel points to "Huanglong" near "Black Shores".' },
-    ],
-    { direction: 'en' },
+  // Core `document-anchor-extract-v1` requires a unique quoted span per line (never guesses
+  // pairings on multi-quote lines) and treats ordinary quotes after a speaker colon as dialogue.
+  assert.deepEqual(
+    await extractEstablishedRenderings(
+      [
+        { source: '我们抵达《黑海岸》。', target: 'We arrived at "Black Shores".' },
+        { source: '情报指向《黑海岸》附近的《瑝珑》。', target: 'Intel points to "Huanglong" near "Black Shores".' },
+      ],
+      { direction: 'en' },
+    ),
+    [{ source: '黑海岸', target: 'Black Shores' }],
   );
-  assert.deepEqual(reversedResolved, [
-    { source: '黑海岸', target: 'Black Shores' },
-    { source: '瑝珑', target: 'Huanglong' },
-  ]);
+  assert.deepEqual(
+    await extractEstablishedRenderings(
+      [
+        { source: '心：我们先去《黑海岸》。', target: 'Hsin: We head to "Black Shores" first.' },
+      ],
+      { direction: 'en' },
+    ),
+    [{ source: '心', target: 'Hsin' }],
+  );
 
   // Regression (Blocker 2): multi-line segments NEVER fall back to cross-line quote pairing.
   assert.deepEqual(
-    extractEstablishedRenderings(
+    await extractEstablishedRenderings(
       [
         {
           source: '先去《黑海岸》。\n再去今州。',
@@ -134,7 +142,7 @@ test('extractEstablishedRenderings extracts verified prompt_references (includin
   // Regression (Blocker 3): never greedily swallow continuous Han clause text before `（Latin）`
   // or treat a parenthetical source gloss as verbatim preservation; bounded `Latin（Han）` still works.
   assert.deepEqual(
-    extractEstablishedRenderings(
+    await extractEstablishedRenderings(
       [
         {
           source: 'We arrived at Black Shores.',
@@ -146,7 +154,7 @@ test('extractEstablishedRenderings extracts verified prompt_references (includin
     [],
   );
   assert.deepEqual(
-    extractEstablishedRenderings(
+    await extractEstablishedRenderings(
       [
         {
           source: 'We arrived at Black Shores.',
@@ -160,7 +168,7 @@ test('extractEstablishedRenderings extracts verified prompt_references (includin
   // Annotated Latin names keep strict-Title-Case connectors: the full name
   // harvests, never just its tail word, and never as a verbatim self-pair.
   assert.deepEqual(
-    extractEstablishedRenderings(
+    await extractEstablishedRenderings(
       [
         {
           source: 'we went to City of Echoes.',
@@ -175,28 +183,28 @@ test('extractEstablishedRenderings extracts verified prompt_references (includin
   // connector must not swallow the following proper name: strip the leading
   // function words and harvest the exact remaining name (Core PR #523 parity).
   assert.deepEqual(
-    extractEstablishedRenderings(
+    await extractEstablishedRenderings(
       [{ source: 'In the Black Shores（黑海岸）, we met.', target: '我们在黑海岸相遇了。' }],
       { direction: 'zh' },
     ),
     [{ source: 'Black Shores', target: '黑海岸' }],
   );
   assert.deepEqual(
-    extractEstablishedRenderings(
+    await extractEstablishedRenderings(
       [{ source: 'From the Black Shores（黑海岸） we came.', target: '我们来自黑海岸。' }],
       { direction: 'zh' },
     ),
     [{ source: 'Black Shores', target: '黑海岸' }],
   );
   assert.deepEqual(
-    extractEstablishedRenderings(
+    await extractEstablishedRenderings(
       [{ source: 'The City of Echoes（回音城） fell silent.', target: '回音城陷入沉寂。' }],
       { direction: 'zh' },
     ),
     [{ source: 'City of Echoes', target: '回音城' }],
   );
   assert.deepEqual(
-    extractEstablishedRenderings(
+    await extractEstablishedRenderings(
       [{ source: 'In the City of Echoes（回音城）, we met.', target: '我们在回音城相遇了。' }],
       { direction: 'zh' },
     ),
@@ -204,14 +212,14 @@ test('extractEstablishedRenderings extracts verified prompt_references (includin
   );
   // Partial or trailing connectors are not names.
   assert.deepEqual(
-    extractEstablishedRenderings(
+    await extractEstablishedRenderings(
       [{ source: 'we went to City office.', target: '我们去了 City office（办公室）。' }],
       { direction: 'zh' },
     ),
     [],
   );
   assert.deepEqual(
-    extractEstablishedRenderings(
+    await extractEstablishedRenderings(
       [{ source: 'we went to City of.', target: '我们去了 City of（某地）。' }],
       { direction: 'zh' },
     ),
@@ -221,7 +229,7 @@ test('extractEstablishedRenderings extracts verified prompt_references (includin
   // Regression: padding inside book-title marks (`《 无冠者 》`) keeps 《》
   // evidence, because span coords point at the trimmed inner text.
   assert.deepEqual(
-    extractEstablishedRenderings(
+    await extractEstablishedRenderings(
       [
         {
           source: '他提到了《 无冠者 》。',
@@ -237,7 +245,7 @@ test('extractEstablishedRenderings extracts verified prompt_references (includin
   // sides, never an established name -- even as a strict two-word Title Case
   // span. (A 《》 title keeps its whole-line harvest; see oversizeSide below.)
   assert.deepEqual(
-    extractEstablishedRenderings(
+    await extractEstablishedRenderings(
       [
         {
           source: '“赶快离开”',
@@ -254,12 +262,12 @@ test('extractEstablishedRenderings extracts verified prompt_references (includin
     source: `《术语${i}》出现在本段。`,
     target: `"Term ${i}" appears in this segment.`,
   }));
-  const cappedDefault = extractEstablishedRenderings(manySegments, { direction: 'en' });
+  const cappedDefault = await extractEstablishedRenderings(manySegments, { direction: 'en' });
   assert.equal(cappedDefault.length, 6);
   assert.equal(cappedDefault[0].source, '术语0');
   assert.equal(cappedDefault[5].source, '术语5');
 
-  const cappedRelevant = extractEstablishedRenderings(manySegments, {
+  const cappedRelevant = await extractEstablishedRenderings(manySegments, {
     direction: 'en',
     currentSource: '本段再次提到术语7与术语0。',
   });
@@ -267,15 +275,15 @@ test('extractEstablishedRenderings extracts verified prompt_references (includin
   assert.deepEqual(cappedRelevant.slice(0, 2).map(p => p.source), ['术语0', '术语7']);
 
   // 3. Per-side <= 60 scalars and total anchor <= 420 scalars are strictly enforced.
-  const oversizeSide = extractEstablishedRenderings(
+  const oversizeSide = await extractEstablishedRenderings(
     [
       {
-        source: `《${'长'.repeat(65)}》`,
-        target: `"${'L'.repeat(65)}"`,
+        source: `提到了《${'长'.repeat(65)}》。`,
+        target: `Mentioned "${'L'.repeat(65)}".`,
       },
       {
-        source: '《短词》',
-        target: '"Short Term"',
+        source: '提到了《短词》。',
+        target: 'Mentioned "Short Term".',
       },
     ],
     { direction: 'en' },
@@ -289,7 +297,7 @@ test('extractEstablishedRenderings extracts verified prompt_references (includin
   const boundedAnchor = extractDocumentAnchor(
     [`# ${'标'.repeat(100)}\n## ${'节'.repeat(100)}\n段落一`, '段落二'],
     1,
-    extractEstablishedRenderings([], { direction: 'en', explicit: explicitOversize }),
+    await extractEstablishedRenderings([], { direction: 'en', explicit: explicitOversize }),
   );
   assert.ok(boundedAnchor);
   assert.equal(validTranslationContext({ document_anchor: boundedAnchor }), true);
@@ -315,7 +323,7 @@ test('WorkbenchController incrementally propagates document_anchor.established_r
     const posted = [];
     const replies = [
       {
-        text: 'Hsin: We head to "Black Shores" first.',
+        text: 'Hsin: Ready.\nWe head to "Black Shores" first.',
         prompt_references: promptRefsPayload([
           { kind: 'locked_term', source: '心', zh: '心', en: 'Hsin' },
         ]),
@@ -354,7 +362,7 @@ test('WorkbenchController incrementally propagates document_anchor.established_r
         return { response: json(reply), value: reply };
       },
     });
-    const seg0 = `心：我们先去《黑海岸》。${padA}`;
+    const seg0 = `心：准备。\n我们先去《黑海岸》。${padA}`;
     const seg1 = `心回头看向《鸣式》。${padB}`;
     const seg2 = `心在《黑海岸》封印了《鸣式》。${padC}`;
     ctrl.edit({ source: `${seg0}\n\n${seg1}\n\n${seg2}`, target: '', direction: 'en', alignments: null });
@@ -392,7 +400,7 @@ test('WorkbenchController incrementally propagates document_anchor.established_r
         const idx = posted.length;
         posted.push(body);
         const text = idx === 0
-          ? 'Yangyang mentioned "Threnodian" near "Black Shores".'
+          ? 'Yangyang mentioned "Threnodian" nearby.'
           : 'Hsin and Yangyang arrived.';
         const reply = {
           kind: 'llm',
@@ -405,12 +413,12 @@ test('WorkbenchController incrementally propagates document_anchor.established_r
         return { response: json(reply), value: reply };
       },
     });
-    const seg0 = `心：我们前往《黑海岸》。${padA}`;
-    const seg1 = `秧秧提到了《黑海岸》附近的《鸣式》。${padB}`;
+    const seg0 = `心：准备。\n我们前往《黑海岸》。${padA}`;
+    const seg1 = `秧秧提到了附近的《鸣式》。${padB}`;
     const seg2 = `心和秧秧抵达现场。${padC}`;
     ctrl.edit({
       source: `${seg0}\n\n${seg1}\n\n${seg2}`,
-      target: 'Hsin: We head to "Black Shores".',
+      target: 'Hsin: Ready.\nWe head to "Black Shores".',
       direction: 'en',
       alignments: null,
     });
@@ -436,13 +444,13 @@ test('WorkbenchController incrementally propagates document_anchor.established_r
   // --- Flow 3: untranslated_pairs with verified_fresh TM auto-reuse (seg 0 skipped via TM, seg 1 & 2 call model with established_renderings) ---
   {
     const posted = [];
-    const seg0 = '心：欢迎来到《黑海岸》。';
+    const seg0 = '心：欢迎。\n我们抵达《黑海岸》。';
     const seg1 = '心继续向前走。';
     const seg2 = '纯叙述段落没有专名。';
     const { confirmTranslationMemoryEntry } = await import('../lib/translation-memory.ts');
     const confirmed = confirmTranslationMemoryEntry([], {
       sourceText: seg0,
-      targetText: 'Hsin: Welcome to "Black Shores".',
+      targetText: 'Hsin: Welcome.\nWe arrived at "Black Shores".',
       direction: 'en',
       prevSource: null,
       nextSource: seg1,
@@ -600,27 +608,27 @@ test('WorkbenchController incrementally propagates document_anchor.established_r
   }
 });
 
-test('incremental accumulator matches full-scan extraction, harvests past 6-8 pairs up to 256, and prioritizes current-segment hits plus recency', () => {
+test('incremental accumulator matches full-scan extraction, harvests past 6-8 pairs up to 256, and prioritizes current-segment hits plus recency', async () => {
   const segments = Array.from({ length: 20 }, (_, i) => {
     const extra = i === 18 ? '角色0再次现身。' : '';
     return {
-      source: `角色${i}：我们前往《地点${i}》。${extra}`,
-      target: `Role ${i}: We head to "Place ${i}".${i === 18 ? ' Role 0 appears again.' : ''}`,
+      source: `角色${i}：准备。\n我们前往《地点${i}》。${extra}`,
+      target: `Role ${i}: Ready.\nWe head to "Place ${i}".${i === 18 ? ' Role 0 appears again.' : ''}`,
     };
   });
 
   const acc = createEstablishedRenderingAccumulator({ direction: 'en' });
   for (let i = 0; i < segments.length; i += 1) {
-    acc.addSegment(segments[i]);
+    await acc.addSegment(segments[i]);
     const currentSource = `本段提到角色2与地点17。`;
     assert.deepEqual(
       acc.project({ currentSource }),
-      extractEstablishedRenderings(segments.slice(0, i + 1), { direction: 'en', currentSource }),
+      await extractEstablishedRenderings(segments.slice(0, i + 1), { direction: 'en', currentSource }),
       `incremental vs full-scan mismatch at segment ${i}`,
     );
     assert.deepEqual(
       acc.project(),
-      extractEstablishedRenderings(segments.slice(0, i + 1), { direction: 'en' }),
+      await extractEstablishedRenderings(segments.slice(0, i + 1), { direction: 'en' }),
       `default projection mismatch at segment ${i}`,
     );
   }
@@ -654,12 +662,12 @@ test('incremental accumulator matches full-scan extraction, harvests past 6-8 pa
 
   // Pool cap enforces ESTABLISHED_RENDERINGS_POOL_LIMIT (256) cleanly without throwing or overflowing.
   const bigAcc = createEstablishedRenderingAccumulator({ direction: 'en' });
-  for (let i = 0; i < ESTABLISHED_RENDERINGS_POOL_LIMIT + 20; i += 1) {
-    bigAcc.addSegment({
+  await bigAcc.addSegments(
+    Array.from({ length: ESTABLISHED_RENDERINGS_POOL_LIMIT + 20 }, (_, i) => ({
       source: `《专名${i}》出现。`,
       target: `"Entity ${i}" appears.`,
-    });
-  }
+    })),
+  );
   assert.equal(bigAcc.poolSize(), ESTABLISHED_RENDERINGS_POOL_LIMIT);
   assert.equal(
     bigAcc.project({ currentSource: '本段提到专名12与专名255。' }).map(p => p.source)[0],
@@ -678,8 +686,8 @@ test('WorkbenchController harvests late-segment terms across long runs and inval
     i === 11
       ? `角色0与《星炬学院》在尾段会合。${pad}`
       : i === 10
-        ? `角色10：我们抵达《星炬学院》。${pad}`
-        : `角色${i}：前往《地点${i}》。${pad}`
+        ? `角色10：准备。\n我们抵达《星炬学院》。${pad}`
+        : `角色${i}：准备。\n前往《地点${i}》。${pad}`
   ));
 
   const ctrl = createWorkbenchController({
@@ -692,13 +700,13 @@ test('WorkbenchController harvests late-segment terms across long runs and inval
     post: async (_path, body) => {
       const idx = posted.length;
       posted.push(body);
-      let text = `Role ${idx}: Heading to "Place ${idx}".`;
+      let text = `Role ${idx}: Ready.\nHeading to "Place ${idx}".`;
       let refs = [];
       if (idx === 0) {
-        text = 'Hsin: Heading to "Black Shores".';
+        text = 'Hsin: Ready.\nHeading to "Black Shores".';
         refs = [{ kind: 'dictionary_reference', source: '角色0', zh: '角色0', en: 'Hsin' }];
       } else if (idx === 10) {
-        text = 'Role 10: We arrived at "Starlight Academy".';
+        text = 'Role 10: Ready.\nWe arrived at "Starlight Academy".';
       } else if (idx === 11) {
         text = 'Hsin met at "Starlight Academy".';
       } else if (idx === 12) {
@@ -736,12 +744,12 @@ test('WorkbenchController harvests late-segment terms across long runs and inval
   const paraSources = segSources.map((s) => s);
   const paraTargets = posted.map((_, idx) => (
     idx === 0
-      ? 'Hsin: Heading to "Black Shores".'
+      ? 'Hsin: Ready.\nHeading to "Black Shores".'
       : idx === 10
-        ? 'Role 10: We arrived at "Starlight Academy".'
+        ? 'Role 10: Ready.\nWe arrived at "Starlight Academy".'
         : idx === 11
           ? 'Hsin met at "Starlight Academy".'
-          : `Role ${idx}: Heading to "Place ${idx}".`
+          : `Role ${idx}: Ready.\nHeading to "Place ${idx}".`
   ));
   let srcCursor = 0;
   let tgtCursor = 0;
@@ -763,7 +771,7 @@ test('WorkbenchController harvests late-segment terms across long runs and inval
 
   // User revises segment 0's rendering (`Hsin` -> `Xin`). Re-translating segment 11 must invalidate
   // the incremental cache and emit `角色0 -> Xin` instead of the stale `Hsin`.
-  const revised = ctrl.reviseSegmentText(0, 'Hsin: Heading to "Black Shores".', 'Xin: Heading to "Black Shores".');
+  const revised = ctrl.reviseSegmentText(0, 'Hsin: Ready.\nHeading to "Black Shores".', 'Xin: Ready.\nHeading to "Black Shores".');
   assert.equal(revised.applied, true);
 
   await ctrl.translatePair(11);
@@ -834,22 +842,22 @@ test('SectionPathTracker mirrors Core depth stack (sibling reset, cross-level ju
   assert.equal(validTranslationContext({ document_anchor: legacyAnchor }), true);
 });
 
-test('long-doc-ledger accumulator enforces 12-pair / 720-scalar bounds, human-over-auto override & priority, and recurrence support ranking', () => {
+test('long-doc-ledger accumulator enforces 12-pair / 720-scalar bounds, human-over-auto override & priority, and recurrence support ranking', async () => {
   // 1. Same source: human overrides earlier auto (including quoted spans), while later auto never overwrites human.
   const acc = createEstablishedRenderingAccumulator({ direction: 'en' });
-  acc.addSegment({
-    source: '心：前往《黑海岸》。',
-    target: 'Heart: Head to "Black Coast".',
+  await acc.addSegment({
+    source: '心：准备。\n前往《黑海岸》。',
+    target: 'Heart: Ready.\nHead to "Black Coast".',
     authority: 'auto',
   });
-  acc.addSegment({
-    source: '心：再次确认《黑海岸》。',
-    target: 'Hsin: Reconfirm "Black Shores".',
+  await acc.addSegment({
+    source: '心：确认。\n再次确认《黑海岸》。',
+    target: 'Hsin: Confirmed.\nReconfirm "Black Shores".',
     authority: 'human',
   });
-  acc.addSegment({
-    source: '心：模型再次漂移到《黑海岸》。',
-    target: 'Core: Model drifted to "Dark Shore".',
+  await acc.addSegment({
+    source: '心：漂移。\n模型再次漂移到《黑海岸》。',
+    target: 'Core: Drifted.\nModel drifted to "Dark Shore".',
     authority: 'auto',
   });
   assert.deepEqual(acc.project({ longDocLedger: true }), [
@@ -864,29 +872,29 @@ test('long-doc-ledger accumulator enforces 12-pair / 720-scalar bounds, human-ov
 
   // 2. Human strictly outranks auto across 12 slots: 14 auto pairs + 2 late human pairs keep both human pairs first.
   const rankedAcc = createEstablishedRenderingAccumulator({ direction: 'en' });
-  for (let i = 0; i < 14; i += 1) {
-    rankedAcc.addSegment({
+  await rankedAcc.addSegments([
+    ...Array.from({ length: 14 }, (_, i) => ({
       source: `《自动词${i}》出现在本段。`,
       target: `"AutoTerm ${i}" appears here.`,
       authority: 'auto',
-    });
-  }
-  // Recurring auto term (自动词1 appears in 3 total segments) should outrank one-off guesses when slots are contended.
-  rankedAcc.addSegment({
-    source: '本段再次提及自动词1，无新专名。',
-    target: 'This segment mentions AutoTerm 1 again.',
-    authority: 'auto',
-  });
-  rankedAcc.addSegment({
-    source: '本段第三次提及自动词1，并加入《人工词A》。',
-    target: 'Third mention of AutoTerm 1 plus "HumanTerm A".',
-    authority: 'human',
-  });
-  rankedAcc.addSegment({
-    source: '人工确认《人工词B》。',
-    target: 'Human confirmed "HumanTerm B".',
-    authority: 'human',
-  });
+    })),
+    // Recurring auto term (自动词1 appears in 3 total segments) should outrank one-off guesses when slots are contended.
+    {
+      source: '本段再次提及自动词1，无新专名。',
+      target: 'This segment mentions AutoTerm 1 again.',
+      authority: 'auto',
+    },
+    {
+      source: '本段第三次提及自动词1，并加入《人工词A》。',
+      target: 'Third mention of AutoTerm 1 plus "HumanTerm A".',
+      authority: 'human',
+    },
+    {
+      source: '人工确认《人工词B》。',
+      target: 'Human confirmed "HumanTerm B".',
+      authority: 'human',
+    },
+  ]);
 
   const projectedLong = rankedAcc.project({
     currentSource: '当前段未命中任何专名。',
@@ -979,8 +987,8 @@ test('entity_profiles validation, session clear on manuscript switch, and Workbe
   // 3. End-to-end WorkbenchController with long-doc-ledger-v1 enabled vs legacy Core (capability absent).
   const pad = '甲'.repeat(1_050);
   const sources = [
-    `# 瑝珑纪事\n## 第一章\n### 序幕\n心：前往《黑海岸》。${pad}`,
-    ...Array.from({ length: 10 }, (_, i) => `角色${i + 1}：探索《遗迹${i + 1}》。${pad}`),
+    `# 瑝珑纪事\n## 第一章\n### 序幕\n心：准备。\n前往《黑海岸》。${pad}`,
+    ...Array.from({ length: 10 }, (_, i) => `角色${i + 1}：准备。\n探索《遗迹${i + 1}》。${pad}`),
     `心与《遗迹10》在终章相遇。${pad}`,
   ];
 
@@ -998,9 +1006,9 @@ test('entity_profiles validation, session clear on manuscript switch, and Workbe
         const idx = posted.length;
         posted.push(body);
         const text = idx === 0
-          ? '# Huanglong Chronicles\n## Chapter 1\n### Prologue\nHsin: Head to "Black Shores".'
+          ? '# Huanglong Chronicles\n## Chapter 1\n### Prologue\nHsin: Ready.\nHead to "Black Shores".'
           : idx <= 10
-            ? `Role ${idx}: Explore "Ruins ${idx}".`
+            ? `Role ${idx}: Ready.\nExplore "Ruins ${idx}".`
             : 'Hsin met at "Ruins 10".';
         const reply = {
           kind: 'llm',
@@ -1025,8 +1033,8 @@ test('entity_profiles validation, session clear on manuscript switch, and Workbe
     // then retranslate segment 11 to verify human vs auto authority distinction.
     const edited = ctrl.reviseSegmentText(
       0,
-      '# Huanglong Chronicles\n## Chapter 1\n### Prologue\nHsin: Head to "Black Shores".',
-      '# Huanglong Chronicles\n## Chapter 1\n### Prologue\nXin: Head to "Black Shores".',
+      '# Huanglong Chronicles\n## Chapter 1\n### Prologue\nHsin: Ready.\nHead to "Black Shores".',
+      '# Huanglong Chronicles\n## Chapter 1\n### Prologue\nXin: Ready.\nHead to "Black Shores".',
     );
     assert.equal(edited.applied, true);
     await ctrl.translatePair(11);
@@ -1116,11 +1124,11 @@ test('PR #135 regressions: pair-level edit authority (including partial_tail), c
   // --- Regression 1 (Blocker 1): pair-level human authority on partial edits + partial_tail + explicit confirmation ---
   {
     const acc = createEstablishedRenderingAccumulator({ direction: 'en' });
-    acc.addSegment({
-      source: '# 瑝珑纪事\n心：前往《黑海岸》。',
-      target: '# Huanglong Chronicles\nXin: Head to "Black Shores".',
+    await acc.addSegment({
+      source: '# 瑝珑纪事\n心：准备。\n前往《黑海岸》。',
+      target: '# Huanglong Chronicles\nXin: Ready.\nHead to "Black Shores".',
       authority: 'human',
-      baselineTarget: '# Huanglong Chronicles\nHsin: Head to "Black Shores".',
+      baselineTarget: '# Huanglong Chronicles\nHsin: Ready.\nHead to "Black Shores".',
     });
     assert.deepEqual(acc.project({ longDocLedger: true }), [
       { source: '心', target: 'Xin', authority: 'human' },
@@ -1131,7 +1139,7 @@ test('PR #135 regressions: pair-level edit authority (including partial_tail), c
     // Newline-only alignment fix on a line-count-mismatched machine baseline must keep untouched
     // renderings `auto`, while actually renaming one rendering in the same edit upgrades only that pair.
     const newlineOnlyAcc = createEstablishedRenderingAccumulator({ direction: 'en' });
-    newlineOnlyAcc.addSegment({
+    await newlineOnlyAcc.addSegment({
       source: '心：你好。\n秧秧：你好。',
       target: 'Hsin: Hello.\nYangyang: Hello.',
       authority: 'human',
@@ -1143,7 +1151,7 @@ test('PR #135 regressions: pair-level edit authority (including partial_tail), c
     ]);
 
     const newlinePlusRenameAcc = createEstablishedRenderingAccumulator({ direction: 'en' });
-    newlinePlusRenameAcc.addSegment({
+    await newlinePlusRenameAcc.addSegment({
       source: '心：你好。\n秧秧：你好。',
       target: 'Xin: Hello.\nYangyang: Hello.',
       authority: 'human',
@@ -1157,7 +1165,7 @@ test('PR #135 regressions: pair-level edit authority (including partial_tail), c
     // partial_tail: edited MT prefix promotes only the edited pair (`心 -> Xin`), while untouched
     // `黑海岸 -> Black Shores` remains `auto`; explicitly confirming seg0 in TM promotes all pairs to `human`.
     const pad = '甲'.repeat(1_050);
-    const seg0 = `心：前往《黑海岸》。${pad}`;
+    const seg0 = `心：准备。\n前往《黑海岸》。${pad}`;
     const seg1 = `心与《黑海岸》在第二段登场。${pad}`;
     const partialPosted = [];
     const { confirmTranslationMemoryEntry } = await import('../lib/translation-memory.ts');
@@ -1184,13 +1192,13 @@ test('PR #135 regressions: pair-level edit authority (including partial_tail), c
     });
     // Record MT baseline for seg0, then edit ONLY `Hsin -> Xin` in target prefix and run partial_tail.
     ctrl.recordTranslationBaseline('en', seg0, {
-      targetText: 'Hsin: Head to "Black Shores".',
+      targetText: 'Hsin: Ready.\nHead to "Black Shores".',
       promptReferences: null,
       origin: 'machine',
     });
     ctrl.edit({
       source: `${seg0}\n\n${seg1}`,
-      target: 'Xin: Head to "Black Shores".',
+      target: 'Xin: Ready.\nHead to "Black Shores".',
       direction: 'en',
       alignments: null,
     });
@@ -1207,7 +1215,7 @@ test('PR #135 regressions: pair-level edit authority (including partial_tail), c
     // Explicitly confirming seg0 in TM invalidates incremental cache and promotes all pairs in seg0 to `human`.
     const confirmed = confirmTranslationMemoryEntry([], {
       sourceText: seg0,
-      targetText: 'Xin: Head to "Black Shores".',
+      targetText: 'Xin: Ready.\nHead to "Black Shores".',
       direction: 'en',
       prevSource: null,
       nextSource: seg1,
@@ -1234,7 +1242,7 @@ test('PR #135 regressions: pair-level edit authority (including partial_tail), c
       authority: 'human',
     }));
     const acc = createEstablishedRenderingAccumulator({ direction: 'en', explicit });
-    acc.addSegment({
+    await acc.addSegment({
       source: '心：你好。',
       target: 'Hsin: Hello.',
       authority: 'auto',
@@ -1314,7 +1322,7 @@ test('PR #135 regressions: pair-level edit authority (including partial_tail), c
         const idx = posted.length;
         posted.push(body);
         const text = idx === 0
-          ? `# ${'A'.repeat(40)}\n## ${'B'.repeat(40)}\n${Array.from({ length: 12 }, (_, i) => `Saw "${'T'.repeat(47)}${String(i).padStart(2, '0')}" here.`).join('\n')}`
+          ? `# ${'A'.repeat(40)}\n## ${'B'.repeat(40)}\n${Array.from({ length: 12 }, (_, i) => `Saw "${'T'.repeat(38)}${String(i).padStart(2, '0')}" here.`).join('\n')}`
           : 'Mentioning Name11 again.';
         const reply = {
           kind: 'llm',
@@ -1329,9 +1337,9 @@ test('PR #135 regressions: pair-level edit authority (including partial_tail), c
     const seg0Lines = [
       `# ${topicText}`,
       `## ${pathText}`,
-      ...Array.from({ length: 12 }, (_, i) => `提到了《名${i}》。`),
+      ...Array.from({ length: 12 }, (_, i) => `提到了《专名术语${i}》。`),
     ].join('\n') + pad;
-    const seg1Text = `本段再次提到名11。${pad}`;
+    const seg1Text = `本段再次提到专名术语11。${pad}`;
     ctrl.edit({ source: `${seg0Lines}\n\n${seg1Text}`, target: '', direction: 'en', alignments: null });
     ctrl.upsertEntityProfile({ name: '今汐', rendering: 'Jinhsi', pronoun: 'she', address: 'Miss' });
     await ctrl.startTranslateRun();
@@ -1341,13 +1349,90 @@ test('PR #135 regressions: pair-level edit authority (including partial_tail), c
     const seg1Anchor = posted[1].context.document_anchor;
     assert.ok(seg1Anchor);
     assert.equal(validTranslationContext(posted[1].context), true);
-    // Scalar budget (720 - base 200 - profile 15 = 505) forces trimming below 12 pairs, yet 名11 survives!
+    // Scalar budget (720 - base 200 - profile 15 = 505) forces trimming below 12 pairs, yet 专名术语11 survives!
     assert.ok((seg1Anchor.established_renderings?.length ?? 0) < 12);
     assert.equal(
-      seg1Anchor.established_renderings?.some(item => item.source === '名11'),
+      seg1Anchor.established_renderings?.some(item => item.source === '专名术语11'),
       true,
-      `expected 名11 to survive exact remaining budget, got ${JSON.stringify(seg1Anchor.established_renderings?.map(p => p.source))}`,
+      `expected 专名术语11 to survive exact remaining budget, got ${JSON.stringify(seg1Anchor.established_renderings?.map(p => p.source))}`,
     );
     ctrl.dispose();
+  }
+});
+
+test('async WASM anchorExtract failure degrades safely without poisoning cache, and mid-flight draft edits discard stale translatePair', async () => {
+  const pad = '甲'.repeat(1_050);
+  const seg0 = `心：准备。${pad}`;
+  const seg1 = `心继续向前走。${pad}`;
+  const fullSource = `${seg0}\n\n${seg1}`;
+  const alignments = [
+    { source: { start: 0, end: Array.from(seg0).length, text: seg0 }, target: { start: 0, end: 'Hsin: Ready.'.length, text: 'Hsin: Ready.' } },
+    { source: { start: Array.from(seg0).length + 2, end: Array.from(fullSource).length, text: seg1 }, target: null },
+  ];
+
+  // 1. Temporary Worker failure degrades established_renderings without failing translation or poisoning cache.
+  const posted = [];
+  const ctrl = createWorkbenchController({
+    initialCapabilities: [
+      CAPABILITY_TRANSLATION_CONTEXT,
+      CAPABILITY_USER_MEMORY_CONTEXT,
+      CAPABILITY_LONG_DOC_LEDGER,
+    ],
+    initialMode: 'manuscript',
+    post: async (_path, body) => {
+      posted.push(body);
+      const reply = { kind: 'llm', text: 'Hsin kept moving.', direction: 'en', dictionary_miss: false, request_id: `req-deg-${posted.length}` };
+      return { response: json(reply), value: reply };
+    },
+  });
+  ctrl.edit({ source: fullSource, target: 'Hsin: Ready.', direction: 'en', alignments });
+  setSharedTextKernelClientOverride({
+    anchorExtract: async () => ({ ok: false, reason: 'wasm_load_failed' }),
+  });
+  try {
+    await ctrl.translatePair(1);
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].context.document_anchor?.established_renderings, undefined);
+  } finally {
+    setSharedTextKernelClientOverride(null);
+  }
+
+  // After kernel recovers, retranslating segment 1 extracts `心 -> Hsin` cleanly (cache was not poisoned).
+  await ctrl.translatePair(1);
+  assert.equal(posted.length, 2);
+  assert.deepEqual(posted[1].context.document_anchor?.established_renderings, [
+    { source: '心', target: 'Hsin', authority: 'auto' },
+  ]);
+  ctrl.dispose();
+
+  // 2. Editing the draft while async WASM anchorExtract is in flight aborts/discards the stale translatePair call.
+  const racePosted = [];
+  let releaseExtract;
+  const raceCtrl = createWorkbenchController({
+    initialCapabilities: [CAPABILITY_TRANSLATION_CONTEXT, CAPABILITY_USER_MEMORY_CONTEXT],
+    initialMode: 'manuscript',
+    post: async (_path, body) => {
+      racePosted.push(body);
+      const reply = { kind: 'llm', text: 'Should never post', direction: 'en', dictionary_miss: false, request_id: 'req-stale' };
+      return { response: json(reply), value: reply };
+    },
+  });
+  raceCtrl.edit({ source: fullSource, target: 'Hsin: Ready.', direction: 'en', alignments });
+  setSharedTextKernelClientOverride({
+    anchorExtract: () => new Promise(resolve => {
+      releaseExtract = () => resolve({ ok: true, result: { ok: true, data: [{ headings: [], renderings: [['心', 'Hsin']], bounded: [['心', 'Hsin']] }] } });
+    }),
+  });
+  try {
+    const inflight = raceCtrl.translatePair(1);
+    raceCtrl.editText('target', 'Xin: Ready.', { coalesce: false });
+    releaseExtract();
+    await inflight;
+    assert.equal(racePosted.length, 0);
+    assert.equal(raceCtrl.getSnapshot().pairTranslating, null);
+    assert.equal(raceCtrl.getSnapshot().draft.target, 'Xin: Ready.');
+  } finally {
+    setSharedTextKernelClientOverride(null);
+    raceCtrl.dispose();
   }
 });
