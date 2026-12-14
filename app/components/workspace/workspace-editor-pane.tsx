@@ -67,6 +67,8 @@ type Props = {
   onResolveConflictsAndSave: () => void;
   onExportProseTxt: () => void;
   onExportTxt: () => void;
+  onExportStructured: (bilingual?: boolean) => void;
+  onChangeStructuredColumns: (sourceColIndex: number, targetColIndex: number) => void;
   onExportResult: () => void;
   onExportMarkdown: () => void;
 };
@@ -125,6 +127,8 @@ export function WorkspaceEditorPane({
   onResolveConflictsAndSave,
   onExportProseTxt,
   onExportTxt,
+  onExportStructured,
+  onChangeStructuredColumns,
   onExportResult,
   onExportMarkdown,
 }: Props) {
@@ -134,8 +138,29 @@ export function WorkspaceEditorPane({
   const {
     draft, choices, reports, history, documentCheckpoint,
     phase, translating, sourceDirtyForTranslation, notice, error,
-    autoDirection, lastTranslation, redoCount,
+    autoDirection, lastTranslation, redoCount, structuredFormat,
   } = snapshot;
+  const structuredPillText = structuredFormat
+    ? fill(
+      structuredFormat.kind === 'srt'
+        ? m.structured.pillSrt
+        : structuredFormat.kind === 'csv'
+          ? m.structured.pillCsv
+          : structuredFormat.kind === 'tsv'
+            ? m.structured.pillTsv
+            : m.structured.pillJson,
+      { n: structuredFormat.segmentCount },
+    )
+    : null;
+  const structuredExportLabel = structuredFormat
+    ? structuredFormat.kind === 'srt'
+      ? m.structured.exportOriginalSrt
+      : structuredFormat.kind === 'csv'
+        ? m.structured.exportOriginalCsv
+        : structuredFormat.kind === 'tsv'
+          ? m.structured.exportOriginalTsv
+          : m.structured.exportOriginalJson
+    : null;
   const { source, target, direction, alignments } = draft;
   const latest = reports.at(-1) ?? null;
   // The last whole-text translation describes the editors only while both texts are still the ones it produced.
@@ -208,6 +233,11 @@ export function WorkspaceEditorPane({
         >
           {m.termbase.promoteSelection}
         </button>
+        {!quick && structuredPillText && (
+          <span className="toolbar-format-pill" data-testid="structured-format-pill">
+            {structuredPillText}
+          </span>
+        )}
         {!quick && activeTmSegment.total > 1 && (
           <span className="toolbar-segment-pill" data-testid="editor-segment-indicator">
             {fill(w.segmentIndicator, { i: activeTmSegment.index + 1, n: activeTmSegment.total })}
@@ -357,7 +387,7 @@ export function WorkspaceEditorPane({
       </div>
     </form>
     {/* One hidden file input for both modes, opened by the visible import buttons and kept out of the tab order. */}
-    <input ref={fileBox} className="visually-hidden" type="file" tabIndex={-1} accept=".json,.txt,.md,application/json,text/plain,text/markdown" aria-label={m.review.importFileAria} onChange={e => {
+    <input ref={fileBox} className="visually-hidden" type="file" tabIndex={-1} accept=".json,.txt,.md,.srt,.csv,.tsv,application/json,text/plain,text/markdown,text/csv,text/tab-separated-values,application/x-subrip" aria-label={m.review.importFileAria} onChange={e => {
       const file = e.target.files?.[0];
       e.target.value = '';
       onImportFile(file);
@@ -401,6 +431,55 @@ export function WorkspaceEditorPane({
           <button type="button" className="secondary-button" onClick={onExportMarkdown}>{m.review.exportMarkdown}</button>
         </div>
       </div>
+      {structuredFormat && structuredPillText && structuredExportLabel && (
+        <div className="structured-format-bar" role="region" aria-label={m.structured.barAria} data-testid="structured-format-bar">
+          <div className="structured-format-meta">
+            <span className="structured-format-badge">{structuredPillText}</span>
+            <span className="structured-format-file">{structuredFormat.filename}</span>
+          </div>
+          {(structuredFormat.kind === 'csv' || structuredFormat.kind === 'tsv') && (
+            <div className="structured-column-controls">
+              <label className="structured-column-field">
+                <span>{m.structured.sourceColumnLabel}</span>
+                <select
+                  aria-label={m.structured.sourceColumnLabel}
+                  value={structuredFormat.sourceColIndex}
+                  onChange={e => {
+                    const nextSource = Number(e.target.value);
+                    const nextTarget = structuredFormat.targetColIndex === nextSource ? -1 : structuredFormat.targetColIndex;
+                    onChangeStructuredColumns(nextSource, nextTarget);
+                  }}
+                >
+                  {structuredFormat.headers.map((header, idx) => (
+                    <option key={idx} value={idx}>{header || fill(m.structured.columnUnnamed, { n: idx + 1 })}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="structured-column-field">
+                <span>{m.structured.targetColumnLabel}</span>
+                <select
+                  aria-label={m.structured.targetColumnLabel}
+                  value={structuredFormat.targetColIndex}
+                  onChange={e => onChangeStructuredColumns(structuredFormat.sourceColIndex, Number(e.target.value))}
+                >
+                  <option value={-1}>{fill(m.structured.targetColumnAutoAdd, { header: structuredFormat.appendedTargetHeader })}</option>
+                  {structuredFormat.headers.map((header, idx) => (
+                    idx === structuredFormat.sourceColIndex ? null : (
+                      <option key={idx} value={idx}>{header || fill(m.structured.columnUnnamed, { n: idx + 1 })}</option>
+                    )
+                  ))}
+                </select>
+              </label>
+            </div>
+          )}
+          <div className="structured-export-actions">
+            <button type="button" className="secondary-button structured-export-primary" onClick={() => onExportStructured(false)}>{structuredExportLabel}</button>
+            {structuredFormat.kind === 'srt' && (
+              <button type="button" className="secondary-button" onClick={() => onExportStructured(true)}>{m.structured.exportBilingualSrt}</button>
+            )}
+          </div>
+        </div>
+      )}
     </>}
     {termbaseFeedback && <p className={termbaseFeedback.kind === 'error' ? 'termbase-promote-status termbase-promote-error' : 'termbase-promote-status'} role={termbaseFeedback.kind === 'error' ? 'alert' : 'status'}>{termbaseFeedback.text}</p>}
     {notice && <p className="notice-state" role="status">{noticeText}</p>}

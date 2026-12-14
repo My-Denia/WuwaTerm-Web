@@ -23,7 +23,7 @@ import { resolveTmAutoReuseBasisFromRuntime, tmDisplayMatchBasis } from '../../l
 import { semanticSegmentViews } from '../../lib/semantic-state.js';
 import { semanticMsg } from '../../lib/semantic-messages';
 import { createWorkbenchController, isRunActive, snapshotMatchesDocument, workPresent } from '../../lib/workbench-controller';
-import type { Finding, PairView, PendingWorkfile, Resolution, Span } from '../../lib/workbench-model';
+import type { Finding, PairView, PendingStructuredImport, PendingWorkfile, Resolution, Span } from '../../lib/workbench-model';
 import type { EditorEdit, EditorSurfaceHandle } from './editor-surface';
 import { INITIAL_KNOWLEDGE_PERSISTED, type KnowledgeLookupPersisted, type KnowledgeLookupRequestManager } from './knowledge-lookup';
 import { INITIAL_MY_TERMS_PERSISTED, type MyTermsPersisted } from './my-terms';
@@ -311,10 +311,14 @@ export function DocumentWorkspace() {
   function replaceWithWorkfile(workfile: PendingWorkfile) {
     importDialog.current?.close(); setPendingImport(null); doc.replaceWithWorkfile(workfile);
   }
+  function replaceWithStructured(structured: PendingStructuredImport) {
+    importDialog.current?.close(); setPendingImport(null); doc.replaceWithStructured(structured);
+  }
   async function importFile(file?: File) {
     const outcome = await doc.importFile(file);
     if (outcome.status === 'needs_confirm_text') setPendingImport({ kind: 'text', text: outcome.pendingText });
     else if (outcome.status === 'needs_confirm_workfile') setPendingImport({ kind: 'workfile', workfile: outcome.pendingWorkfile });
+    else if (outcome.status === 'needs_confirm_structured') setPendingImport({ kind: 'structured', structured: outcome.pendingStructured });
   }
   async function copyTranslation() {
     try { await navigator.clipboard.writeText(target); setCopied('done'); } catch { setCopied('failed'); }
@@ -417,6 +421,7 @@ export function DocumentWorkspace() {
       onConfirmImport={pending => {
         if (pending.kind === 'text') replaceWithText(pending.text);
         else if (pending.kind === 'query') { replaceWithText(pending.text, 'movedQuery'); sourceEditor.current?.focus(); }
+        else if (pending.kind === 'structured') replaceWithStructured(pending.structured);
         else replaceWithWorkfile(pending.workfile);
       }}
     />
@@ -458,6 +463,8 @@ export function DocumentWorkspace() {
           onClearDraft={() => { if (doc.clearDraft()) sourceEditor.current?.focus(); }}
           onSave={save} onResolveConflictsAndSave={resolveConflictsAndSave} onExportProseTxt={exportProseTxt}
           onExportTxt={() => { const out = doc.exportTxt(); downloadFile(out.filename, out.content, out.mimeType); }}
+          onExportStructured={bilingual => { const out = doc.exportStructured({ bilingual }); if (out) downloadFile(out.filename, out.content, out.mimeType); }}
+          onChangeStructuredColumns={(sourceCol, targetCol) => { doc.setStructuredCsvColumns(sourceCol, targetCol); }}
           onExportResult={() => { const out = doc.exportResult(); downloadFile(out.filename, out.content, out.mimeType); }}
           onExportMarkdown={() => { const out = doc.exportMarkdown(lang); downloadFile(out.filename, out.content, out.mimeType); }}
         />

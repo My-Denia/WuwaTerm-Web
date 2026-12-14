@@ -24,6 +24,7 @@ import { msg } from './messages.ts';
 import { CAPABILITY_TRANSLATION_CONTEXT } from './semantic-review.js';
 import { longHoldsWork } from './semantic-state.js';
 import type { StructureState } from './structure-layer.ts';
+import type { StructuredFormatEnvelope } from './structured-formats.ts';
 import type { LocalStructureChecker, StructureKernelClient } from './structure-worker-client.ts';
 import type { TermbaseEntry } from './termbase.ts';
 import type { TmServiceBasis } from './tm-live-provenance.ts';
@@ -200,6 +201,8 @@ export type WorkbenchSnapshot = {
   documentPromptReference: PromptReferenceRecord | null;
   /** Session-only prompt-references records keyed by 0-based segment index; never persisted. */
   segmentPromptReferences: Record<number, PromptReferenceRecord>;
+  /** Session-only structured localization format envelope (SRT/CSV/TSV/KV JSON); never written to workfiles or browser storage. */
+  structuredFormat: StructuredFormatEnvelope | null;
 };
 
 export type TranslateRunStep =

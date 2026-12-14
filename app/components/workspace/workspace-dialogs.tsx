@@ -11,6 +11,7 @@ import type {
   Draft,
   ErrorState,
   Finding,
+  PendingStructuredImport,
   PendingWorkfile,
   Snapshot,
   Span,
@@ -33,7 +34,8 @@ export type RevisionIntent = {
 export type PendingReplacement =
   | { kind: 'text'; text: string }
   | { kind: 'query'; text: string }
-  | { kind: 'workfile'; workfile: PendingWorkfile };
+  | { kind: 'workfile'; workfile: PendingWorkfile }
+  | { kind: 'structured'; structured: PendingStructuredImport };
 
 type Props = {
   lang: UiLanguage;
@@ -141,7 +143,7 @@ export function WorkspaceDialogs({
     </dialog>
     <dialog className="handoff-dialog" ref={importDialog} aria-labelledby="import-replace-title" aria-describedby="import-replace-description" onCancel={onCancelImport}>
       <h3 id="import-replace-title">{pendingImport?.kind === 'workfile' ? m.review.workfileReplaceTitle : pendingImport?.kind === 'query' ? w.queryReplaceTitle : m.review.importReplaceTitle}</h3>
-      <p id="import-replace-description">{pendingImport?.kind === 'workfile' ? m.review.workfileReplaceBody : pendingImport?.kind === 'query' ? w.queryReplaceBody : m.review.importReplaceBody}</p>
+      <p id="import-replace-description">{pendingImport?.kind === 'workfile' ? m.review.workfileReplaceBody : pendingImport?.kind === 'query' ? w.queryReplaceBody : pendingImport?.kind === 'structured' ? m.structured.replaceBody : m.review.importReplaceBody}</p>
       <div className="actions">
         <button ref={keepImportButton} type="button" className="secondary-button" onClick={onCancelImport}>{m.review.dialogKeep}</button>
         <button type="button" className="secondary-button" onClick={() => {

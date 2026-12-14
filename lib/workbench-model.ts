@@ -1,3 +1,4 @@
+import type { StructuredFormatEnvelope } from './structured-formats.ts';
 import type {
   ChoiceKind,
   Direction,
@@ -73,7 +74,7 @@ export type Choice = {
 };
 export type Resolution = { mention_id: string; choice: ChoiceKind; candidate_id?: string };
 export type Snapshot = Draft & { report: Report; trusted: boolean; resolutions: Resolution[] | null };
-export type Undo = { draft: Draft; choices: Choice[]; imported: Choice[]; reports?: Snapshot[]; semantic: SemanticState; serial?: number; replacedDocument?: boolean };
+export type Undo = { draft: Draft; choices: Choice[]; imported: Choice[]; reports?: Snapshot[]; semantic: SemanticState; serial?: number; replacedDocument?: boolean; structuredFormat?: StructuredFormatEnvelope | null };
 export type DocumentCheckpoint = { entry: Undo; kind: 'import' | 'replace' | 'clear'; createdAt: number };
 export type NoticeState = string | null;
 export type ErrorState = { reason?: string; code?: string; text?: string; kind?: 'translation' | 'review'; requestId?: string; retryAfter?: number; waitedSeconds?: number; saveConflict?: boolean } | null;
@@ -191,10 +192,18 @@ export type PendingWorkfile = {
   semantic: SemanticState;
   importedBody: string | null;
 };
+export type PendingStructuredImport = {
+  envelope: StructuredFormatEnvelope;
+  source: string;
+  target: string;
+  alignments: Alignment[] | null;
+  notice: string;
+};
 export type ImportOutcome =
   | { status: 'imported' | 'error' | 'ignored' }
   | { status: 'needs_confirm_text'; pendingText: string }
-  | { status: 'needs_confirm_workfile'; pendingWorkfile: PendingWorkfile };
+  | { status: 'needs_confirm_workfile'; pendingWorkfile: PendingWorkfile }
+  | { status: 'needs_confirm_structured'; pendingStructured: PendingStructuredImport };
 
 export type TranslationRetrievalMode = 'auto' | 'off' | 'lexical';
 

@@ -43,11 +43,13 @@ import {
   removeAlignment as docRemoveAlignment,
   removeChoice as docRemoveChoice,
   replaceTerm as docReplaceTerm,
+  replaceWithStructured as docReplaceWithStructured,
   replaceWithText as docReplaceWithText,
   replaceWithWorkfile as docReplaceWithWorkfile,
   resetAlignments as docResetAlignments,
   restoreDocumentCheckpoint as docRestoreDocumentCheckpoint,
   setDirection as docSetDirection,
+  setStructuredCsvColumns as docSetStructuredCsvColumns,
   translateInReviewDocument,
   undoStep,
 } from './workbench-document-ops.ts';
@@ -74,7 +76,7 @@ import {
 import type {
   Candidate, DocumentCheckpoint, Draft, ErrorState, ExportArtifact, Finding,
   ImportFileLike, ImportOutcome, LongCtx, LongState, NoticeState, Pair, PairView,
-  ParagraphCut, PendingWorkfile, PromptReferenceCall, PromptReferenceEntryKind,
+  ParagraphCut, PendingStructuredImport, PendingWorkfile, PromptReferenceCall, PromptReferenceEntryKind,
   PromptReferenceItem, PromptReferenceRecord, PromptReferencesData, Region, RunItem,
   RunKind, RunState, SemanticDecisionCommand, SemanticDecisionResult, SemanticState,
   SessionBasis, Snapshot, Span, TargetRevisionCommand, TargetRevisionResult,
@@ -122,6 +124,7 @@ import {
   exportMarkdown as ioExportMarkdown,
   exportProseTxt as ioExportProseTxt,
   exportResult as ioExportResult,
+  exportStructured as ioExportStructured,
   exportTxt as ioExportTxt,
   importFile as ioImportFile,
   resolveConflictingChoicesAndSave as ioResolveConflictsAndSave,
@@ -269,6 +272,7 @@ export class WorkbenchController {
       sendUserMemoryReferences: false,
       documentPromptReference: null,
       segmentPromptReferences: {},
+      structuredFormat: null,
     };
 
     this.host = {
@@ -453,6 +457,7 @@ export class WorkbenchController {
     this.rt.documentEpoch += 1;
     this.setState({
       alignmentInvalidations: [],
+      structuredFormat: null,
       ...nextPatch,
       phase: 'idle',
       translating: false,
@@ -502,8 +507,8 @@ export class WorkbenchController {
     this.rt.composition = null;
     this.rt.future = [];
     const serial = ++this.rt.historySerial;
-    const { draft, choices, imported, reports, semantic, history, documentCheckpoint, alignmentInvalidations: invalidations } = this.state;
-    const saved: UndoEntry = { draft, choices, imported, reports, semantic, serial, replacedDocument: true, invalidations };
+    const { draft, choices, imported, reports, semantic, history, documentCheckpoint, alignmentInvalidations: invalidations, structuredFormat } = this.state;
+    const saved: UndoEntry = { draft, choices, imported, reports, semantic, serial, replacedDocument: true, invalidations, structuredFormat };
     const nextHistory = [...history.slice(-(MAX_UNDO - 1)), saved];
     const checkpoint = kind && workPresent(draft, choices, reports, semantic)
       ? { entry: saved, kind, createdAt: this.clock.now() }
@@ -797,6 +802,8 @@ export class WorkbenchController {
   redo(): boolean { return redoStep(this.host); }
   restoreDocumentCheckpoint(): boolean { return docRestoreDocumentCheckpoint(this.host); }
   replaceWithText(text: string, notice: NoticeState = 'importedSourceText'): void { docReplaceWithText(this.host, text, notice); }
+  replaceWithStructured(pending: PendingStructuredImport): void { docReplaceWithStructured(this.host, pending); }
+  setStructuredCsvColumns(sourceColIndex: number, targetColIndex: number): boolean { return docSetStructuredCsvColumns(this.host, sourceColIndex, targetColIndex); }
   replaceWithWorkfile(pending: PendingWorkfile): void { docReplaceWithWorkfile(this.host, pending); }
   clearDraft(): boolean { return docClearDraft(this.host); }
 
@@ -825,6 +832,7 @@ export class WorkbenchController {
   resolveConflictingChoicesAndSave(): ExportArtifact | null { return ioResolveConflictsAndSave(this.host); }
   exportProseTxt(): ExportArtifact { return ioExportProseTxt(this.host); }
   exportTxt(): ExportArtifact { return ioExportTxt(this.host); }
+  exportStructured(options?: { bilingual?: boolean }): ExportArtifact | null { return ioExportStructured(this.host, options); }
   exportResult(): ExportArtifact { return ioExportResult(this.host); }
   exportMarkdown(lang: UiLanguage = this.state.lang): ExportArtifact { return ioExportMarkdown(this.host, lang); }
 

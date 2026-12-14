@@ -18,10 +18,17 @@ import {
 } from './manuscript.js';
 import { isMarkdownReportExport, renderMarkdownReport, type MarkdownCurrency } from './markdown-report.ts';
 import { emptySemantic } from './semantic-state.js';
+import {
+  exportStructuredDocument,
+  isReservedWuwaTermJson,
+  parseStructuredFile,
+  parseStructuredJson,
+  type StructuredFormatKind,
+} from './structured-formats.ts';
 import type { UiLanguage } from './ui-language.ts';
-import { replaceWithText, replaceWithWorkfile } from './workbench-document-ops.ts';
+import { replaceWithStructured, replaceWithText, replaceWithWorkfile } from './workbench-document-ops.ts';
 import type {
-  Draft, ExportArtifact, ImportFileLike, ImportOutcome, PendingWorkfile,
+  Draft, ExportArtifact, ImportFileLike, ImportOutcome, PendingStructuredImport, PendingWorkfile,
   Report, Resolution, SemanticState, Snapshot,
 } from './workbench-model.ts';
 import { semanticExport, semanticFromWorkfile } from './workbench-persistence.ts';
@@ -43,15 +50,41 @@ export function shouldConfirmImport(host: WorkbenchHost): boolean {
   return leaveGuardActive({ view: saveView });
 }
 
+const PLAIN_TEXT_EXT = /\.(txt|md)$/iu;
+const STRUCTURED_TEXT_EXT = /\.(srt|csv|tsv)$/iu;
+const JSON_EXT = /\.json$/iu;
+
+function structuredImportNotice(kind: StructuredFormatKind): string {
+  if (kind === 'srt') return 'importedStructuredSrt';
+  if (kind === 'csv') return 'importedStructuredCsv';
+  if (kind === 'tsv') return 'importedStructuredTsv';
+  return 'importedStructuredJson';
+}
+
 export async function importFile(host: WorkbenchHost, file?: ImportFileLike): Promise<ImportOutcome> {
   if (!file) return { status: 'ignored' };
   const attempt = ++host.rt.importAttempt;
   const curr = host.getState().error;
-  if (curr && (curr.code === 'importInvalid' || curr.code === 'importReportExport' || curr.code?.startsWith('workfile_'))) {
+  if (
+    curr
+    && (
+      curr.code === 'importInvalid'
+      || curr.code === 'importReportExport'
+      || curr.code === 'importTermbaseInManuscript'
+      || curr.code === 'importTmInManuscript'
+      || curr.code?.startsWith('workfile_')
+      || curr.code?.startsWith('structured_')
+    )
+  ) {
     host.setState({ error: null });
   }
-  if (file.size > (/\.(txt|md)$/iu.test(file.name) ? MAX_WORKFILE_BYTES : MAX_V3_WORKFILE_BYTES)) {
-    if (!host.rt.disposed && host.rt.importAttempt === attempt) host.setState({ error: { code: 'workfile_too_large' } });
+  const isPlainText = PLAIN_TEXT_EXT.test(file.name);
+  const isStructuredText = STRUCTURED_TEXT_EXT.test(file.name);
+  const maxBytes = isPlainText || isStructuredText ? MAX_WORKFILE_BYTES : MAX_V3_WORKFILE_BYTES;
+  if (file.size > maxBytes) {
+    if (!host.rt.disposed && host.rt.importAttempt === attempt) {
+      host.setState({ error: { code: isStructuredText ? 'structured_too_large' : 'workfile_too_large' } });
+    }
     return { status: 'error' };
   }
   const mine = host.rt.docGeneration;
@@ -63,7 +96,7 @@ export async function importFile(host: WorkbenchHost, file?: ImportFileLike): Pr
       return { status: 'ignored' };
     }
     const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-    if (/\.(txt|md)$/iu.test(file.name)) {
+    if (isPlainText) {
       if (isMarkdownReportExport(text)) {
         host.setState({ error: { code: 'importReportExport' } });
         return { status: 'error' };
@@ -73,6 +106,59 @@ export async function importFile(host: WorkbenchHost, file?: ImportFileLike): Pr
       }
       replaceWithText(host, text);
       return { status: 'imported' };
+    }
+    if (isStructuredText) {
+      const parsed = parseStructuredFile(file.name, text);
+      const pendingStructured: PendingStructuredImport = {
+        envelope: parsed.envelope,
+        source: parsed.source,
+        target: parsed.target,
+        alignments: parsed.alignments,
+        notice: structuredImportNotice(parsed.envelope.kind),
+      };
+      if (shouldConfirmImport(host)) {
+        return { status: 'needs_confirm_structured', pendingStructured };
+      }
+      replaceWithStructured(host, pendingStructured);
+      return { status: 'imported' };
+    }
+    if (JSON_EXT.test(file.name) && bytes.byteLength <= MAX_WORKFILE_BYTES) {
+      const jsonBody = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+      let rawJson: unknown;
+      try {
+        rawJson = JSON.parse(jsonBody);
+      } catch {
+        throw Object.assign(new Error('not json'), { code: 'workfile_not_json' });
+      }
+      const reservedFormat = isReservedWuwaTermJson(rawJson);
+      if (reservedFormat !== null) {
+        if (/^wuwaterm-result-/iu.test(reservedFormat)) {
+          host.setState({ error: { code: 'importReportExport' } });
+          return { status: 'error' };
+        }
+        if (/^wuwaterm-termbase-/iu.test(reservedFormat)) {
+          host.setState({ error: { code: 'importTermbaseInManuscript' } });
+          return { status: 'error' };
+        }
+        if (/^wuwaterm-tm-/iu.test(reservedFormat)) {
+          host.setState({ error: { code: 'importTmInManuscript' } });
+          return { status: 'error' };
+        }
+      } else {
+        const parsed = parseStructuredJson(text, file.name);
+        const pendingStructured: PendingStructuredImport = {
+          envelope: parsed.envelope,
+          source: parsed.source,
+          target: parsed.target,
+          alignments: parsed.alignments,
+          notice: structuredImportNotice('json'),
+        };
+        if (shouldConfirmImport(host)) {
+          return { status: 'needs_confirm_structured', pendingStructured };
+        }
+        replaceWithStructured(host, pendingStructured);
+        return { status: 'imported' };
+      }
     }
     let value;
     try {
@@ -203,6 +289,30 @@ export function exportProseTxt(host: WorkbenchHost): ExportArtifact {
 export function exportTxt(host: WorkbenchHost): ExportArtifact {
   host.setState({ notice: 'exportTxt' });
   return { filename: 'wuwaterm-translation.txt', content: host.getState().draft.target, mimeType: 'text/plain;charset=utf-8' };
+}
+
+export function exportStructured(
+  host: WorkbenchHost,
+  options: { bilingual?: boolean } = {},
+): ExportArtifact | null {
+  const { structuredFormat, draft } = host.getState();
+  if (!structuredFormat) return null;
+  const result = exportStructuredDocument(structuredFormat, draft.target, {
+    alignments: draft.alignments,
+    bilingual: options.bilingual === true,
+  });
+  host.setState({
+    notice: result.segmentMismatch
+      ? 'exportStructuredMismatch'
+      : options.bilingual === true
+        ? 'exportStructuredBilingual'
+        : 'exportStructured',
+  });
+  return {
+    filename: result.filename,
+    content: result.content,
+    mimeType: result.mimeType,
+  };
 }
 
 function longResultsCurrent(host: WorkbenchHost): boolean {

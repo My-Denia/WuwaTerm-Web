@@ -19,13 +19,14 @@ import { CAPABILITY_PROMPT_REFERENCES } from './knowledge-query.js';
 import { highlightSegments, revisionOf } from './review-report.js';
 import { diffSplice, fitRequestBody } from './semantic-run.js';
 import { emptySemantic, freshSemantic, mapSemanticEdit } from './semantic-state.js';
+import { reconfigureCsvColumns } from './structured-formats.ts';
 import { spliceOccurrence } from './target-revision.js';
 import { inferDirection } from './termbase.ts';
 import { applySegmentSuggestionResult, segmentParagraphs, type TmApplySegmentResult } from './tm-segment.ts';
 import { buildUserMemoryContext } from './workbench-tm-translate.ts';
 import { scalarOffset } from './workbench-model.ts';
 import type {
-  Candidate, Draft, ErrorState, Finding, NoticeState, PendingWorkfile,
+  Candidate, Draft, ErrorState, Finding, NoticeState, PendingStructuredImport, PendingWorkfile,
   PromptReferenceRecord, Report, SemanticState, Snapshot, Span,
   TargetRevisionCommand, TargetRevisionResult,
 } from './workbench-model.ts';
@@ -39,6 +40,7 @@ import {
   chars,
   detailOf,
   emptyPromptReferencesData,
+  errorFrom,
   failureFields,
   invalidationsOf,
   isRunActive,
@@ -475,10 +477,10 @@ export function undoStep(host: WorkbenchHost): void {
   const clearLastSemantic = state.lastSemanticAction?.marker === last.serial;
   const cp = state.documentCheckpoint;
   const clearCheckpoint = !!(last.replacedDocument && cp && cp.entry.serial !== undefined && cp.entry.serial === last.serial);
-  const { draft, choices, imported, reports, semantic, alignmentInvalidations } = state;
+  const { draft, choices, imported, reports, semantic, alignmentInvalidations, structuredFormat } = state;
   const redoEntry: UndoEntry = {
     draft, choices, imported, semantic, serial: last.serial, invalidations: alignmentInvalidations,
-    ...(last.replacedDocument ? { reports, replacedDocument: true } : {}),
+    ...(last.replacedDocument ? { reports, replacedDocument: true, structuredFormat } : {}),
     ...(clearCheckpoint && cp ? { checkpoint: cp } : {}),
   };
   host.rt.future = [...host.rt.future.slice(-(MAX_UNDO - 1)), redoEntry];
@@ -491,6 +493,7 @@ export function undoStep(host: WorkbenchHost): void {
     sourceDirtyForTranslation: false,
     ...(clearCheckpoint ? { documentCheckpoint: null } : {}),
     ...(last.reports ? { reports: last.reports } : {}),
+    ...(last.replacedDocument ? { structuredFormat: last.structuredFormat ?? null } : {}),
     ...(clearLastSemantic ? { lastSemanticAction: null } : {}),
     notice,
   };
@@ -503,10 +506,10 @@ export function redoStep(host: WorkbenchHost): boolean {
   const step = host.rt.future.at(-1);
   if (!step) return false;
   host.rt.future = host.rt.future.slice(0, -1);
-  const { draft, choices, imported, reports, semantic, history, alignmentInvalidations } = host.getState();
+  const { draft, choices, imported, reports, semantic, history, alignmentInvalidations, structuredFormat } = host.getState();
   const back: UndoEntry = {
     draft, choices, imported, semantic, serial: step.serial, invalidations: alignmentInvalidations,
-    ...(step.replacedDocument ? { reports, replacedDocument: true } : {}),
+    ...(step.replacedDocument ? { reports, replacedDocument: true, structuredFormat } : {}),
   };
   applyStep(host, {
     draft: step.draft,
@@ -516,6 +519,7 @@ export function redoStep(host: WorkbenchHost): boolean {
     alignmentInvalidations: invalidationsOf(step),
     sourceDirtyForTranslation: false,
     ...(step.reports ? { reports: step.reports } : {}),
+    ...(step.replacedDocument ? { structuredFormat: step.structuredFormat ?? null } : {}),
     ...(step.checkpoint ? { documentCheckpoint: { ...step.checkpoint, entry: back } } : {}),
     notice: 'redoLocal',
   }, step);
@@ -532,6 +536,7 @@ export function restoreDocumentCheckpoint(host: WorkbenchHost): boolean {
     choices: restored.choices,
     imported: restored.imported,
     ...(restored.reports ? { reports: restored.reports } : {}),
+    structuredFormat: restored.structuredFormat ?? null,
     alignmentInvalidations: invalidationsOf(restored),
     history,
     documentCheckpoint: null,
@@ -553,9 +558,66 @@ export function replaceWithText(host: WorkbenchHost, text: string, notice: Notic
     history: nextHistory,
     documentCheckpoint: checkpoint,
     importedCanonical: null,
+    structuredFormat: null,
     sourceDirtyForTranslation: false,
     notice,
   }, freshSemantic(textDraft) as SemanticState);
+}
+
+export function replaceWithStructured(host: WorkbenchHost, pending: PendingStructuredImport): void {
+  const { history: nextHistory, checkpoint } = host.pushDocumentUndo('import');
+  const nextDraft: Draft = {
+    source: pending.source,
+    target: pending.target,
+    direction: host.getState().draft.direction,
+    alignments: pending.alignments,
+  };
+  host.replaceDocumentState({
+    draft: nextDraft,
+    choices: [],
+    imported: [],
+    reports: [],
+    history: nextHistory,
+    documentCheckpoint: checkpoint,
+    importedCanonical: null,
+    structuredFormat: pending.envelope,
+    sourceDirtyForTranslation: false,
+    notice: pending.notice,
+    workspaceMode: 'manuscript',
+  }, freshSemantic(nextDraft) as SemanticState);
+}
+
+export function setStructuredCsvColumns(host: WorkbenchHost, sourceColIndex: number, targetColIndex: number): boolean {
+  const current = host.getState().structuredFormat;
+  if (!current || (current.kind !== 'csv' && current.kind !== 'tsv')) return false;
+  if (current.sourceColIndex === sourceColIndex && current.targetColIndex === targetColIndex) return true;
+  try {
+    const next = reconfigureCsvColumns(current, sourceColIndex, targetColIndex);
+    const { history: nextHistory, checkpoint } = host.pushDocumentUndo('replace');
+    const nextDraft: Draft = {
+      source: next.source,
+      target: next.target,
+      direction: host.getState().draft.direction,
+      alignments: next.alignments,
+    };
+    host.replaceDocumentState({
+      draft: nextDraft,
+      choices: [],
+      imported: [],
+      reports: [],
+      history: nextHistory,
+      documentCheckpoint: checkpoint,
+      importedCanonical: null,
+      structuredFormat: next.envelope,
+      sourceDirtyForTranslation: false,
+      notice: 'structuredColumnsUpdated',
+      workspaceMode: 'manuscript',
+    }, freshSemantic(nextDraft) as SemanticState);
+    return true;
+  } catch (cause) {
+    host.setState({ error: errorFrom(cause, 'structured_invalid_csv') });
+    return false;
+  }
 }
 
 export function replaceWithWorkfile(host: WorkbenchHost, pending: PendingWorkfile): void {
@@ -569,6 +631,7 @@ export function replaceWithWorkfile(host: WorkbenchHost, pending: PendingWorkfil
     documentCheckpoint: checkpoint,
     sourceDirtyForTranslation: false,
     importedCanonical: pending.importedBody,
+    structuredFormat: null,
     notice: 'imported',
     workspaceMode: 'manuscript',
   }, pending.semantic);
@@ -585,6 +648,7 @@ export function clearDraft(host: WorkbenchHost): boolean {
     reports: [],
     history: nextHistory,
     documentCheckpoint: checkpoint,
+    structuredFormat: null,
     sourceDirtyForTranslation: false,
     notice: 'clearedDraft',
   }, emptySemantic() as SemanticState);
