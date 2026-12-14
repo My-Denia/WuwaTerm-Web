@@ -37,7 +37,7 @@ export type SharedToolsProps = {
   localizedTermsOn: boolean;
   localizedTermsCandidatesOn: boolean;
   lookupPersisted: QuickTermLookupPersisted;
-  onLookupPersistedChange: Dispatch<SetStateAction<QuickTermLookupPersisted>>;
+  onLookupPersistedChange: (next: QuickTermLookupPersisted) => void;
   lookupRequestManager: QuickTermLookupRequestManager;
   onReturnToSelection?: () => void;
   onSeedLocalizedTermbase: (item: TermSeed) => void;

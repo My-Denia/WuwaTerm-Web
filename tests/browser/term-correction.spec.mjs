@@ -62,6 +62,18 @@ for (const [name, width, height] of [['desktop', 1440, 900], ['mobile', 390, 844
     await expectEditorValue(page, '#review-target', target);
     await page.locator('#inspector-tab-terms').click();
     await expect(page.locator('[aria-labelledby="my-terms-title"]')).toContainText('Yangyang');
+    await page.route('**/api/terms/localized?*', route => route.fulfill({ json: {
+      query: '秧秧', source_lang: 'zh', request_id: 'synthetic-exact',
+      matches: [{ zh: '秧秧', en: 'Yangyang', ja: null, ko: null, category: 'resonator', match_kind: 'exact' }],
+    } }));
+    await page.locator('#term-query').press('Enter');
+    await expect(page.getByTestId('localized-conclusion')).toHaveAttribute('data-outcome', 'exact');
+    await choose.click();
+    await page.locator('.term-lookup .clear-input').click();
+    await page.getByRole('button', { name: '保存并预览全稿' }).click();
+    await expect(preview).toContainText('official_collision');
+    await expect(preview.getByRole('button', { name: /应用所选/ })).toBeDisabled();
+    await expectEditorValue(page, '#review-target', target);
     expect(errors).toEqual([]);
   });
 }

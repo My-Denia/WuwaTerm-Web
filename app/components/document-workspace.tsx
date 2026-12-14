@@ -259,13 +259,20 @@ export function DocumentWorkspace() {
   const semanticRunActive = isRunActive(run, pairTranslating);
   const checkInFlight = phase === 'loading' || translating || semanticRunActive;
 
-  const lookupMatches = useMemo(() => {
-    const { terms, localizedTerms } = lookupPersisted;
-    const bilingual = terms.kind === 'success' ? terms.data : terms.kind === 'loading' ? terms.previous : null;
-    const localized = localizedTerms?.kind === 'success' ? localizedTerms.data
-      : localizedTerms?.kind === 'loading' ? localizedTerms.previous : null;
-    return [...(bilingual?.matches ?? []), ...(filterExactLocalizedMatches(localized?.matches) ?? [])];
-  }, [lookupPersisted]);
+  // Retain only dictionary pairs, never the query or Japanese/Korean surfaces. Clearing
+  // the search field must not allow an already known official source to be overridden.
+  const [lookupMatches, setLookupMatches] = useState<OfficialTermIndex['terms']>([]);
+  function updateLookup(next: QuickTermLookupPersisted) {
+    setLookupPersisted(next);
+    const matches = next.mode === 'localized'
+      ? next.localizedTerms?.kind === 'success' && !next.localizedTerms.stale
+        ? filterExactLocalizedMatches(next.localizedTerms.data.matches) : null
+      : next.terms.kind === 'success' && !next.terms.stale ? next.terms.data.matches : null;
+    if (matches?.length) setLookupMatches(previous => {
+      const combined = collectSessionOfficialTerms({ lookupMatches: [...previous, ...matches] }).terms;
+      return combined.length === previous.length ? previous : combined;
+    });
+  }
   const knownOfficialTerms = useMemo(
     () => collectSessionOfficialTerms({
       reports,
@@ -704,7 +711,7 @@ export function DocumentWorkspace() {
     source,
     effectiveTermbaseDirection: termbase.effectiveTermbaseDirection,
     localizedTermsOn, localizedTermsCandidatesOn,
-    lookupPersisted, onLookupPersistedChange: setLookupPersisted, lookupRequestManager,
+    lookupPersisted, onLookupPersistedChange: updateLookup, lookupRequestManager,
     onReturnToSelection: lookupOrigin?.draft === draft ? () => {
       lookupRequestManager.set(null);
       setLookupPersisted(prev => ({ ...prev, terms: prev.terms.kind === 'loading' ? { kind: 'idle' } : prev.terms,

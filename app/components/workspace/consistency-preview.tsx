@@ -82,7 +82,7 @@ export function ConsistencyPreview({ doc, snapshot, lang, request, official, sca
   return <section className="layer-panel term-preview" data-testid="term-preview">
     <h3 ref={title} tabIndex={-1}>{fill(c.preview, { source: request.source, target })}</h3>
     {warning ? <p role="status">{warning}</p> : collision
-      ? <p role="status">{c.reasons.official_collision} × {counts.get('official_collision') ?? 0} (official_collision) · {fill(c.collision, { zh: collision.zh, en: collision.en })}</p>
+      ? <p role="status">{c.reasons.official_collision} × {counts.get('official_collision') ?? 0} (official_collision) · <a href="#term-track-title">{fill(c.collision, { zh: collision.zh, en: collision.en })}</a></p>
       : <>
         <strong>{fill(c.selected, { n: selected.size, total: patches.length, skip: preview?.plan.skippedSegments.length ?? 0 })}</strong>
         <p className="track-note">{[...counts].map(([reason, n]) => `${c.reasons[reason]} × ${n}`).join(' · ')} {c.ignoredNote}</p>
