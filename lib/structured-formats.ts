@@ -3,10 +3,13 @@
 // backed by the shared Core Rust text kernel (`structured-formats-v1`, 0.3.0).
 // Stateless raw-text-driven envelopes: no cross-language AST, zero React imports.
 import { MAX_SEGMENTS, MAX_WORKFILE_BYTES } from './manuscript.js';
+import { formatsEnvelopeKey } from './kernel-sessions.ts';
 import {
   TextKernelUnavailableError,
   wasmFormatsExport,
   wasmFormatsParse,
+  wasmFormatsReconfigure,
+  wasmFormatsRelease,
   wasmFormatsValidateSlots,
   wasmRfc4180FormatRows,
   wasmRfc4180ParseRows,
@@ -338,19 +341,39 @@ export function parseStructuredFile(filename: string, text: string): Promise<Str
   return Promise.reject(new StructuredFormatError('structured_unsupported_type'));
 }
 
-export function reconfigureCsvColumns(
+export async function reconfigureCsvColumns(
   envelope: CsvEnvelope,
   sourceColIndex: number,
   targetColIndex: number,
 ): Promise<StructuredParseResult> {
-  return runParse(envelope.raw, {
-    kind: envelope.kind,
-    filename: envelope.filename,
-    columns: {
-      source: sourceColIndex,
-      target: targetColIndex >= 0 ? targetColIndex : null,
-    },
-  });
+  const columns = {
+    source: sourceColIndex,
+    target: targetColIndex >= 0 ? targetColIndex : null,
+  };
+  try {
+    // Reuses the document already parsed into the kernel (no raw text crosses
+    // the Worker boundary); falls back to a full parse when the handle is gone.
+    const res = await wasmFormatsReconfigure(formatsEnvelopeKey(envelope), {
+      raw: envelope.raw,
+      kind: envelope.kind,
+      filename: envelope.filename,
+      columns,
+    });
+    if (!res.ok) throw toStructuredError(res.error);
+    return {
+      envelope: toEnvelope(res.data, envelope.raw),
+      source: res.data.source,
+      target: res.data.target,
+      alignments: toWebAlignments(res.data.alignments),
+    };
+  } catch (cause) {
+    wrapKernelFailure(cause);
+  }
+}
+
+/** Frees the kernel document handle cached for `envelope` (all when omitted). */
+export function releaseStructuredDocument(envelope?: StructuredFormatEnvelope | null): void {
+  wasmFormatsRelease(envelope ? formatsEnvelopeKey(envelope) : undefined);
 }
 
 export async function exportStructuredDocument(
@@ -372,7 +395,7 @@ export async function exportStructuredDocument(
       bilingual: options.bilingual === true,
       bilingual_order: options.bilingualOrder ?? 'target-first',
       include_srt_metrics: options.includeSrtMetrics === true,
-    });
+    }, undefined, formatsEnvelopeKey(envelope));
     if (!res.ok) throw toStructuredError(res.error);
     return {
       filename: res.data.filename,
