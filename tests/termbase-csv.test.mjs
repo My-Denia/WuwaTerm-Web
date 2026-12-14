@@ -1,0 +1,198 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  MAX_TERMBASE_BYTES,
+  MAX_TERMBASE_ENTRIES,
+  validateTermbase,
+} from '../lib/termbase.ts';
+import {
+  detectTermbaseDelimiter,
+  mergeTermbaseEntries,
+  parseTermbaseCsvBytes,
+  parseTermbaseCsvText,
+  serializeTermbaseCsv,
+  summarizeTermbaseImport,
+} from '../lib/termbase-csv.ts';
+
+const STAMP = new Date('2026-12-14T00:00:00Z');
+
+test('CSV export writes UTF-8 BOM + CRLF + RFC 4180 escaping and round-trips losslessly', () => {
+  const entries = [
+    {
+      id: 'tb-001',
+      source: '主C',
+      target: 'Main DPS, "Carry"',
+      direction: 'en',
+      kind: 'preferred_term',
+      note: 'Guide shorthand\nLine 2',
+      updated_at: '2026-12-14T00:00:00Z',
+    },
+    {
+      id: 'tb-002',
+      source: 'Burst Window',
+      target: '爆发窗口',
+      direction: 'zh',
+      kind: 'do_not_translate',
+      note: '',
+      updated_at: '2026-12-14T00:00:00Z',
+    },
+  ];
+  const csv = serializeTermbaseCsv(entries);
+  assert.equal(csv.charCodeAt(0), 0xfeff, 'CSV export must include UTF-8 BOM for Excel');
+  assert.ok(csv.includes('\r\n'), 'CSV export should use RFC 4180 CRLF');
+
+  const bytes = new TextEncoder().encode(csv);
+  const parsed = parseTermbaseCsvBytes(bytes, { filename: 'wuwaterm-termbase.csv', now: STAMP });
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.hasBom, true);
+  assert.equal(parsed.hasHeader, true);
+  assert.equal(parsed.delimiter, ',');
+  assert.deepEqual(
+    parsed.termbase.entries.map(({ source, target, direction, kind, note }) => ({ source, target, direction, kind, note })),
+    entries.map(({ source, target, direction, kind, note }) => ({ source, target, direction, kind, note })),
+  );
+  assert.doesNotThrow(() => validateTermbase(parsed.termbase));
+});
+
+test('CSV/TSV parser supports Chinese header aliases, bilingual zh/en headers, TSV tabs, and headerless 2-column tables', () => {
+  // Chinese header aliases + Chinese direction/kind values + UTF-8 BOM.
+  const zhCsv = '\uFEFF原文,译文,方向,类型,备注\n声骸,Echo,中译英,偏好译法,社区常用\nQuickswap,合轴,英译中,社区用语,\n';
+  const r1 = parseTermbaseCsvText(zhCsv, { now: STAMP });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.hasHeader, true);
+  assert.equal(r1.termbase.entries.length, 2);
+  assert.deepEqual(r1.termbase.entries[0], {
+    id: 'tb-001', source: '声骸', target: 'Echo', direction: 'en', kind: 'preferred_term', note: '社区常用', updated_at: '2026-12-14T00:00:00Z',
+  });
+  assert.deepEqual(r1.termbase.entries[1], {
+    id: 'tb-002', source: 'Quickswap', target: '合轴', direction: 'zh', kind: 'community_term', note: '', updated_at: '2026-12-14T00:00:00Z',
+  });
+
+  // TSV auto-detection with comma inside a cell.
+  const tsv = 'Source\tTarget\tNote\n今汐\tJinhsi, Magistrate\tRole note\n';
+  assert.equal(detectTermbaseDelimiter(tsv, 'glossary.tsv'), '\t');
+  const r2 = parseTermbaseCsvText(tsv, { filename: 'glossary.tsv', now: STAMP });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.delimiter, '\t');
+  assert.equal(r2.termbase.entries[0].target, 'Jinhsi, Magistrate');
+  assert.equal(r2.termbase.entries[0].direction, 'en');
+
+  // Headerless two-column CSV infers direction from source script.
+  const headerless = '共鸣回路,Forte Circuit\nConcertos,协奏\n';
+  const r3 = parseTermbaseCsvText(headerless, { now: STAMP });
+  assert.equal(r3.ok, true);
+  assert.equal(r3.hasHeader, false);
+  assert.equal(r3.termbase.entries[0].direction, 'en');
+  assert.equal(r3.termbase.entries[1].direction, 'zh');
+
+  // Bilingual zh,en header sets default direction.
+  const bilingual = 'en,zh\nRover,漂泊者\n';
+  const r4 = parseTermbaseCsvText(bilingual, { now: STAMP });
+  assert.equal(r4.ok, true);
+  assert.equal(r4.hasHeader, true);
+  assert.equal(r4.termbase.entries[0].direction, 'zh');
+});
+
+test('CSV/TSV parser fails closed with exact physical line numbers and never swallows invalid rows', () => {
+  // Row 2 has a 2-line quoted note, so the following invalid rows start at line 4, 5, 6, 7.
+  const badCsv = [
+    'source,target,direction,kind,note',
+    '正常词,Normal,en,community_term,"Line 1',
+    'Line 2"',
+    '缺译文,,en,community_term,',
+    '错方向,BadDir,jp,community_term,',
+    '错类型,BadKind,en,official_lock,',
+    `${'超'.repeat(121)},TooLong,en,community_term,`,
+  ].join('\n');
+
+  const res = parseTermbaseCsvText(badCsv, { now: STAMP });
+  assert.equal(res.ok, false);
+  assert.equal(res.errorCode, 'csv_row_errors');
+  assert.equal(res.totalRowErrors, 4);
+  assert.deepEqual(
+    res.rowErrors.map(e => ({ line: e.line, field: e.field, reason: e.reason })),
+    [
+      { line: 4, field: 'target', reason: 'missing_target' },
+      { line: 5, field: 'direction', reason: 'invalid_direction' },
+      { line: 6, field: 'kind', reason: 'invalid_kind' },
+      { line: 7, field: 'source', reason: 'field_too_long' },
+    ],
+  );
+
+  // NUL, lone surrogate, and illegal control characters report exact lines.
+  const nulRes = parseTermbaseCsvText('source,target\nok,ok\na\u0000b,c\n');
+  assert.equal(nulRes.ok, false);
+  assert.equal(nulRes.errorCode, 'csv_row_errors');
+  assert.equal(nulRes.rowErrors[0].line, 3);
+  assert.equal(nulRes.rowErrors[0].reason, 'nul_char');
+
+  const surRes = parseTermbaseCsvText('source,target\na,\uD800b\n');
+  assert.equal(surRes.ok, false);
+  assert.equal(surRes.rowErrors[0].line, 2);
+  assert.equal(surRes.rowErrors[0].reason, 'lone_surrogate');
+
+  const ctrlRes = parseTermbaseCsvText('source,target\na,b\u0007c\n');
+  assert.equal(ctrlRes.ok, false);
+  assert.equal(ctrlRes.rowErrors[0].reason, 'control_char');
+
+  // Unclosed quote reports syntax error with line number.
+  const syntaxRes = parseTermbaseCsvText('source,target\nok,ok\n"unclosed,val\n');
+  assert.equal(syntaxRes.ok, false);
+  assert.equal(syntaxRes.errorCode, 'csv_syntax_error');
+  assert.equal(syntaxRes.syntaxLine, 3);
+
+  // Size, entry count, and UTF-8 byte limits fail closed.
+  const tooLarge = parseTermbaseCsvBytes(new Uint8Array(MAX_TERMBASE_BYTES + 1).fill(0x61));
+  assert.equal(tooLarge.ok, false);
+  assert.equal(tooLarge.errorCode, 'csv_too_large');
+
+  const badUtf8 = parseTermbaseCsvBytes(new Uint8Array([0xff, 0xfe, 0x41]));
+  assert.equal(badUtf8.ok, false);
+  assert.equal(badUtf8.errorCode, 'csv_invalid_utf8');
+
+  const tooManyRows = ['source,target', ...Array.from({ length: MAX_TERMBASE_ENTRIES + 1 }, (_, i) => `s${i},t${i}`)].join('\n');
+  const tooMany = parseTermbaseCsvText(tooManyRows);
+  assert.equal(tooMany.ok, false);
+  assert.equal(tooMany.errorCode, 'csv_too_many_entries');
+});
+
+test('1,000-row community CSV imports cleanly with zero field drift and merges with official collision summary', () => {
+  const rows = ['source,target,direction,kind,note'];
+  for (let i = 0; i < 1000; i += 1) {
+    rows.push(`社区词${i},"Community Term ${i}, ""v1""",en,community_term,备注 ${i}`);
+  }
+  const parsed = parseTermbaseCsvText(`\uFEFF${rows.join('\r\n')}`, { now: STAMP });
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.termbase.entries.length, 1000);
+  assert.equal(parsed.termbase.entries[999].target, 'Community Term 999, "v1"');
+
+  const existing = [
+    { id: 'tb-001', source: '社区词0', target: 'Old Rendering', direction: 'en', kind: 'community_term', note: 'Keep me', updated_at: '2026-12-01T00:00:00Z' },
+    { id: 'tb-002', source: '社区词1', target: 'Community Term 1, "v1"', direction: 'en', kind: 'community_term', note: '备注 1', updated_at: '2026-12-01T00:00:00Z' },
+  ];
+  const incoming = [
+    { id: 'tb-001', source: '社区词0', target: 'New Rendering', direction: 'en', kind: 'preferred_term', note: '', updated_at: '2026-12-14T00:00:00Z' },
+    { id: 'tb-002', source: '社区词1', target: 'Community Term 1, "v1"', direction: 'en', kind: 'community_term', note: '备注 1', updated_at: '2026-12-14T00:00:00Z' },
+    { id: 'tb-003', source: '今汐', target: 'Custom Jinhsi', direction: 'en', kind: 'preferred_term', note: '', updated_at: '2026-12-14T00:00:00Z' },
+  ];
+  const officialTerms = [{ zh: '今汐', en: 'Jinhsi' }];
+  const summary = summarizeTermbaseImport(existing, incoming, officialTerms);
+  assert.deepEqual(summary, {
+    incomingCount: 3,
+    added: 1,
+    updated: 1,
+    unchanged: 1,
+    officialCollisions: 1,
+  });
+
+  const merged = mergeTermbaseEntries(existing, incoming, STAMP);
+  assert.equal(merged.added, 1);
+  assert.equal(merged.updated, 1);
+  assert.equal(merged.unchanged, 1);
+  assert.equal(merged.entries.length, 3);
+  assert.equal(merged.entries[0].id, 'tb-001');
+  assert.equal(merged.entries[0].target, 'New Rendering');
+  assert.equal(merged.entries[0].note, 'Keep me', 'empty incoming note preserves existing note on merge');
+  assert.equal(merged.entries[2].id, 'tb-003');
+  assert.equal(merged.entries[2].source, '今汐');
+});

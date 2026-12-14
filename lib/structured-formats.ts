@@ -689,7 +689,7 @@ function isBlankCsvRow(row: CsvRowEntry): boolean {
   return row.rawCells.length === 1 && row.rawCells[0] === '';
 }
 
-function parseRfc4180Rows(body: string, delimiter: ',' | '\t'): { rows: CsvRowEntry[]; hasTrailingNewline: boolean } {
+export function parseRfc4180Rows(body: string, delimiter: ',' | '\t'): { rows: CsvRowEntry[]; hasTrailingNewline: boolean } {
   const rows: CsvRowEntry[] = [];
   let rawCells: string[] = [];
   let values: string[] = [];
@@ -774,7 +774,7 @@ function parseRfc4180Rows(body: string, delimiter: ',' | '\t'): { rows: CsvRowEn
   return { rows, hasTrailingNewline };
 }
 
-function formatCsvCell(value: string, delimiter: ',' | '\t'): string {
+export function formatCsvCell(value: string, delimiter: ',' | '\t'): string {
   const needsQuote = value.indexOf(delimiter) >= 0
     || value.indexOf('"') >= 0
     || value.indexOf('\n') >= 0

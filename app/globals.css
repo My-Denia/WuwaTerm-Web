@@ -412,16 +412,18 @@ footer div { display:flex; gap:20px; }
 .term-lookup .term-result dl { gap:14px; flex-wrap:wrap; }
 
 .workspace-side { display:grid; gap:12px; min-width:0; align-content:start; }
-.my-terms,.my-memory { min-width:0; padding:16px; border:1px solid var(--line); border-radius:12px; background:var(--surface); }
-.document-workspace[data-mode="manuscript"] .my-terms,.document-workspace[data-mode="manuscript"] .my-memory { padding:6px 14px; }
-.my-terms .lookup-heading h2,.my-memory .lookup-heading h2 { margin:0; font-size:15px; font-weight:650; }
+.my-terms,.my-memory,.concordance-panel { min-width:0; padding:16px; border:1px solid var(--line); border-radius:12px; background:var(--surface); }
+.document-workspace[data-mode="manuscript"] .my-terms,.document-workspace[data-mode="manuscript"] .my-memory,.document-workspace[data-mode="manuscript"] .concordance-panel { padding:6px 14px; }
+.my-terms .lookup-heading h2,.my-memory .lookup-heading h2,.concordance-panel .lookup-heading h2 { margin:0; font-size:15px; font-weight:650; }
 .my-terms-counts { margin:4px 0 0; color:var(--muted); font-size:12px; }
-.my-terms[data-open="true"] .my-terms-counts,.my-memory[data-open="true"] .my-terms-counts { margin-bottom:6px; }
-.my-terms h3,.my-memory h3 { margin:18px 0 6px; font-size:13px; font-weight:650; }
+.my-terms[data-open="true"] .my-terms-counts,.my-memory[data-open="true"] .my-terms-counts,.concordance-panel[data-open="true"] .my-terms-counts { margin-bottom:6px; }
+.my-terms h3,.my-memory h3,.concordance-panel h3 { margin:18px 0 6px; font-size:13px; font-weight:650; }
 .my-terms-note { display:block; margin:6px 0 0; font-size:11px; }
 .my-terms-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
 .my-terms-confirm { margin-top:12px; padding:10px 12px; border:1px solid var(--warn-line); border-radius:8px; background:var(--warn-bg); color:var(--warn-text); font-size:12px; line-height:1.7; }
 .my-terms-confirm p { margin:0; }
+.my-terms-preview { margin-top:6px !important; font-size:12px; color:var(--text-strong); }
+.my-terms-error-list { margin:6px 0 0; padding-left:18px; font-size:11px; line-height:1.6; display:grid; gap:2px; }
 .my-terms-feedback { margin:12px 0 0; font-size:12px; line-height:1.7; overflow-wrap:anywhere; }
 .my-terms-error { padding:10px 12px; border:1px solid var(--warn-line); border-radius:8px; background:var(--warn-bg); color:var(--warn-text); }
 .my-terms-hit,.my-memory-hit,.my-terms-list li { padding:10px 0; border-top:1px solid var(--line); overflow-wrap:anywhere; }
@@ -489,9 +491,28 @@ footer div { display:flex; gap:20px; }
 .inspector-panel[hidden] { display:none; }
 .inspector-panel > .layer-panel:first-child,.inspector-panel > .term-track:first-child,.inspector-panel > .issue-overview:first-child { margin-top:0; padding-top:0; border-top:0; }
 .inspector-stack { display:grid; gap:16px; align-content:start; }
-.inspector-stack .term-lookup,.inspector-stack .my-terms,.inspector-stack .my-memory { padding:0; border:0; border-radius:0; background:transparent; }
+.inspector-stack .term-lookup,.inspector-stack .my-terms,.inspector-stack .my-memory,.inspector-stack .concordance-panel { padding:0; border:0; border-radius:0; background:transparent; }
 .inspector-stack .knowledge-lookup { padding-top:14px; border-top:1px solid var(--line); }
 .inspector-stack .my-terms { padding-top:14px; border-top:1px solid var(--line); }
+.inspector-stack .my-memory { padding-top:14px; border-top:1px solid var(--line); }
+.concordance-controls { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:8px; }
+.concordance-scope-group { display:inline-flex; flex-wrap:wrap; gap:4px; }
+.concordance-chip { min-height:30px; padding:3px 9px; border:1px solid var(--line); border-radius:999px; background:var(--raised); color:var(--muted); font-size:11px; font-weight:600; transition:color .15s ease, border-color .15s ease, background-color .15s ease; }
+.concordance-chip:hover { color:var(--text); border-color:var(--line-strong); background:var(--raised-hover); }
+.concordance-chip[aria-pressed="true"] { color:var(--accent); border-color:var(--accent); background:var(--ok-bg); }
+.concordance-dir-select { min-height:30px; padding:3px 8px; font-size:11px; margin-left:auto; }
+.concordance-panel .input-wrap input { min-height:40px; padding:8px 40px 8px 12px; font-size:13px; }
+.concordance-panel .input-row { grid-template-columns:minmax(0,1fr) auto; gap:8px; margin-top:6px; }
+.concordance-official-btn { min-height:40px; padding:6px 10px; font-size:12px; white-space:nowrap; }
+.concordance-results { margin-top:8px; max-height:360px; overflow-y:auto; }
+.concordance-hit { padding:10px 0; border-top:1px solid var(--line); overflow-wrap:anywhere; }
+.concordance-hit .term-pair { display:grid; gap:4px; }
+.concordance-hit .term-pair strong { font-size:13px; line-height:1.55; font-weight:600; color:var(--text); }
+.concordance-hit .term-pair span { font-size:12px; line-height:1.55; color:var(--muted); text-align:left; }
+.concordance-hl { padding:0 2px; border-radius:3px; background:var(--mark-bg); color:var(--text); font-weight:700; }
+.concordance-official-block { margin-top:12px; padding-top:10px; border-top:1px dashed var(--line); }
+.concordance-official-block h3 { margin:0 0 6px; font-size:12px; color:var(--text-strong); }
+.concordance-official-entity { font-size:11px; font-weight:600; color:var(--accent); margin:0 0 4px; }
 @media(min-width:721px) {
   .workspace-inspector .semantic-body { grid-template-columns:minmax(0,1fr); gap:14px; margin-top:14px; }
   .workspace-inspector .semantic-filters label { margin-bottom:0; }
@@ -618,7 +639,7 @@ footer div { display:flex; gap:20px; }
   .mode-switch button { flex:1 1 0; padding-inline:8px; }
   .runtime-status { gap:2px 12px; margin-top:12px; padding:6px 8px 6px 12px; }
   .status-details { margin-left:0; }
-  .manuscript-editor-pane,.manuscript-review-pane,.term-lookup,.my-terms,.my-memory { padding:14px; }
+  .manuscript-editor-pane,.manuscript-review-pane,.term-lookup,.my-terms,.my-memory,.concordance-panel { padding:14px; }
   .workspace-inspector { padding:0; }
   .inspector-panel { padding:14px; }
   .inspector-tabs [role="tab"] { min-height:40px; padding:6px 6px; font-size:11px; }
