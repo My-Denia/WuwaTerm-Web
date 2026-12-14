@@ -9,6 +9,7 @@ import {
   wasmFormatsExport,
   wasmFormatsParse,
   wasmFormatsReconfigure,
+  wasmFormatsRelease,
   wasmFormatsValidateSlots,
   wasmRfc4180FormatRows,
   wasmRfc4180ParseRows,

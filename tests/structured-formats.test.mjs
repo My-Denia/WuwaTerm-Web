@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { serializeWorkfile } from '../lib/manuscript.js';
+import { formatsEnvelopeKey } from '../lib/kernel-sessions.ts';
 import { setSharedTextKernelClientOverride } from '../lib/structure-worker-client.ts';
 import { loadKernel } from '../lib/wasm/index.mjs';
 import {
@@ -240,4 +241,22 @@ test('structured kernel handle survives repeated exports and CSV switches, and e
   await parseSrt('1\n00:00:01,000 --> 00:00:02,000\n哦\n', 'second.srt');
   assert.deepEqual(await exportStructuredDocument(csv.envelope, firstTarget), firstExpected);
   assert.deepEqual(await exportStructuredDocument(switched.envelope, '1\n\n2'), switchedExpected);
+});
+
+test('same bytes under two file names never share a kernel document handle', async () => {
+  const raw = 'id,zh,en\r\n1,今汐,\r\n2,声骸,\r\n';
+  const a = await parseCsv(raw, 'a.csv');
+  const b = await parseCsv(raw, 'b.csv');
+  assert.equal(a.envelope.rawSha256, b.envelope.rawSha256, 'the fixture must be byte-identical');
+  assert.notEqual(formatsEnvelopeKey(a.envelope), formatsEnvelopeKey(b.envelope));
+
+  // b.csv is the cached document now. If the key ignored the file name, this
+  // export would borrow b's handle and return `b-translated.csv`.
+  assert.equal((await exportStructuredDocument(a.envelope, 'Jinhsi\n\nEcho')).filename, 'a-translated.csv');
+  assert.equal((await exportStructuredDocument(b.envelope, 'Jinhsi\n\nEcho')).filename, 'b-translated.csv');
+
+  // A column switch keeps the switched envelope's own identity too.
+  const switched = await reconfigureCsvColumns(a.envelope, 0, 2);
+  assert.equal(switched.envelope.filename, 'a.csv');
+  assert.equal((await exportStructuredDocument(switched.envelope, '1\n\n2')).filename, 'a-translated.csv');
 });

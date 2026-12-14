@@ -24,7 +24,6 @@ import {
   releaseFormatsSession,
   releaseKernelSessions,
   scanLqaSession,
-  type FormatsSessionExportRequest,
 } from './kernel-sessions.ts';
 import { workbenchPath } from './ui-runtime.ts';
 import {
@@ -39,6 +38,7 @@ import {
   type ColumnSelection,
   type FormatsExportData,
   type FormatsExportRequest,
+  type FormatsHandleExportRequest,
   type FormatsParseData,
   type FormatsParseRequest,
   type FormatsResult,
@@ -95,7 +95,7 @@ export type StructureKernelClient = {
   checkBatch: LocalStructureChecker;
   formatsParse(request: FormatsParseRequest, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<FormatsParseData>>>;
   formatsExport(request: FormatsExportRequest, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<FormatsExportData>>>;
-  formatsExportHandle(documentKey: string, request: FormatsSessionExportRequest, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<FormatsExportData>>>;
+  formatsExportHandle(documentKey: string, request: FormatsHandleExportRequest, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<FormatsExportData>>>;
   formatsReconfigure(documentKey: string, columns: ColumnSelection, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<FormatsParseData>>>;
   formatsRelease(documentKey?: string): void;
   formatsValidateSlots(request: FormatsValidateSlotsRequest, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<FormatsValidateSlotsData>>>;
@@ -301,7 +301,7 @@ export function createStructureKernelClient(options: StructureKernelClientOption
     formatsExport(request: FormatsExportRequest, signal?: AbortSignal) {
       return send<FormatsResult<FormatsExportData>>(base => ({ ...base, op: 'formats_export', request }), signal);
     },
-    formatsExportHandle(documentKey: string, request: FormatsSessionExportRequest, signal?: AbortSignal) {
+    formatsExportHandle(documentKey: string, request: FormatsHandleExportRequest, signal?: AbortSignal) {
       return send<FormatsResult<FormatsExportData>>(
         base => ({ ...base, op: 'formats_export_handle', documentKey, request }),
         signal,
@@ -552,7 +552,7 @@ async function runSharedOp<T>(
   }
 }
 
-function toSessionExport(request: FormatsExportRequest): FormatsSessionExportRequest {
+function toSessionExport(request: FormatsExportRequest): FormatsHandleExportRequest {
   return {
     target: request.target,
     source: request.source ?? null,

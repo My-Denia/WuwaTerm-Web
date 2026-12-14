@@ -9,10 +9,10 @@
 // wrapper types, never on React or the Workbench.
 import {
   WuwaTermKernelError,
-  type AlignmentItem,
   type ColumnSelection,
   type FormatsDocumentHandle,
   type FormatsExportData,
+  type FormatsHandleExportRequest,
   type FormatsParseData,
   type FormatsParseRequest,
   type FormatsResult,
@@ -34,37 +34,33 @@ export type KernelSessions = {
   formats: CachedHandle<FormatsDocumentHandle> | null;
 };
 
-/** Export fields a cached `FormatsDocument` accepts; the document itself stays in the kernel. */
-export type FormatsSessionExportRequest = {
-  target: string;
-  source?: string | null;
-  alignments?: AlignmentItem[] | null;
-  bilingual?: boolean;
-  bilingual_order?: 'target-first' | 'source-first';
-  include_srt_metrics?: boolean;
-};
-
 export function createKernelSessions(): KernelSessions {
   return { lqa: null, formats: null };
 }
 
 /**
- * Deterministic identity of a parsed document: its format, the kernel's SHA-256
- * of the exact raw text, and the column selection the handle was parsed with.
- * Two different raw documents can never share it (the digest is content-addressed).
+ * Deterministic identity of a parsed document: its format, file name, the
+ * kernel's SHA-256 of the exact raw text, and the column selection the handle
+ * was parsed with. The name is part of the identity because the cached
+ * document owns the export file name (`b-translated.csv`) and the reconfigure
+ * result (`b.csv`): two files with identical bytes but different names must
+ * never share a handle. The digest is content-addressed, so different bytes
+ * cannot collide.
  */
 export function formatsDocumentKey(data: {
   kind: string;
+  filename: string;
   raw_sha256: string;
   columns?: { source: number; target?: number | null } | null;
 }): string {
   const target = data.columns?.target;
-  return `${data.kind}|${data.raw_sha256}|${data.columns?.source ?? ''}|${target === null || target === undefined ? '' : target}`;
+  return `${data.kind}|${data.filename}|${data.raw_sha256}|${data.columns?.source ?? ''}|${target === null || target === undefined ? '' : target}`;
 }
 
 /** Key of a Web structured envelope (`sourceColIndex`/`targetColIndex`, -1 = none). */
 export function formatsEnvelopeKey(envelope: {
   kind: string;
+  filename: string;
   rawSha256: string;
   sourceColIndex?: number;
   targetColIndex?: number;
@@ -74,6 +70,7 @@ export function formatsEnvelopeKey(envelope: {
     : null;
   return formatsDocumentKey({
     kind: envelope.kind,
+    filename: envelope.filename,
     raw_sha256: envelope.rawSha256,
     columns: envelope.sourceColIndex === undefined
       ? null
@@ -182,7 +179,7 @@ export function exportFormatsFromSession(
   sessions: KernelSessions,
   kernel: WuwaTermTextKernel,
   documentKey: string,
-  request: FormatsSessionExportRequest,
+  request: FormatsHandleExportRequest,
 ): FormatsResult<FormatsExportData> | null {
   const cached = sessions.formats;
   if (!cached || cached.kernel !== kernel || cached.key !== documentKey) return null;

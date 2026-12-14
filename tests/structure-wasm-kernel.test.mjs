@@ -631,6 +631,17 @@ test('kernel session cache keeps one LQA and one formats handle, frees on switch
     assert.equal(planLqaSession(sessions, kernel, selection, `${sessionKey}-stale`), null);
   }
 
+  // Identical bytes under a different file name are a different document: the
+  // cached handle owns the export file name, so a shared key would mislabel it.
+  const sameRaw = 'id,zh,en\r\n1,今汐,\r\n';
+  const docA = acquireFormatsDocument(sessions, kernel, { raw: sameRaw, kind: 'csv', filename: 'a.csv' });
+  const keyA = formatsDocumentKey(docA.data);
+  const docB = acquireFormatsDocument(sessions, kernel, { raw: sameRaw, kind: 'csv', filename: 'b.csv' });
+  const keyB = formatsDocumentKey(docB.data);
+  assert.notEqual(keyA, keyB, 'the file name is part of the document identity');
+  assert.equal(exportFormatsFromSession(sessions, kernel, keyA, { target: '1' }), null, 'a.csv must not borrow b.csv handle');
+  assert.equal(exportFormatsFromSession(sessions, kernel, keyB, { target: '1' })?.data.filename, 'b-translated.csv');
+
   // Explicit release returns both slots; acquiring afterwards still works.
   assert.equal(releaseFormatsSession(sessions), true);
   assert.equal(releaseFormatsSession(sessions), false);
@@ -642,11 +653,11 @@ test('structure kernel worker reuses one LQA session and one formats document ac
   const wasmBytes = readFileSync(WASM_PATH);
   const originalFetch = globalThis.fetch;
   const originalSelf = globalThis.self;
-  const listeners = [];
+  let messageHandler = null;
   const pendingReplies = new Map();
   let nextId = 1;
   globalThis.self = {
-    addEventListener: (type, fn) => { if (type === 'message') listeners.push(fn); },
+    addEventListener: (type, fn) => { if (type === 'message') messageHandler = fn; },
     postMessage: message => {
       const resolve = pendingReplies.get(message.id);
       pendingReplies.delete(message.id);
@@ -664,7 +675,9 @@ test('structure kernel worker reuses one LQA session and one formats document ac
     const send = request => new Promise(resolve => {
       const id = nextId++;
       pendingReplies.set(id, resolve);
-      listeners[0]({ data: { ...base, ...request, id } });
+      // Validate before invoking: the handler is installed by the worker module.
+      if (typeof messageHandler !== 'function') throw new Error('worker did not register a message handler');
+      messageHandler({ data: { ...base, ...request, id } });
     });
 
     const srtRaw = '1\n00:00:01,000 --> 00:00:03,500\n今汐\n\n2\n00:00:04,000 --> 00:00:06,000\n声骸\n';
