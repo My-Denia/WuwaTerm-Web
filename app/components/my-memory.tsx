@@ -110,6 +110,15 @@ type Props = {
     promptReferences: readonly TmLexicalTermReference[];
   };
   onConfirmedBaseline?: (direction: TmDirection, sourceText: string, targetText: string, expectedEpoch?: number) => void;
+  onConfirmedSegment?: (info: {
+    segmentIndex: number;
+    sourceText: string;
+    targetText: string;
+    entries: readonly TmEntry[];
+    expectedEpoch: number;
+  }) => void;
+  autoPropagateOnConfirm?: boolean;
+  onAutoPropagateOnConfirmChange?: (enabled: boolean) => void;
   onPromoteTerm?: (candidate: {
     source: string;
     target: string;
@@ -157,6 +166,9 @@ export function MyMemory({
   getDocumentEpoch,
   getTermPromoteContext,
   onConfirmedBaseline,
+  onConfirmedSegment,
+  autoPropagateOnConfirm,
+  onAutoPropagateOnConfirmChange,
   onPromoteTerm,
 }: Props) {
   const { lang } = useUiLanguage();
@@ -517,10 +529,12 @@ export function MyMemory({
           setEntries(outcome.entries);
           notice(t.notices.confirmedAdded);
           offerLexicalPromote(priorEntries, alreadyExactInTm, startEpoch, preConfirmCtx);
+          onConfirmedSegment?.({ segmentIndex, sourceText, targetText, entries: outcome.entries, expectedEpoch: startEpoch });
         } else if (outcome.status === 'updated') {
           setEntries(outcome.entries);
           notice(fill(t.notices.confirmedUpdated, { count: outcome.entry.use_count }));
           offerLexicalPromote(priorEntries, alreadyExactInTm, startEpoch, preConfirmCtx);
+          onConfirmedSegment?.({ segmentIndex, sourceText, targetText, entries: outcome.entries, expectedEpoch: startEpoch });
         } else if (outcome.status === 'invalid') {
           reportConfirmInvalid(outcome);
         } else {
@@ -537,12 +551,14 @@ export function MyMemory({
       setEntries(outcome.entries);
       notice(t.notices.confirmedAdded);
       offerLexicalPromote(priorEntries, alreadyExactInTm, startEpoch, preConfirmCtx);
+      onConfirmedSegment?.({ segmentIndex, sourceText, targetText, entries: outcome.entries, expectedEpoch: startEpoch });
       return;
     }
     if (outcome.status === 'updated') {
       setEntries(outcome.entries);
       notice(fill(t.notices.confirmedUpdated, { count: outcome.entry.use_count }));
       offerLexicalPromote(priorEntries, alreadyExactInTm, startEpoch, preConfirmCtx);
+      onConfirmedSegment?.({ segmentIndex, sourceText, targetText, entries: outcome.entries, expectedEpoch: startEpoch });
       return;
     }
     if (outcome.status === 'invalid') {
@@ -752,6 +768,16 @@ export function MyMemory({
             {isMultiSegment ? t.confirmSegmentButton : t.confirmButton}
           </button>
         </div>
+        {isMultiSegment && onAutoPropagateOnConfirmChange && (
+          <label className="inline-check my-memory-auto-propagate" title={m.segmentFilter.autoPropagateHint}>
+            <input
+              type="checkbox"
+              checked={autoPropagateOnConfirm !== false}
+              onChange={event => onAutoPropagateOnConfirmChange(event.target.checked)}
+            />
+            <span>{m.segmentFilter.autoPropagateToggle}</span>
+          </label>
+        )}
         <input
           ref={fileBox}
           className="visually-hidden"

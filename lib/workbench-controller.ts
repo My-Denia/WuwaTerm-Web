@@ -63,6 +63,7 @@ import {
   applyPreviewedRepair as longApplyPreviewedRepair,
   applySemanticDecision as longApplySemanticDecision,
   applyTermOccurrenceAction as longApplyTermOccurrenceAction,
+  autoPropagateConfirmedSegment as longAutoPropagateConfirmedSegment,
   canUndoSemanticDecision as longCanUndoSemanticDecision,
   chooseLong as longChooseLong,
   convertLinesToParagraphs as longConvertLinesToParagraphs,
@@ -79,6 +80,7 @@ import {
   splitParagraphs as longSplitParagraphs,
   toggleSegmentFinished as longToggleSegmentFinished,
   undoSemanticDecision as longUndoSemanticDecision,
+  type AutoPropagateResult,
 } from './workbench-long-ops.ts';
 import type {
   Candidate, DocumentCheckpoint, Draft, ErrorState, ExportArtifact, Finding,
@@ -155,6 +157,7 @@ export {
   workPresent,
 };
 export type {
+  AutoPropagateResult,
   PromptReferenceCall,
   PromptReferenceEntryKind,
   PromptReferenceItem,
@@ -280,6 +283,9 @@ export class WorkbenchController {
       documentPromptReference: null,
       segmentPromptReferences: {},
       structuredFormat: null,
+      manuallyEditedSegments: [],
+      autoPropagateOnConfirm: true,
+      lastAutoPropagate: null,
     };
 
     this.host = {
@@ -465,6 +471,7 @@ export class WorkbenchController {
     this.setState({
       alignmentInvalidations: [],
       structuredFormat: null,
+      manuallyEditedSegments: [],
       ...nextPatch,
       phase: 'idle',
       translating: false,
@@ -480,6 +487,7 @@ export class WorkbenchController {
       targetRevision: this.state.targetRevision + 1,
       resetSignal: this.state.resetSignal + 1,
       lastSemanticAction: null,
+      lastAutoPropagate: null,
       structure: emptyStructure(),
       targetedReview: emptyTargetedReview(),
       tmReceipt: null,
@@ -502,10 +510,18 @@ export class WorkbenchController {
     this.rt.composition = null;
     this.rt.future = [];
     const serial = ++this.rt.historySerial;
-    const { draft, choices, imported, semantic, history, alignmentInvalidations: invalidations } = this.state;
+    const { draft, choices, imported, semantic, history, alignmentInvalidations: invalidations, manuallyEditedSegments } = this.state;
     return {
       serial,
-      history: [...history.slice(-(MAX_UNDO - 1)), { draft, choices, imported, semantic, serial, invalidations }],
+      history: [...history.slice(-(MAX_UNDO - 1)), {
+        draft,
+        choices,
+        imported,
+        semantic,
+        serial,
+        invalidations,
+        manuallyEditedSegments: [...manuallyEditedSegments],
+      }],
     };
   }
 
@@ -514,8 +530,19 @@ export class WorkbenchController {
     this.rt.composition = null;
     this.rt.future = [];
     const serial = ++this.rt.historySerial;
-    const { draft, choices, imported, reports, semantic, history, documentCheckpoint, alignmentInvalidations: invalidations, structuredFormat } = this.state;
-    const saved: UndoEntry = { draft, choices, imported, reports, semantic, serial, replacedDocument: true, invalidations, structuredFormat };
+    const { draft, choices, imported, reports, semantic, history, documentCheckpoint, alignmentInvalidations: invalidations, structuredFormat, manuallyEditedSegments } = this.state;
+    const saved: UndoEntry = {
+      draft,
+      choices,
+      imported,
+      reports,
+      semantic,
+      serial,
+      replacedDocument: true,
+      invalidations,
+      structuredFormat,
+      manuallyEditedSegments: [...manuallyEditedSegments],
+    };
     const nextHistory = [...history.slice(-(MAX_UNDO - 1)), saved];
     const checkpoint = kind && workPresent(draft, choices, reports, semantic)
       ? { entry: saved, kind, createdAt: this.clock.now() }
@@ -647,6 +674,8 @@ export class WorkbenchController {
   setLang(lang: UiLanguage): void { this.setState({ lang }); }
   setUsePrecedents(usePrecedents: boolean): void { this.setState({ usePrecedents }); }
   toggleUsePrecedents(): void { this.setState({ usePrecedents: !this.state.usePrecedents }); }
+  setAutoPropagateOnConfirm(enabled: boolean): void { this.setState({ autoPropagateOnConfirm: enabled }); }
+  dismissAutoPropagateFeedback(): void { this.setState({ lastAutoPropagate: null }); }
   setRetrievalMode(mode: TranslationRetrievalMode): void { this.setState({ retrievalMode: mode }); }
   setIncludePromptReferences(include: boolean): void { this.setState({ includePromptReferences: include }); }
 
@@ -830,6 +859,14 @@ export class WorkbenchController {
     options?: { officialTerms?: OfficialTermIndex | readonly KnownOfficialTerm[] | null },
   ): ConsistencyPropagationResult {
     return longPropagateConsistencyFix(this.host, request, options);
+  }
+  autoPropagateConfirmedSegment(input: {
+    segmentIndex: number;
+    sourceText: string;
+    targetText: string;
+    tmEntries?: readonly TmEntry[];
+  }): AutoPropagateResult {
+    return longAutoPropagateConfirmedSegment(this.host, input);
   }
   toggleSegmentFinished(index: number, finished?: boolean): boolean { return longToggleSegmentFinished(this.host, index, finished); }
   restoreTermHistoryEntry(position: number, targetSegmentIndex?: number): boolean { return longRestoreTermHistoryEntry(this.host, position, targetSegmentIndex); }

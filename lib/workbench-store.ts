@@ -32,7 +32,7 @@ import type { TmEntry, TmSimilarIndex } from './translation-memory.ts';
 import type { UiLanguage } from './ui-language.ts';
 import { semanticWorkfileParts } from './workbench-persistence.ts';
 import type {
-  Choice, DocumentCheckpoint, DocumentPhase, Draft, DraftEditSplices, ErrorState,
+  AutoPropagateFeedback, Choice, DocumentCheckpoint, DocumentPhase, Draft, DraftEditSplices, ErrorState,
   LongCtx, LongState, NoticeState, Pair, PairView, PromptReferenceItem, PromptReferenceRecord, PromptReferencesData,
   Resolution, RunItem, RunKind, RunState, SemanticActionRecord, SemanticState, SessionBasis, Snapshot, Span,
   TmRunReceipt, TranslationRetrievalMode, Undo,
@@ -203,6 +203,12 @@ export type WorkbenchSnapshot = {
   segmentPromptReferences: Record<number, PromptReferenceRecord>;
   /** Session-only structured localization format envelope (SRT/CSV/TSV/KV JSON); never written to workfiles or browser storage. */
   structuredFormat: StructuredFormatEnvelope | null;
+  /** Session-only 0-based paragraph segment indices manually edited on the target side (carried in undo/redo, never persisted). */
+  manuallyEditedSegments: readonly number[];
+  /** Session-only toggle: auto-propagate confirmed segment translations to untouched identical segments (default ON). */
+  autoPropagateOnConfirm: boolean;
+  /** Session-only feedback for the most recent auto-propagation batch, carrying its single-step undo serial. */
+  lastAutoPropagate: AutoPropagateFeedback | null;
 };
 
 export type TranslateRunStep =
