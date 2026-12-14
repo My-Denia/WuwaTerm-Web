@@ -1,6 +1,12 @@
 // Standalone, React-free document controller facade for the WuwaTerm review workbench.
 // Orchestrates state store, document ops, long-manuscript ops, serial batch runner,
 // incremental TM translation, and workfile I/O via orthogonal submodules.
+import type {
+  ConsistencyPropagationRequest,
+  ConsistencyPropagationResult,
+  KnownOfficialTerm,
+  OfficialTermIndex,
+} from './consistency-lqa.ts';
 import type { EditRangeHint } from './editor-coords.ts';
 import { emptyTargetedReview, isLong, sessionReviewFeatures, type RepairPreviewResult } from './long-review.ts';
 import { initialRun } from './semantic-run.js';
@@ -62,6 +68,7 @@ import {
   convertLinesToParagraphs as longConvertLinesToParagraphs,
   mergeParagraphsAt as longMergeParagraphsAt,
   previewTargetedRepair as longPreviewTargetedRepair,
+  propagateConsistencyFix as longPropagateConsistencyFix,
   removeTermHistoryEntry as longRemoveTermHistoryEntry,
   restoreTermHistoryEntry as longRestoreTermHistoryEntry,
   reviseSegmentText as longReviseSegmentText,
@@ -818,6 +825,12 @@ export class WorkbenchController {
   chooseLong(index: number, finding: TermFindingRef, candidate: TermCandidateRef | null): boolean { return longChooseLong(this.host, index, finding, candidate); }
   segmentTargetCore(index: number): string | null { return longSegmentTargetCore(this.host, index); }
   reviseSegmentText(index: number, expectedBase: string, nextText: string): { applied: boolean; error?: string } { return longReviseSegmentText(this.host, index, expectedBase, nextText); }
+  propagateConsistencyFix(
+    request: ConsistencyPropagationRequest,
+    options?: { officialTerms?: OfficialTermIndex | readonly KnownOfficialTerm[] | null },
+  ): ConsistencyPropagationResult {
+    return longPropagateConsistencyFix(this.host, request, options);
+  }
   toggleSegmentFinished(index: number, finished?: boolean): boolean { return longToggleSegmentFinished(this.host, index, finished); }
   restoreTermHistoryEntry(position: number, targetSegmentIndex?: number): boolean { return longRestoreTermHistoryEntry(this.host, position, targetSegmentIndex); }
   removeTermHistoryEntry(position: number): boolean { return longRemoveTermHistoryEntry(this.host, position); }

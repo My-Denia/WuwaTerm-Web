@@ -459,6 +459,11 @@ footer div { display:flex; gap:20px; }
 .tm-run-receipt .track-note { margin:4px 0 0; }
 .my-terms-meta { margin:4px 0 0; color:var(--muted); font-size:11px; line-height:1.7; }
 .my-terms-badge { display:block; width:fit-content; max-width:100%; margin-bottom:4px; padding:2px 8px; border:1px solid var(--line-strong); border-radius:8px; color:var(--text); font-size:11px; line-height:1.5; }
+.my-terms-official-collision { margin:6px 0 0; padding:6px 8px; border:1px solid var(--caution-line); border-radius:6px; background:var(--caution-bg); color:var(--caution-text); font-size:11px; line-height:1.6; overflow-wrap:anywhere; }
+.my-terms-official-badge { margin-right:4px; vertical-align:baseline; }
+.consistency-variants { display:grid; gap:6px; margin-top:6px; }
+.consistency-jumps { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; }
+.consistency-jumps .secondary-button { min-height:30px; padding:4px 10px; font-size:12px; }
 .my-terms-form { margin-top:6px; }
 .my-terms-form input,.my-terms-form select { width:100%; min-height:40px; padding:8px 10px; font-size:13px; }
 .my-terms-form select { margin-bottom:9px; }
