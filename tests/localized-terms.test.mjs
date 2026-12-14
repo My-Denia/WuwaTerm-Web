@@ -102,7 +102,7 @@ test('proxyLocalizedTermsRequest forwards explicit source_lang, preserves null s
     const seen = [];
     const matches = [
       { zh: '今汐', en: 'Jinhsi', ja: '今汐', ko: '금희', category: 'resonator' },
-      { zh: '今汐（测试衍生）', en: 'Jinhsi (Derived)', ja: null, ko: null, category: 'item' },
+      { zh: '今汐（测试衍生）', en: 'Jinhsi (Derived)', ja: '今汐', ko: null, category: 'item' },
     ];
     const fetchImpl = async (url, init) => {
       const path = url.pathname.replace('/wuwaterm-api/', '');
@@ -301,13 +301,33 @@ test('proxyLocalizedTermsRequest rejects malformed upstream bodies and never sha
     assert.equal((await bi2.json()).request_id, 'req-bi-1');
     assert.equal(bilingualCalls, 1);
 
-    // Strict response validator rejects empty-string ja, mismatched source_lang, over-limit matches, and extra keys.
+    // Strict response validator rejects mismatched echoed query, >200-scalar query,
+    // missing queried-language surface, empty-string ja, mismatched source_lang, over-limit matches, and extra keys.
+    assert.equal(validLocalizedTermsBody({
+      query: '音骸', source_lang: 'ja', matches: [], request_id: 'r',
+    }, { query: '今汐', sourceLang: 'ja', limit: 5 }), false);
+    assert.equal(validLocalizedTermsBody({
+      query: 'あ'.repeat(201), source_lang: 'ja', matches: [], request_id: 'r',
+    }, { sourceLang: 'ja', limit: 5 }), false);
+    assert.equal(validLocalizedTermsBody({
+      query: ' 今汐 ', source_lang: 'ja', matches: [], request_id: 'r',
+    }, { sourceLang: 'ja', limit: 5 }), false);
+    assert.equal(validLocalizedTermsBody({
+      query: '今汐', source_lang: 'ja', matches: [{ zh: '今汐', en: 'Jinhsi', ja: null, ko: '금희', category: 'resonator' }], request_id: 'r',
+    }, { query: '今汐', sourceLang: 'ja', limit: 5 }), false);
+    assert.equal(validLocalizedTermsBody({
+      query: '금희', source_lang: 'ko', matches: [{ zh: '今汐', en: 'Jinhsi', ja: '今汐', ko: null, category: 'resonator' }], request_id: 'r',
+    }, { query: '금희', sourceLang: 'ko', limit: 5 }), false);
+    // Searching by zh legitimately allows both ja and ko to be null (unlocalized derived rows).
+    assert.equal(validLocalizedTermsBody({
+      query: '今汐', source_lang: 'zh', matches: [{ zh: '今汐', en: 'Jinhsi', ja: null, ko: null, category: 'item' }], request_id: 'r',
+    }, { query: '今汐', sourceLang: 'zh', limit: 5 }), true);
     assert.equal(validLocalizedTermsBody({
       query: '今汐', source_lang: 'ja', matches: [{ zh: '今汐', en: 'Jinhsi', ja: '', ko: null, category: 'resonator' }], request_id: 'r',
-    }, { sourceLang: 'ja', limit: 5 }), false);
+    }, { query: '今汐', sourceLang: 'ja', limit: 5 }), false);
     assert.equal(validLocalizedTermsBody({
       query: '今汐', source_lang: 'zh', matches: [], request_id: 'r',
-    }, { sourceLang: 'ja', limit: 5 }), false);
+    }, { query: '今汐', sourceLang: 'ja', limit: 5 }), false);
     assert.equal(validLocalizedTermsBody({
       query: '今汐',
       source_lang: 'ja',
@@ -316,10 +336,46 @@ test('proxyLocalizedTermsRequest rejects malformed upstream bodies and never sha
         { zh: '声骸', en: 'Echo', ja: '音骸', ko: '에코', category: 'item' },
       ],
       request_id: 'r',
-    }, { sourceLang: 'ja', limit: 1 }), false);
+    }, { query: '今汐', sourceLang: 'ja', limit: 1 }), false);
     assert.equal(validLocalizedTermsBody({
       query: '今汐', source_lang: 'ja', matches: [], request_id: 'r', extra: 1,
-    }, { sourceLang: 'ja', limit: 5 }), false);
+    }, { query: '今汐', sourceLang: 'ja', limit: 5 }), false);
+  } finally {
+    DB.close();
+  }
+});
+
+test('proxyLocalizedTermsRequest returns 502 upstream_schema_mismatch on wrong query echo or null queried-language surface', async () => {
+  const DB = createPool();
+  try {
+    const env = fixtureEnvironment(DB);
+    let replyBody;
+    const fetchImpl = async (url) => {
+      const path = url.pathname.replace('/wuwaterm-api/', '');
+      if (path === 'v1/capabilities') {
+        return json({ api_version: 'v1', capabilities: [CAPABILITY_LOCALIZED_TERMS], request_id: 'req-caps' });
+      }
+      if (path === 'v1/terms/localized') {
+        return json(replyBody);
+      }
+      throw new Error(`unexpected path: ${path}`);
+    };
+
+    replyBody = { query: '音骸', source_lang: 'ja', matches: [], request_id: 'req-mismatch-q' };
+    const badQuery = await proxyLocalizedTermsRequest({ environment: env, query: '今汐', sourceLang: 'ja', fetchImpl });
+    assert.equal(badQuery.status, 502);
+    assert.deepEqual(await badQuery.json(), { status: 'unavailable', reason: 'upstream_schema_mismatch' });
+
+    resetSecondGate(DB);
+    replyBody = {
+      query: '今汐',
+      source_lang: 'ja',
+      matches: [{ zh: '今汐', en: 'Jinhsi', ja: null, ko: '금희', category: 'resonator' }],
+      request_id: 'req-null-ja',
+    };
+    const badNull = await proxyLocalizedTermsRequest({ environment: env, query: '今汐', sourceLang: 'ja', fetchImpl });
+    assert.equal(badNull.status, 502);
+    assert.deepEqual(await badNull.json(), { status: 'unavailable', reason: 'upstream_schema_mismatch' });
   } finally {
     DB.close();
   }

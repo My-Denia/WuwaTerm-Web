@@ -5,19 +5,10 @@ import { join } from 'node:path';
 import ts from 'typescript';
 import { scalarToUtf16 } from '../lib/review-report.js';
 import { scalarOffset } from '../lib/workbench-model.ts';
+import { WORKER_LIB_MODULES } from './helpers/runtime-worker-modules.mjs';
 
 const ROOT = process.cwd();
-const WORKER_JS_MODULES = [
-  'lib/knowledge-query.js',
-  'lib/localized-terms.js',
-  'lib/manuscript.js',
-  'lib/review-report.js',
-  'lib/semantic-review.js',
-  'lib/structure-check.js',
-  'lib/targeted-review.js',
-  'lib/wuwaterm-proxy.js',
-  'lib/shared-pool.js',
-];
+const WORKER_JS_MODULES = WORKER_LIB_MODULES;
 
 function stripComments(source) {
   return source.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');

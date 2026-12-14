@@ -42,7 +42,7 @@ async function openWithCapabilities(page, { capabilities = ['localized-terms-v1'
           source_lang: sourceLang,
           matches: [
             { zh: '今汐', en: 'Jinhsi', ja: '今汐', ko: '금희', category: 'resonator' },
-            { zh: '今汐（衍生）', en: 'Jinhsi Derived', ja: null, ko: null, category: 'item' },
+            { zh: '今汐（衍生）', en: 'Jinhsi Derived', ja: '今汐', ko: null, category: 'item' },
           ],
           request_id: 'req-localized-1',
         },
@@ -77,11 +77,11 @@ test('localized-terms-v1 enables explicit 4-language lookup with null dash displ
 
   await page.locator('#term-query').fill('今汐');
   await page.locator('.term-lookup').getByRole('button', { name: '查术语', exact: true }).click();
-  expect(traffic.terms).toEqual([]);
-  expect(traffic.localized).toEqual([{ q: '今汐', sourceLang: 'ja' }]);
 
   const cards = page.getByTestId('localized-term-result');
   await expect(cards).toHaveCount(2);
+  expect(traffic.terms).toEqual([]);
+  expect(traffic.localized).toEqual([{ q: '今汐', sourceLang: 'ja' }]);
 
   // First card: all four languages present, four copy buttons.
   const first = cards.nth(0);
@@ -94,14 +94,65 @@ test('localized-terms-v1 enables explicit 4-language lookup with null dash displ
   await expect(first.getByRole('button', { name: '复制日文', exact: true })).toBeVisible();
   await expect(first.getByRole('button', { name: '复制韩文', exact: true })).toBeVisible();
 
-  // Second card: missing ja/ko display "—" and omit copy buttons for null surfaces.
+  // Second card: queried ja is present while non-queried ko is null, showing "—" and omitting Copy Korean.
   const second = cards.nth(1);
-  await expect(second.locator('[data-lang="ja"] dd')).toHaveText('—');
+  await expect(second.locator('[data-lang="ja"] dd')).toHaveText('今汐');
   await expect(second.locator('[data-lang="ko"] dd')).toHaveText('—');
   await expect(second.getByRole('button', { name: '复制中文', exact: true })).toBeVisible();
   await expect(second.getByRole('button', { name: '复制英文', exact: true })).toBeVisible();
-  await expect(second.getByRole('button', { name: '复制日文', exact: true })).toHaveCount(0);
+  await expect(second.getByRole('button', { name: '复制日文', exact: true })).toBeVisible();
   await expect(second.getByRole('button', { name: '复制韩文', exact: true })).toHaveCount(0);
+});
+
+test('copy feedback resets on new query and surfaces a visible notice when clipboard write fails', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__clipboardMode = 'ok';
+    window.__copiedTexts = [];
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text) => {
+          if (window.__clipboardMode === 'fail') throw new Error('denied');
+          window.__copiedTexts.push(text);
+        },
+      },
+    });
+  });
+
+  await openWithCapabilities(page, {
+    localizedReply: (route, { q, sourceLang }) => route.fulfill({
+      json: {
+        query: q,
+        source_lang: sourceLang,
+        matches: q === '今汐'
+          ? [{ zh: '今汐', en: 'Jinhsi', ja: '今汐', ko: '금희', category: 'resonator' }]
+          : [{ zh: '声骸', en: 'Echo', ja: '音骸', ko: '에코', category: 'item' }],
+        request_id: `req-${q}`,
+      },
+    }),
+  });
+
+  await page.getByTestId('term-mode-localized').click();
+  await page.getByTestId('term-lang-ja').click();
+  await page.locator('#term-query').fill('今汐');
+  await page.locator('.term-lookup').getByRole('button', { name: '查术语', exact: true }).click();
+  const card = page.getByTestId('localized-term-result').first();
+  await expect(card.locator('[data-lang="ja"] dd')).toHaveText('今汐');
+
+  // Copy Japanese surface, then immediately submit a new query within the 2s feedback window.
+  await card.getByRole('button', { name: '复制日文', exact: true }).click();
+  await expect(card.getByRole('button', { name: '已复制', exact: true })).toHaveCount(1);
+
+  await page.locator('#term-query').fill('音骸');
+  await page.locator('.term-lookup').getByRole('button', { name: '查术语', exact: true }).click();
+  await expect(card.locator('[data-lang="ja"] dd')).toHaveText('音骸');
+  await expect(card.getByRole('button', { name: '已复制', exact: true })).toHaveCount(0);
+  await expect(card.getByRole('button', { name: '复制日文', exact: true })).toBeVisible();
+
+  // Clipboard failure shows a visible manual-copy notice instead of silently doing nothing.
+  await page.evaluate(() => { window.__clipboardMode = 'fail'; });
+  await card.getByRole('button', { name: '复制日文', exact: true }).click();
+  await expect(page.getByTestId('copy-failed-notice')).toContainText('剪贴板');
 });
 
 test('503 localized_terms_unavailable degrades cleanly and never falls back to bilingual /api/terms', async ({ page }) => {

@@ -249,7 +249,7 @@ export function QuickTermLookup({
       const r = await fetch(url, { cache: 'no-store', signal: controller.signal });
       const v = await payload(r);
       if (controller.signal.aborted || !isCurrentController(controller)) return;
-      if (r.ok && validLocalizedTermsBody(v, { sourceLang: langCode })) {
+      if (r.ok && validLocalizedTermsBody(v, { query: trimmed, sourceLang: langCode })) {
         updatePersisted({ localizedTerms: { kind: 'success', data: v as LocalizedTermsResult } });
       } else {
         const err: Failure = failure(v)
@@ -397,18 +397,82 @@ export function QuickTermLookup({
   </section>;
 }
 
+type CopyFeedback =
+  | { kind: 'idle' }
+  | { kind: 'copied'; scope: object; key: string; text: string }
+  | { kind: 'failed'; scope: object; key: string; text: string };
+
+/**
+ * Scope copy feedback to the current result object and exact copied text so a new query/result
+ * immediately invalidates prior feedback and prevents a late async clipboard resolution from
+ * mutating the new result's UI state.
+ */
+function useCopyFeedback(scope: object | null) {
+  const [feedback, setFeedback] = useState<CopyFeedback>({ kind: 'idle' });
+  const scopeRef = useRef<object | null>(scope);
+  const opIdRef = useRef(0);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    scopeRef.current = scope;
+    opIdRef.current += 1;
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, [scope]);
+
+  useEffect(() => () => {
+    opIdRef.current += 1;
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  async function copyText(key: string, text: string) {
+    const capturedScope = scopeRef.current;
+    if (!capturedScope) return;
+    const opId = ++opIdRef.current;
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    try {
+      if (typeof navigator === 'undefined' || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+        throw new Error('clipboard_unavailable');
+      }
+      await navigator.clipboard.writeText(text);
+      if (scopeRef.current !== capturedScope || opIdRef.current !== opId) return;
+      setFeedback({ kind: 'copied', scope: capturedScope, key, text });
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        if (scopeRef.current !== capturedScope || opIdRef.current !== opId) return;
+        setFeedback({ kind: 'idle' });
+      }, 2000);
+    } catch {
+      if (scopeRef.current !== capturedScope || opIdRef.current !== opId) return;
+      setFeedback({ kind: 'failed', scope: capturedScope, key, text });
+    }
+  }
+
+  const isCopied = (key: string, text: string) => (
+    scope !== null
+    && feedback.kind === 'copied'
+    && feedback.scope === scope
+    && feedback.key === key
+    && feedback.text === text
+  );
+  const copyFailed = scope !== null && feedback.kind === 'failed' && feedback.scope === scope;
+
+  return { copyText, isCopied, copyFailed };
+}
+
 function TermsView({ state, quick, onUseQuery, onInsert }: { state: State; quick: boolean; onUseQuery: () => void; onInsert: (text: string) => void }) {
   const { lang } = useUiLanguage();
   const m = msg(lang);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-
-  async function copyText(key: string, text: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedKey(key);
-      setTimeout(() => setCopiedKey(current => current === key ? null : current), 2000);
-    } catch { /* clipboard unavailable: the text stays selectable */ }
-  }
+  const activeScope = state.kind === 'success' ? state : null;
+  const { copyText, isCopied, copyFailed } = useCopyFeedback(activeScope);
 
   if (state.kind === 'idle') return <p className="lookup-empty">{m.terms.emptyBody}</p>;
   if (state.kind === 'loading' && !state.previous) return <p className="lookup-empty" role="status">{m.terms.loading}</p>;
@@ -418,19 +482,23 @@ function TermsView({ state, quick, onUseQuery, onInsert }: { state: State; quick
   if (!data.matches.length) {
     return <div className={`lookup-empty${stale ? ' terms-results-stale' : ''}`} data-stale={stale ? 'true' : undefined}><p>{m.terms.noneFound}</p>{quick && <button className="text-button" type="button" onClick={onUseQuery}>{m.terms.noneAction}</button>}</div>;
   }
-  const chip = (key: string) => `chip-button ${copiedKey === key ? 'chip-copied' : ''}`;
+  const chip = (key: string, text: string) => `chip-button ${isCopied(key, text) ? 'chip-copied' : ''}`;
   return <div className={`terms-results${stale ? ' terms-results-stale' : ''}`} data-stale={stale ? 'true' : undefined} aria-live="polite">
     <p className="result-summary">{fill(m.terms.matchesFound, { n: data.matches.length })}</p>
-    {data.matches.map((match, i) => <article className="term-result" key={i}>
-      <div className="term-pair"><strong>{match.zh}</strong><span>{match.en}</span></div>
-      <dl><div><dt>{m.terms.category}</dt><dd>{categoryLabel(lang, match.category)}</dd></div><div><dt>{m.terms.matchReason}</dt><dd>{reasonLabel(lang, match.reason)}</dd></div><div><dt>{m.terms.matchScore}</dt><dd>{match.score}</dd></div></dl>
-      <div className="term-actions">
-        <button type="button" className={chip(`${i}-zh`)} onClick={() => void copyText(`${i}-zh`, match.zh)}>{copiedKey === `${i}-zh` ? m.terms.copied : m.terms.copyZh}</button>
-        <button type="button" className={chip(`${i}-en`)} onClick={() => void copyText(`${i}-en`, match.en)}>{copiedKey === `${i}-en` ? m.terms.copied : m.terms.copyEn}</button>
-        <button type="button" className={chip(`${i}-pair`)} onClick={() => void copyText(`${i}-pair`, `${match.zh} (${match.en})`)}>{copiedKey === `${i}-pair` ? m.terms.copied : m.terms.copyPair}</button>
-        {quick && <button type="button" className="chip-button" onClick={() => onInsert(match.zh)}>{m.terms.useInTranslation}</button>}
-      </div>
-    </article>)}
+    {copyFailed && <p className="lookup-copy-notice" role="status" data-testid="copy-failed-notice">{m.terms.copyFailed}</p>}
+    {data.matches.map((match, i) => {
+      const pair = `${match.zh} (${match.en})`;
+      return <article className="term-result" key={i}>
+        <div className="term-pair"><strong>{match.zh}</strong><span>{match.en}</span></div>
+        <dl><div><dt>{m.terms.category}</dt><dd>{categoryLabel(lang, match.category)}</dd></div><div><dt>{m.terms.matchReason}</dt><dd>{reasonLabel(lang, match.reason)}</dd></div><div><dt>{m.terms.matchScore}</dt><dd>{match.score}</dd></div></dl>
+        <div className="term-actions">
+          <button type="button" className={chip(`${i}-zh`, match.zh)} onClick={() => void copyText(`${i}-zh`, match.zh)}>{isCopied(`${i}-zh`, match.zh) ? m.terms.copied : m.terms.copyZh}</button>
+          <button type="button" className={chip(`${i}-en`, match.en)} onClick={() => void copyText(`${i}-en`, match.en)}>{isCopied(`${i}-en`, match.en) ? m.terms.copied : m.terms.copyEn}</button>
+          <button type="button" className={chip(`${i}-pair`, pair)} onClick={() => void copyText(`${i}-pair`, pair)}>{isCopied(`${i}-pair`, pair) ? m.terms.copied : m.terms.copyPair}</button>
+          {quick && <button type="button" className="chip-button" onClick={() => onInsert(match.zh)}>{m.terms.useInTranslation}</button>}
+        </div>
+      </article>;
+    })}
     <RequestId value={data.request_id} />
   </div>;
 }
@@ -438,15 +506,8 @@ function TermsView({ state, quick, onUseQuery, onInsert }: { state: State; quick
 function LocalizedTermsView({ state }: { state: LocalizedTermLookupState }) {
   const { lang } = useUiLanguage();
   const m = msg(lang);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-
-  async function copyText(key: string, text: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedKey(key);
-      setTimeout(() => setCopiedKey(current => current === key ? null : current), 2000);
-    } catch { /* clipboard unavailable: the text stays selectable */ }
-  }
+  const activeScope = state.kind === 'success' ? state : null;
+  const { copyText, isCopied, copyFailed } = useCopyFeedback(activeScope);
 
   if (state.kind === 'idle') return <p className="lookup-empty">{m.terms.localizedEmptyBody}</p>;
   if (state.kind === 'loading' && !state.previous) return <p className="lookup-empty" role="status">{m.terms.loading}</p>;
@@ -456,9 +517,10 @@ function LocalizedTermsView({ state }: { state: LocalizedTermLookupState }) {
   if (!data.matches.length) {
     return <div className={`lookup-empty${stale ? ' terms-results-stale' : ''}`} data-stale={stale ? 'true' : undefined}><p>{m.terms.localizedNoneFound}</p></div>;
   }
-  const chip = (key: string) => `chip-button ${copiedKey === key ? 'chip-copied' : ''}`;
+  const chip = (key: string, text: string) => `chip-button ${isCopied(key, text) ? 'chip-copied' : ''}`;
   return <div className={`terms-results localized-terms-results${stale ? ' terms-results-stale' : ''}`} data-stale={stale ? 'true' : undefined} data-testid="localized-terms-results" aria-live="polite">
     <p className="result-summary">{fill(m.terms.matchesFound, { n: data.matches.length })}</p>
+    {copyFailed && <p className="lookup-copy-notice" role="status" data-testid="copy-failed-notice">{m.terms.copyFailed}</p>}
     {data.matches.map((match, i) => {
       const { ja, ko } = match;
       return <article className="term-result localized-term-result" key={i} data-testid="localized-term-result">
@@ -479,13 +541,13 @@ function LocalizedTermsView({ state }: { state: LocalizedTermLookupState }) {
         })}
       </dl>
       <div className="term-actions">
-        <button type="button" className={chip(`${i}-zh`)} onClick={() => void copyText(`${i}-zh`, match.zh)}>{copiedKey === `${i}-zh` ? m.terms.copied : m.terms.copyZh}</button>
-        <button type="button" className={chip(`${i}-en`)} onClick={() => void copyText(`${i}-en`, match.en)}>{copiedKey === `${i}-en` ? m.terms.copied : m.terms.copyEn}</button>
+        <button type="button" className={chip(`${i}-zh`, match.zh)} onClick={() => void copyText(`${i}-zh`, match.zh)}>{isCopied(`${i}-zh`, match.zh) ? m.terms.copied : m.terms.copyZh}</button>
+        <button type="button" className={chip(`${i}-en`, match.en)} onClick={() => void copyText(`${i}-en`, match.en)}>{isCopied(`${i}-en`, match.en) ? m.terms.copied : m.terms.copyEn}</button>
         {ja !== null && (
-          <button type="button" className={chip(`${i}-ja`)} onClick={() => void copyText(`${i}-ja`, ja)}>{copiedKey === `${i}-ja` ? m.terms.copied : m.terms.copyJa}</button>
+          <button type="button" className={chip(`${i}-ja`, ja)} onClick={() => void copyText(`${i}-ja`, ja)}>{isCopied(`${i}-ja`, ja) ? m.terms.copied : m.terms.copyJa}</button>
         )}
         {ko !== null && (
-          <button type="button" className={chip(`${i}-ko`)} onClick={() => void copyText(`${i}-ko`, ko)}>{copiedKey === `${i}-ko` ? m.terms.copied : m.terms.copyKo}</button>
+          <button type="button" className={chip(`${i}-ko`, ko)} onClick={() => void copyText(`${i}-ko`, ko)}>{isCopied(`${i}-ko`, ko) ? m.terms.copied : m.terms.copyKo}</button>
         )}
       </div>
     </article>;

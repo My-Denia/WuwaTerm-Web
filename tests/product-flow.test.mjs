@@ -8,9 +8,9 @@ import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { fixtureEnvironment } from './helpers/pool-fixture.mjs';
+import { runtimeWorkerModules } from './helpers/runtime-worker-modules.mjs';
 
-const MODULES = ['tests/helpers/runtime-worker.mjs', 'tests/helpers/synthetic-upstream.mjs', 'lib/wuwaterm-proxy.js', 'lib/shared-pool.js', 'lib/manuscript.js', 'lib/review-report.js', 'lib/semantic-review.js', 'lib/structure-check.js', 'lib/targeted-review.js', 'lib/knowledge-query.js']
-  .map(path => ({ type: 'ESModule', path: fileURLToPath(new URL('../' + path, import.meta.url)) }));
+const MODULES = runtimeWorkerModules();
 
 async function boot() {
   const bindings = fixtureEnvironment(null);
