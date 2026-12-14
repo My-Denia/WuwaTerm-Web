@@ -455,6 +455,7 @@ export function useTmWorkspace(options: {
         tmEntriesRef.current = outcome.entries;
         setTmEntries(outcome.entries);
         recordConfirmedTmBaseline(direction, segment.sourceText, segment.targetText, startEpoch);
+        doc.recordConfirmedTargetProtection(segment.index, segment.sourceText);
         handleConfirmedSegment({
           segmentIndex: segment.index,
           sourceText: segment.sourceText,
@@ -475,6 +476,7 @@ export function useTmWorkspace(options: {
     tmEntriesRef.current = outcome.entries;
     setTmEntries(outcome.entries);
     recordConfirmedTmBaseline(direction, segment.sourceText, segment.targetText, startEpoch);
+    doc.recordConfirmedTargetProtection(segment.index, segment.sourceText);
     handleConfirmedSegment({
       segmentIndex: segment.index,
       sourceText: segment.sourceText,
@@ -542,6 +544,7 @@ export function useTmWorkspace(options: {
       const seg = byIndex.get(idx);
       if (seg) {
         recordConfirmedTmBaseline(direction, seg.sourceText, seg.targetText, startEpoch);
+        doc.recordConfirmedTargetProtection(seg.index, seg.sourceText);
       }
     }
 

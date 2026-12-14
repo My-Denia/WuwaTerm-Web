@@ -32,6 +32,13 @@ expectation: the pinned consumer reads, writes and rejects the same files as the
 both directions. Rejection by older readers is asserted against the frozen Web 0.4.5
 reader and the v4 schema (`tests/manuscript-v5.test.mjs`).
 
+`contracts/manuscript-v6/` is the next container contract: it persists a structured
+localization skeleton and the paragraphs a person edited or confirmed, and still writes a
+lower format when neither is present. It is authored here with its shared fixtures;
+the Windows client starts consuming it at the commit recorded in
+`contracts/windows-ref.txt` when it follows, so the parity statements above cover v1 to
+v5 only.
+
 The structure-check and ambiguous-mention contracts also run against the live Core: a
 review sent with `ambiguous-mention-v1` returns the unsettled name last and unjudged, an
 `official_pair` resolution of it is judged by Core and a `not_a_term` one keeps its

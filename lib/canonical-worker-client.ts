@@ -6,7 +6,7 @@
 // async Worker error, preserving exact canonical results for in-flight requests.
 // Zero React imports.
 import { canonicalOf } from './workbench-store.ts';
-import type { Choice, Draft, SemanticState, SessionBasis, Snapshot } from './workbench-model.ts';
+import type { Choice, Draft, FormatEnvelopeV6, ParagraphProtectionEntry, SemanticState, SessionBasis, Snapshot } from './workbench-model.ts';
 
 export const WORKER_OFFLOAD_CHAR_THRESHOLD = 4000;
 
@@ -16,6 +16,9 @@ export type CanonicalInput = {
   reports: Snapshot[];
   semantic: SemanticState;
   basis: SessionBasis;
+  /** The v6 skeleton and protection, when the document holds them. */
+  formatEnvelope?: FormatEnvelopeV6 | null;
+  paragraphProtection?: readonly ParagraphProtectionEntry[];
 };
 
 export type CanonicalComputer = {
@@ -52,7 +55,10 @@ export function shouldOffloadCanonicalToWorker(
 }
 
 function runSync(input: CanonicalInput): string | null {
-  return canonicalOf(input.draft, input.choices, input.reports, input.semantic, input.basis);
+  return canonicalOf(input.draft, input.choices, input.reports, input.semantic, input.basis, {
+    formatEnvelope: input.formatEnvelope ?? null,
+    paragraphProtection: input.paragraphProtection ?? [],
+  });
 }
 
 export function createCanonicalComputer(options: CanonicalComputerOptions = {}): CanonicalComputer {
@@ -132,6 +138,8 @@ export function createCanonicalComputer(options: CanonicalComputerOptions = {}):
             reports: input.reports,
             semantic: input.semantic,
             basis: input.basis,
+            formatEnvelope: input.formatEnvelope ?? null,
+            paragraphProtection: input.paragraphProtection ?? [],
           });
         } catch {
           pending.delete(id);

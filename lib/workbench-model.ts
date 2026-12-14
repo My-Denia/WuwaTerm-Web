@@ -1,6 +1,8 @@
 import type { StructuredFormatEnvelope } from './structured-formats.ts';
 import type {
   ChoiceKind,
+  ContractFormatEnvelopeV6,
+  ContractParagraphProtectionEntryV6,
   Direction,
   ReasonValueV5,
   RecordStatus,
@@ -54,6 +56,10 @@ export type Region = { start: ScalarOffset; end: ScalarOffset };
 export type PairRegion = { start: ScalarOffset; end: ScalarOffset; core_start: ScalarOffset; core_end: ScalarOffset };
 export type Pair = { index: SegmentIndex; status: PairStatus; hard_cut: boolean; source: PairRegion; target: PairRegion };
 export type Draft = { source: string; target: string; direction: Direction; alignments: Alignment[] | null };
+/** The persisted structured skeleton (contracts/manuscript-v6/SPEC.md): raw text, columns and content digests. */
+export type FormatEnvelopeV6 = ContractFormatEnvelopeV6;
+/** One target paragraph that automatic propagation must never overwrite. */
+export type ParagraphProtectionEntry = ContractParagraphProtectionEntryV6;
 export type Candidate = { candidate_id: string; zh: string; en: string; category: string; sources: { source_file: string; source_id: string }[] };
 export type Finding = { id: string; rule_id: string; verdict: Verdict; source_span: Span; target_span: Span | null; candidates: Candidate[]; candidates_truncated: boolean; reason?: ReasonValue };
 export type Report = {
@@ -74,7 +80,7 @@ export type Choice = {
 };
 export type Resolution = { mention_id: string; choice: ChoiceKind; candidate_id?: string };
 export type Snapshot = Draft & { report: Report; trusted: boolean; resolutions: Resolution[] | null };
-export type Undo = { draft: Draft; choices: Choice[]; imported: Choice[]; reports?: Snapshot[]; semantic: SemanticState; serial?: number; replacedDocument?: boolean; structuredFormat?: StructuredFormatEnvelope | null; untouchedMachineTargetSegments?: number[] };
+export type Undo = { draft: Draft; choices: Choice[]; imported: Choice[]; reports?: Snapshot[]; semantic: SemanticState; serial?: number; replacedDocument?: boolean; structuredFormat?: StructuredFormatEnvelope | null; formatEnvelope?: FormatEnvelopeV6 | null; paragraphProtection?: ParagraphProtectionEntry[]; untouchedMachineTargetSegments?: number[] };
 export type AutoPropagateFeedback = {
   undoSerial: number | null;
   sourceSegmentIndex: number;
@@ -200,9 +206,14 @@ export type PendingWorkfile = {
   reports: Snapshot[];
   semantic: SemanticState;
   importedBody: string | null;
+  structuredFormat: StructuredFormatEnvelope | null;
+  formatEnvelope: FormatEnvelopeV6 | null;
+  paragraphProtection: ParagraphProtectionEntry[];
+  notice: string | null;
 };
 export type PendingStructuredImport = {
   envelope: StructuredFormatEnvelope;
+  formatEnvelope: FormatEnvelopeV6 | null;
   source: string;
   target: string;
   alignments: Alignment[] | null;
