@@ -410,6 +410,22 @@ footer div { display:flex; gap:20px; }
 .term-lookup .term-pair strong { font-size:16px; }
 .term-lookup .term-pair span { font-size:15px; }
 .term-lookup .term-result dl { gap:14px; flex-wrap:wrap; }
+.lookup-mode-switch { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:3px; padding:3px; margin-bottom:8px; border:1px solid var(--line); border-radius:9px; background:var(--raised); }
+.lookup-mode-switch button { min-height:36px; padding:5px 8px; border:0; border-radius:7px; background:transparent; color:var(--muted); font-size:12px; font-weight:600; min-width:0; overflow-wrap:anywhere; }
+.lookup-mode-switch button[aria-pressed="true"] { background:var(--surface); color:var(--text); box-shadow:0 0 0 1px var(--line-strong); }
+.lookup-mode-switch button:hover:not(:disabled):not([aria-pressed="true"]) { color:var(--text); }
+.lookup-lang-switch { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px; }
+.lookup-lang-switch button { flex:1 1 auto; min-height:36px; padding:5px 8px; border:1px solid var(--field-line); border-radius:8px; background:var(--raised); color:var(--muted); font-size:11px; font-weight:600; white-space:nowrap; transition:border-color .15s, color .15s, background-color .15s; }
+.lookup-lang-switch button[aria-pressed="true"] { border-color:var(--accent); background:var(--ok-bg); color:var(--accent); }
+.lookup-lang-switch button:hover:not(:disabled):not([aria-pressed="true"]) { border-color:var(--accent); color:var(--text); background:var(--raised-hover); }
+.localized-term-meta { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-bottom:4px; }
+.localized-term-category { font-size:11px; color:var(--muted); overflow-wrap:anywhere; }
+.term-lookup .term-result dl.localized-term-rows { display:grid; gap:6px; margin:8px 0 0; }
+.localized-term-row { display:grid; grid-template-columns:4.5em minmax(0,1fr); gap:8px; align-items:baseline; min-width:0; }
+.term-lookup .term-result dl.localized-term-rows dt { margin:0; font-size:11px; color:var(--muted); white-space:nowrap; }
+.term-lookup .term-result dl.localized-term-rows dd { margin:0; font-size:14px; line-height:1.45; color:var(--text); overflow-wrap:anywhere; min-width:0; }
+.term-lookup .term-result dl.localized-term-rows .localized-term-row[data-active="true"] dd { font-weight:700; color:var(--accent); }
+.term-lookup .term-result dl.localized-term-rows dd.localized-term-missing { color:var(--muted); font-weight:400; }
 
 .workspace-side { display:grid; gap:12px; min-width:0; align-content:start; }
 .my-terms,.my-memory,.concordance-panel { min-width:0; padding:16px; border:1px solid var(--line); border-radius:12px; background:var(--surface); }
@@ -700,6 +716,7 @@ footer div { display:flex; gap:20px; }
   footer div a { display:inline-flex; align-items:center; min-height:40px; }
   .runtime-status .text-button,.status-details,.editor-pane .text-button,.toolbar-toggle { min-height:40px; }
   .lookup-heading .text-button { min-width:40px; min-height:40px; }
+  .lookup-mode-switch button,.lookup-lang-switch button { min-height:40px; }
   .editor-pane .label-row select,.semantic-filters select,.structured-column-field select { min-height:40px; }
   .inline-check { min-height:40px; }
   details > summary { line-height:24px; padding-block:8px; }

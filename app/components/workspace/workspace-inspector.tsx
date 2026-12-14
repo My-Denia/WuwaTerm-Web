@@ -32,6 +32,7 @@ import { SegmentFilterBar } from './segment-filter-bar';
 export type SharedToolsProps = {
   source: string;
   effectiveTermbaseDirection: TermbaseDirection;
+  localizedTermsOn: boolean;
   lookupPersisted: QuickTermLookupPersisted;
   onLookupPersistedChange: Dispatch<SetStateAction<QuickTermLookupPersisted>>;
   lookupRequestManager: QuickTermLookupRequestManager;
@@ -104,6 +105,7 @@ function LookupPanel({ quick, embedded, tools }: { quick: boolean; embedded?: bo
   return <QuickTermLookup
     quick={quick}
     embedded={embedded}
+    localizedTermsOn={tools.localizedTermsOn}
     persisted={tools.lookupPersisted}
     onPersistedChange={tools.onLookupPersistedChange}
     requestManager={tools.lookupRequestManager}
