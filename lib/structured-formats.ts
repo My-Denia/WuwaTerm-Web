@@ -246,7 +246,7 @@ function sanitizeProofsheetNoteText(raw: string): string {
   return raw
     .replace(DISALLOWED_NOTE_CONTROL_RE, '')
     .replace(LONE_SURROGATE_RE, '')
-    .replace(/\r\n?|\n/gu, ' ')
+    .replace(/\r\n?|[\n\t]/gu, ' ')
     .trim();
 }
 

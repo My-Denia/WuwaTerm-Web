@@ -6,13 +6,12 @@ import { fill, msg } from '../../../lib/messages';
 import type { PoolView } from '../../../lib/runtime-store';
 import { semanticMsg } from '../../../lib/semantic-messages';
 import type { structureSummary } from '../../../lib/structure-layer';
-import type { SrtQaPreset } from '../../../lib/structured-formats';
 import type { PromoteResult, TermbaseDirection, TermbaseEntry, TermbaseKind } from '../../../lib/termbase';
 import type { TmActiveSegment, TmSegmentAlignmentStatus } from '../../../lib/tm-segment';
 import type { TmLexicalTermReference } from '../../../lib/tm-term-promote';
 import type { TmDirection, TmEntry } from '../../../lib/translation-memory';
 import type { UiLanguage } from '../../../lib/ui-language';
-import type { WorkbenchController, WorkbenchSnapshot } from '../../../lib/workbench-controller';
+import { currentSubtitleQaView, type WorkbenchController, type WorkbenchSnapshot } from '../../../lib/workbench-controller';
 import type { Span } from '../../../lib/workbench-model';
 import type { SegmentRowSnapshotStamp, SegmentStatusRow } from '../../../lib/workbench-segment-filter';
 import {
@@ -224,8 +223,6 @@ type InspectorProps = {
   semanticOn: boolean;
   longDocLedgerOn: boolean;
   layer1Summary: ReturnType<typeof structureSummary>;
-  subtitleQaPreset: SrtQaPreset;
-  onSubtitleQaPresetChange: (preset: SrtQaPreset) => void;
   consistencyScan: ConsistencyScanResult;
   consistencyScanError?: boolean;
   layer2: { listed: number; pending: number; high: number; medium: number; low: number; covered: number };
@@ -269,8 +266,6 @@ export function WorkspaceInspector({
   semanticOn,
   longDocLedgerOn,
   layer1Summary,
-  subtitleQaPreset,
-  onSubtitleQaPresetChange,
   consistencyScan,
   consistencyScanError = false,
   layer2,
@@ -293,11 +288,9 @@ export function WorkspaceInspector({
   const m = msg(lang);
   const w = m.workspace;
   const sm = semanticMsg(lang);
-  const { choices, semantic, phase, structuredFormat, subtitleQa } = snapshot;
-  const isSrt = structuredFormat?.kind === 'srt';
-  const subtitleQaSameDoc = isSrt && subtitleQa.structuredFormat === structuredFormat && subtitleQa.documentEpoch === snapshot.documentEpoch;
-  const subtitleQaCount = subtitleQaSameDoc && subtitleQa.data ? subtitleQa.data.findings.length : 0;
-  const subtitleQaError = subtitleQaSameDoc && subtitleQa.phase === 'error';
+  const { choices, semantic, phase } = snapshot;
+  const subtitleQaView = currentSubtitleQaView(snapshot);
+  const isSrt = subtitleQaView.status !== 'hidden';
   const reviewActive = inspectorTab === 'review';
   const reasonText = (item: { reason: string; code?: string }) =>
     ((m.choiceReasons as Record<string, string>)[item.code ?? ''] ?? item.reason);
@@ -376,12 +369,14 @@ export function WorkspaceInspector({
         })}
       </div>}
       {(semanticOn || structureOn || consistencyScan.issues.length > 0 || isSrt) && <div className="issue-overview layer-overview" role="group" aria-label={sm.overviewAria}>
-        {isSrt && <button type="button" className="secondary-button" data-layer="subtitle-qa" onClick={() => scrollTo('#subtitle-qa-title')}>
-          {subtitleQaError
-            ? m.subtitleQa.overviewError
-            : subtitleQaCount > 0
-              ? fill(m.subtitleQa.overviewCount, { n: subtitleQaCount })
-              : m.subtitleQa.overviewOk}
+        {subtitleQaView.status !== 'hidden' && <button type="button" className="secondary-button" data-layer="subtitle-qa" data-status={subtitleQaView.status} onClick={() => scrollTo('#subtitle-qa-title')}>
+          {subtitleQaView.status === 'loading'
+            ? m.subtitleQa.overviewChecking
+            : subtitleQaView.status === 'error'
+              ? m.subtitleQa.overviewError
+              : subtitleQaView.data.findings.length > 0
+                ? fill(m.subtitleQa.overviewCount, { n: subtitleQaView.data.findings.length })
+                : m.subtitleQa.overviewOk}
         </button>}
         {structureOn && <button type="button" className="secondary-button" data-layer="1" onClick={() => scrollTo('#layer1-title')}>
           {layer1Summary.checked ? fill(sm.layers.ovL1, { n: layer1Summary.findings + layer1Summary.omitted }) : sm.layers.ovL1None}</button>}
@@ -396,10 +391,9 @@ export function WorkspaceInspector({
         <button type="button" className="secondary-button" data-layer="3" data-on={styleOn ? 'true' : 'false'} onClick={() => scrollTo('#layer3-title')}>{styleOn ? sm.layers.ovL3On : sm.layers.ovL3Off}</button>
       </div>}
       <SubtitleQaLayer
+        doc={doc}
         snapshot={snapshot}
         lang={lang}
-        preset={subtitleQaPreset}
-        onPresetChange={onSubtitleQaPresetChange}
         locate={onJumpTo}
         segmentStatusRows={segmentStatusRows}
       />

@@ -1041,6 +1041,7 @@ const zh = {
     title: '字幕质检',
     overviewOk: '字幕质检 通过',
     overviewCount: '字幕质检 {n}',
+    overviewChecking: '字幕质检 检查中',
     overviewError: '字幕质检 需核对',
     presetAria: '字幕质检预设',
     presets: {
@@ -1052,7 +1053,7 @@ const zh = {
     errorsOnly: '仅看错误',
     severityError: '错误',
     severityWarning: '提醒',
-    checking: '正在核对字幕时间轴与阅读速度…',
+    checking: '正在检查字幕…',
     passWithPeak: '全部通过 · 共 {total} 条字幕，峰值 CPS {peak}',
     passPartialWithPeak: '全部通过 · 共 {total} 条字幕（已译 {translated} 条），峰值 CPS {peak}',
     passNoPeak: '全部通过 · 共 {total} 条字幕',
@@ -2372,6 +2373,7 @@ const en: typeof zh = {
     title: 'Subtitle QA',
     overviewOk: 'Subtitle QA OK',
     overviewCount: 'Subtitle QA {n}',
+    overviewChecking: 'Subtitle QA…',
     overviewError: 'Subtitle QA check',
     presetAria: 'Subtitle QA preset',
     presets: {
@@ -2383,7 +2385,7 @@ const en: typeof zh = {
     errorsOnly: 'Errors only',
     severityError: 'Error',
     severityWarning: 'Warning',
-    checking: 'Checking subtitle timing and reading speed…',
+    checking: 'Checking subtitles…',
     passWithPeak: 'All passed · {total} cues, peak {peak} CPS',
     passPartialWithPeak: 'All passed · {total} cues ({translated} translated), peak {peak} CPS',
     passNoPeak: 'All passed · {total} cues',

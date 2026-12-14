@@ -40,7 +40,7 @@ import { fill, failureDetails, msg } from '../../lib/messages';
 import { semanticMsg } from '../../lib/semantic-messages';
 import type { PoolView } from '../../lib/runtime-store';
 import type { UiLanguage } from '../../lib/ui-language';
-import { isRunActive, type WorkbenchController, type WorkbenchSnapshot } from '../../lib/workbench-controller';
+import { currentSubtitleQaView, isRunActive, type WorkbenchController, type WorkbenchSnapshot } from '../../lib/workbench-controller';
 import type { PairView, Span } from '../../lib/workbench-model';
 import type { SegmentStatusRow } from '../../lib/workbench-segment-filter';
 
@@ -157,17 +157,15 @@ function formatSubtitleQaFindingMessage(finding: SrtQaFinding, lang: UiLanguage)
  * internal rule codes.
  */
 export function SubtitleQaLayer({
+  doc,
   snapshot,
   lang,
-  preset,
-  onPresetChange,
   locate,
   segmentStatusRows,
 }: {
+  doc: WorkbenchController;
   snapshot: WorkbenchSnapshot;
   lang: UiLanguage;
-  preset: SrtQaPreset;
-  onPresetChange: (preset: SrtQaPreset) => void;
   locate: (side: 'source' | 'target', span: Span) => void;
   segmentStatusRows: readonly SegmentStatusRow[];
 }) {
@@ -176,19 +174,19 @@ export function SubtitleQaLayer({
     enabled: false,
   });
 
-  if (snapshot.structuredFormat?.kind !== 'srt') return null;
+  const view = currentSubtitleQaView(snapshot);
+  if (view.status === 'hidden') return null;
 
+  const { preset } = view;
   const errorsOnly = errorsOnlyState.resetSignal === snapshot.resetSignal ? errorsOnlyState.enabled : false;
   const setErrorsOnly = (enabled: boolean) => setErrorsOnlyState({ resetSignal: snapshot.resetSignal, enabled });
 
   const m = msg(lang);
   const sq = m.subtitleQa;
-  const qa = snapshot.subtitleQa;
-  const sameDoc = qa.structuredFormat === snapshot.structuredFormat && qa.documentEpoch === snapshot.documentEpoch;
-  const data = sameDoc ? qa.data : null;
-  const errorCode = sameDoc && qa.phase === 'error' ? qa.errorCode : null;
-  const isError = errorCode !== null;
-  const loading = !data && !isError;
+  const data = view.status === 'ready' ? view.data : null;
+  const errorCode = view.status === 'error' ? view.errorCode : null;
+  const isError = view.status === 'error';
+  const loading = view.status === 'loading';
 
   const peakCps = data ? peakCpsOf(data.cue_metrics) : null;
   const peakText = peakCps !== null ? peakCps.toFixed(1) : null;
@@ -199,7 +197,7 @@ export function SubtitleQaLayer({
   const shownFindings = visibleFindings.slice(0, SUBTITLE_QA_SHOWN);
 
   const jumpToSlot = (slotStart: number | null) => {
-    if (slotStart === null) return;
+    if (slotStart === null || view.status !== 'ready') return;
     const row = segmentStatusRows[slotStart];
     if (row) {
       if (row.targetSpan && row.targetText.trim().length > 0) {
@@ -254,7 +252,7 @@ export function SubtitleQaLayer({
     className="layer-panel layer-subtitle-qa"
     aria-labelledby="subtitle-qa-title"
     data-layer="subtitle-qa"
-    data-phase={qa.phase}
+    data-phase={view.status}
     data-preset={preset}
     data-testid="subtitle-qa-panel"
   >
@@ -266,7 +264,7 @@ export function SubtitleQaLayer({
           aria-label={sq.presetAria}
           data-testid="subtitle-qa-preset"
           value={preset}
-          onChange={e => onPresetChange(e.target.value as SrtQaPreset)}
+          onChange={e => doc.setSubtitleQaPreset(e.target.value as SrtQaPreset)}
         >
           {SRT_QA_PRESETS.map(key => (
             <option key={key} value={key}>{sq.presets[key]}</option>
@@ -286,7 +284,7 @@ export function SubtitleQaLayer({
       </div>
     </div>
 
-    {loading && <p className="track-note" role="status">{sq.checking}</p>}
+    {loading && <p className="track-note" role="status" data-testid="subtitle-qa-loading">{sq.checking}</p>}
     {isError && <p className="review-stale" role="alert" data-testid="subtitle-qa-error">{errorText}</p>}
 
     {data && totalFindings === 0 && (

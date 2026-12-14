@@ -18,7 +18,7 @@ import { emptyTargetedReview, isLong, sessionReviewFeatures, type RepairPreviewR
 import { initialRun } from './semantic-run.js';
 import { emptySemantic, mapSemanticEdit, reconcileState, semanticSegmentViews } from './semantic-state.js';
 import { emptyStructure } from './structure-layer.ts';
-import { releaseStructuredDocument, type SrtQaData } from './structured-formats.ts';
+import { releaseStructuredDocument, type SrtQaData, type SrtQaPreset } from './structured-formats.ts';
 import { createStructureKernelClient, type LocalStructureChecker } from './structure-worker-client.ts';
 import type { TermbaseEntry } from './termbase.ts';
 import type { TmServiceBasis } from './tm-live-provenance.ts';
@@ -108,8 +108,10 @@ import {
   appendInvalidations,
   canonicalOf,
   cleanSnapshot,
+  currentSubtitleQaView,
   defaultClock,
   defaultUid,
+  effectiveSubtitleQaPreset,
   emptySubtitleQa,
   historyEntryMatchesLive,
   isRunActive,
@@ -118,6 +120,7 @@ import {
   snapshotMatchesDocument,
   workPresent,
   type CommitInput,
+  type CurrentSubtitleQaView,
   type QuickTranslation,
   type SubtitleQaState,
   type TranslationBaseline,
@@ -169,6 +172,8 @@ export {
   TYPING_COALESCE_MS,
   canonicalOf,
   cleanSnapshot,
+  currentSubtitleQaView,
+  effectiveSubtitleQaPreset,
   historyEntryMatchesLive,
   isRunActive,
   liveSegmentMatchesView,
@@ -178,6 +183,7 @@ export {
 };
 export type {
   AutoPropagateResult,
+  CurrentSubtitleQaView,
   EntityProfile,
   EntityProfileValidationErrorCode,
   ExportProofsheetControllerOptions,
@@ -252,6 +258,7 @@ export class WorkbenchController {
       structureWorker: null,
       subtitleQaAbort: null,
       subtitleQaSeq: 0,
+      proofsheetExportAbort: null,
       proofsheetExportSeq: 0,
       targetedAbort: null,
       tmPrepareAbort: null,
@@ -313,6 +320,7 @@ export class WorkbenchController {
       segmentPromptReferences: {},
       structuredFormat: null,
       subtitleQa: emptySubtitleQa(),
+      subtitleQaPresetChoice: null,
       formatEnvelope: null,
       paragraphProtection: [],
       untouchedMachineTargetSegments: [],
@@ -411,6 +419,8 @@ export class WorkbenchController {
     this.rt.subtitleQaAbort?.abort();
     this.rt.subtitleQaAbort = null;
     this.rt.subtitleQaSeq += 1;
+    this.rt.proofsheetExportAbort?.abort();
+    this.rt.proofsheetExportAbort = null;
     this.rt.proofsheetExportSeq += 1;
     this.rt.targetedAbort?.abort();
     this.rt.targetedAbort = null;
@@ -511,6 +521,7 @@ export class WorkbenchController {
       alignmentInvalidations: [],
       structuredFormat: null,
       subtitleQa: emptySubtitleQa(),
+      subtitleQaPresetChoice: null,
       formatEnvelope: null,
       paragraphProtection: [],
       entityProfiles: [],
@@ -547,6 +558,8 @@ export class WorkbenchController {
     this.rt.subtitleQaAbort?.abort();
     this.rt.subtitleQaAbort = null;
     this.rt.subtitleQaSeq += 1;
+    this.rt.proofsheetExportAbort?.abort();
+    this.rt.proofsheetExportAbort = null;
     this.rt.proofsheetExportSeq += 1;
     // The document the cached kernel handle belonged to is gone (or was
     // replaced); free its slot instead of leaving it to the next acquire.
@@ -767,6 +780,20 @@ export class WorkbenchController {
   dismissAutoPropagateFeedback(): void { this.setState({ lastAutoPropagate: null }); }
   setRetrievalMode(mode: TranslationRetrievalMode): void { this.setState({ retrievalMode: mode }); }
   setIncludePromptReferences(include: boolean): void { this.setState({ includePromptReferences: include }); }
+  setSubtitleQaPreset(preset: SrtQaPreset): void {
+    const prevEffective = effectiveSubtitleQaPreset(this.state);
+    if (this.state.subtitleQaPresetChoice === preset && prevEffective === preset) return;
+    this.rt.proofsheetExportAbort?.abort();
+    this.rt.proofsheetExportAbort = null;
+    this.rt.proofsheetExportSeq += 1;
+    this.rt.subtitleQaAbort?.abort();
+    this.rt.subtitleQaAbort = null;
+    this.rt.subtitleQaSeq += 1;
+    this.setState({
+      subtitleQaPresetChoice: preset,
+      ...(this.state.subtitleQa.preset !== preset ? { subtitleQa: emptySubtitleQa() } : {}),
+    });
+  }
 
   upsertEntityProfile(
     input: { name: string; rendering?: string; pronoun?: string; address?: string },
