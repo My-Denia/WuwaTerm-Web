@@ -25,18 +25,22 @@ import { confirmTranslationMemoryEntry } from '../lib/translation-memory.ts';
 import {
   CONSISTENCY_LQA_VERSION,
   DOCUMENT_ANCHOR_EXTRACT_VERSION,
+  PROOFSHEET_EXPORT_VERSION,
   STRUCTURED_FORMATS_VERSION,
+  SUBTITLE_QA_VERSION,
   loadKernel,
 } from '../lib/wasm/index.mjs';
 import {
   acquireFormatsDocument,
   createKernelSessions,
   exportFormatsFromSession,
+  exportProofsheetFromSession,
   formatsDocumentKey,
   planLqaSession,
   reconfigureFormatsSession,
   releaseFormatsSession,
   scanLqaSession,
+  srtQaFormatsFromSession,
 } from '../lib/kernel-sessions.ts';
 import { createWorkbenchController } from '../lib/workbench-controller.ts';
 
@@ -102,7 +106,7 @@ test('WASM manifest, committed binary, wrapper files, and pinned client metadata
   assert.equal(byName.get('wuwaterm_text_kernel_wasm.wasm').sha256, STRUCTURE_KERNEL_WASM_SHA256);
 });
 
-test('real WASM kernel 0.3.0 advertises all capabilities and runs structure-check, structured-formats, rfc4180, consistency-lqa, and anchor-extract', async () => {
+test('real WASM kernel 0.4.0 advertises all capabilities and runs structure-check, structured-formats, subtitle-qa, proofsheet-export, rfc4180, consistency-lqa, and anchor-extract', async () => {
   const kernel = await loadLocalTestKernel();
   const ver = kernel.version();
   assert.equal(ver.version, STRUCTURE_KERNEL_VERSION);
@@ -110,6 +114,8 @@ test('real WASM kernel 0.3.0 advertises all capabilities and runs structure-chec
   assert.equal(ver.structured_formats_version, STRUCTURED_FORMATS_VERSION);
   assert.equal(ver.consistency_lqa_version, CONSISTENCY_LQA_VERSION);
   assert.equal(ver.document_anchor_extract_version, DOCUMENT_ANCHOR_EXTRACT_VERSION);
+  assert.ok(ver.capabilities.includes(SUBTITLE_QA_VERSION));
+  assert.ok(ver.capabilities.includes(PROOFSHEET_EXPORT_VERSION));
   for (const cap of TEXT_KERNEL_REQUIRED_CAPABILITIES) {
     assert.ok(ver.capabilities.includes(cap), `missing capability ${cap}`);
   }
@@ -598,9 +604,21 @@ test('kernel session cache keeps one LQA and one formats handle, frees on switch
       kernel.formatsExport({ ...request, target: `T${i}` }),
       `export ${i} must equal the stateless export`,
     );
+    assert.deepEqual(
+      srtQaFormatsFromSession(sessions, kernel, key, { target: `T${i}`, preset: 'latin_standard' }),
+      kernel.formatsSrtQa({ ...request, target: `T${i}`, preset: 'latin_standard' }),
+      `srtQa ${i} must equal the stateless QA`,
+    );
+    assert.deepEqual(
+      exportProofsheetFromSession(sessions, kernel, key, { target: `T${i}`, qa_config: { preset: 'latin_standard' } }),
+      kernel.formatsExportProofsheet({ ...request, target: `T${i}`, qa_config: { preset: 'latin_standard' } }),
+      `proofsheet ${i} must equal the stateless proofsheet`,
+    );
   }
   // A stale document key must miss, never export another document's content.
   assert.equal(exportFormatsFromSession(sessions, kernel, 'srt|stale|0|', { target: 'x' }), null);
+  assert.equal(srtQaFormatsFromSession(sessions, kernel, 'srt|stale|0|', { target: 'x', preset: 'latin_standard' }), null);
+  assert.equal(exportProofsheetFromSession(sessions, kernel, 'srt|stale|0|', { target: 'x' }), null);
   assert.equal(reconfigureFormatsSession(sessions, kernel, 'srt|stale|0|', { source: 0 }), null);
 
   // CSV column switch through the handle, then export with the updated key.
@@ -704,6 +722,40 @@ test('structure kernel worker reuses one LQA session and one formats document ac
 
     const staleExport = await send({ op: 'formats_export_handle', documentKey: 'srt|stale|0|', request: { target: 'x' } });
     assert.deepEqual(staleExport, { id: staleExport.id, ok: false, reason: 'handle_miss', message: 'formats document handle is not cached' });
+
+    const qaReply = await send({
+      op: 'formats_srt_qa_handle',
+      documentKey,
+      request: { target: 'Jinhsi\n\nEcho', preset: 'latin_standard' },
+    });
+    assert.equal(qaReply.ok, true);
+    assert.equal(qaReply.result.ok, true);
+    assert.equal(qaReply.result.data.qa_version, SUBTITLE_QA_VERSION);
+    assert.equal(qaReply.result.data.findings.length, 0);
+
+    const staleQa = await send({
+      op: 'formats_srt_qa_handle',
+      documentKey: 'srt|stale|0|',
+      request: { target: 'Jinhsi\n\nEcho', preset: 'latin_standard' },
+    });
+    assert.deepEqual(staleQa, { id: staleQa.id, ok: false, reason: 'handle_miss', message: 'formats document handle is not cached' });
+
+    const proofsheetReply = await send({
+      op: 'formats_export_proofsheet_handle',
+      documentKey,
+      request: { target: 'Jinhsi\n\nEcho', header_locale: 'zh', qa_config: { preset: 'latin_standard' } },
+    });
+    assert.equal(proofsheetReply.ok, true);
+    assert.equal(proofsheetReply.result.ok, true);
+    assert.equal(proofsheetReply.result.data.proofsheet_version, PROOFSHEET_EXPORT_VERSION);
+    assert.equal(proofsheetReply.result.data.filename, 'ep01-proofsheet.csv');
+
+    const staleProofsheet = await send({
+      op: 'formats_export_proofsheet_handle',
+      documentKey: 'srt|stale|0|',
+      request: { target: 'Jinhsi\n\nEcho' },
+    });
+    assert.deepEqual(staleProofsheet, { id: staleProofsheet.id, ok: false, reason: 'handle_miss', message: 'formats document handle is not cached' });
 
     // Twenty document switches must not exhaust the 16-entry kernel table.
     let lastKey = documentKey;

@@ -29,12 +29,20 @@ import { CAPABILITY_SEMANTIC_REVIEW } from '../../lib/semantic-review.js';
 import { semanticSegmentViews } from '../../lib/semantic-state.js';
 import { CAPABILITY_STRUCTURE_CHECK } from '../../lib/structure-check.js';
 import { structurePlan, structureSummary, structureViews, type StructureView } from '../../lib/structure-layer';
+import {
+  SRT_QA_PRESETS,
+  type SrtCueMetric,
+  type SrtQaFinding,
+  type SrtQaPreset,
+} from '../../lib/structured-formats';
+import { segmentParagraphs } from '../../lib/tm-segment';
 import { fill, failureDetails, msg } from '../../lib/messages';
 import { semanticMsg } from '../../lib/semantic-messages';
 import type { PoolView } from '../../lib/runtime-store';
 import type { UiLanguage } from '../../lib/ui-language';
-import { isRunActive, type WorkbenchController, type WorkbenchSnapshot } from '../../lib/workbench-controller';
+import { currentSubtitleQaView, isRunActive, type WorkbenchController, type WorkbenchSnapshot } from '../../lib/workbench-controller';
 import type { PairView, Span } from '../../lib/workbench-model';
+import type { SegmentStatusRow } from '../../lib/workbench-segment-filter';
 
 /** Segments with findings listed at most; the rest are counted. */
 const SEGMENTS_SHOWN = 60;
@@ -61,6 +69,290 @@ function Context({ text, span }: { text: string; span: Span }) {
   const compact = highlightSegments(text, span) ? compactScalarContext(text, span) : null;
   if (!compact) return <span className="review-excerpt">{span.text}</span>;
   return <span className="review-excerpt">{compact.clippedBefore ? '…' : null}{compact.before}<mark>{compact.hit}</mark>{compact.after}{compact.clippedAfter ? '…' : null}</span>;
+}
+
+const SUBTITLE_QA_SHOWN = 80;
+
+function formatSrtTimecode(ms: number): string {
+  const safe = Math.max(0, Math.round(ms));
+  const hours = Math.floor(safe / 3_600_000);
+  const minutes = Math.floor((safe % 3_600_000) / 60_000);
+  const seconds = Math.floor((safe % 60_000) / 1_000);
+  const millis = safe % 1_000;
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const pad3 = (n: number) => String(n).padStart(3, '0');
+  return `${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)},${pad3(millis)}`;
+}
+
+function peakCpsOf(metrics: readonly SrtCueMetric[]): number | null {
+  let peak: number | null = null;
+  for (const metric of metrics) {
+    if (metric.cps !== null && Number.isFinite(metric.cps)) {
+      peak = peak === null ? metric.cps : Math.max(peak, metric.cps);
+    }
+  }
+  return peak;
+}
+
+function formatNumberTrimmed(value: number, decimals = 1): string {
+  const fixed = value.toFixed(decimals);
+  return fixed.endsWith('.0') ? fixed.slice(0, -2) : fixed;
+}
+
+function formatSubtitleQaFindingMessage(finding: SrtQaFinding, lang: UiLanguage): string {
+  const sq = msg(lang).subtitleQa;
+  const m = sq.messages;
+  const obs = finding.observed ?? 0;
+  const thr = finding.threshold ?? 0;
+  switch (finding.code) {
+    case 'invalid_duration':
+      return m.invalid_duration;
+    case 'timing_overlap': {
+      const overlap = obs >= 1000
+        ? fill(sq.overlapSec, { n: (obs / 1000).toFixed(2) })
+        : fill(sq.overlapMs, { n: Math.round(obs) });
+      const prevMatch = finding.detail?.match(/^prev_cue:(\d+)$/u);
+      if (prevMatch) {
+        return fill(m.timing_overlap_prev, { prev: Number(prevMatch[1]) + 1, overlap });
+      }
+      return fill(m.timing_overlap, { overlap });
+    }
+    case 'duration_too_short':
+      return fill(m.duration_too_short, { obs: (obs / 1000).toFixed(2), thr: (thr / 1000).toFixed(2) });
+    case 'duration_too_long':
+      return fill(m.duration_too_long, { obs: (obs / 1000).toFixed(2), thr: (thr / 1000).toFixed(2) });
+    case 'cps_exceeded':
+      return fill(m.cps_exceeded, { obs: obs.toFixed(1), thr: formatNumberTrimmed(thr, 1) });
+    case 'line_too_long':
+      return fill(m.line_too_long, { obs: Math.round(obs), thr: Math.round(thr) });
+    case 'too_many_lines':
+      return fill(m.too_many_lines, { obs: Math.round(obs), thr: Math.round(thr) });
+    case 'blank_line_in_target':
+      return m.blank_line_in_target;
+    case 'empty_target':
+      return m.empty_target;
+    case 'tag_mismatch': {
+      const detail = finding.detail ?? '';
+      if (detail.startsWith('missing:')) return fill(m.tag_mismatch_missing, { token: detail.slice(8) });
+      if (detail.startsWith('unexpected:')) return fill(m.tag_mismatch_unexpected, { token: detail.slice(11) });
+      if (detail.startsWith('unbalanced:')) return fill(m.tag_mismatch_unbalanced, { token: detail.slice(11) });
+      return m.tag_mismatch;
+    }
+    case 'placeholder_mismatch': {
+      const detail = finding.detail ?? '';
+      if (detail.startsWith('missing:')) return fill(m.placeholder_mismatch_missing, { token: detail.slice(8) });
+      if (detail.startsWith('unexpected:')) return fill(m.placeholder_mismatch_unexpected, { token: detail.slice(11) });
+      if (detail.startsWith('unbalanced:')) return fill(m.placeholder_mismatch_unbalanced, { token: detail.slice(11) });
+      return m.placeholder_mismatch;
+    }
+    case 'untranslated_cue':
+      return m.untranslated_cue;
+  }
+}
+
+/**
+ * Deterministic SubRip QA (`subtitle-qa-v1`) panel. Renders only when an SRT
+ * document is open (`return null` otherwise). Conclusion-first layout with a
+ * single-line green pass summary when zero findings exist, never exposing
+ * internal rule codes.
+ */
+export function SubtitleQaLayer({
+  doc,
+  snapshot,
+  lang,
+  locate,
+  segmentStatusRows,
+}: {
+  doc: WorkbenchController;
+  snapshot: WorkbenchSnapshot;
+  lang: UiLanguage;
+  locate: (side: 'source' | 'target', span: Span) => void;
+  segmentStatusRows: readonly SegmentStatusRow[];
+}) {
+  const [errorsOnlyState, setErrorsOnlyState] = useState<{ resetSignal: number; enabled: boolean }>({
+    resetSignal: snapshot.resetSignal,
+    enabled: false,
+  });
+
+  const view = currentSubtitleQaView(snapshot);
+  if (view.status === 'hidden') return null;
+
+  const { preset } = view;
+  const errorsOnly = errorsOnlyState.resetSignal === snapshot.resetSignal ? errorsOnlyState.enabled : false;
+  const setErrorsOnly = (enabled: boolean) => setErrorsOnlyState({ resetSignal: snapshot.resetSignal, enabled });
+
+  const m = msg(lang);
+  const sq = m.subtitleQa;
+  const data = view.status === 'ready' ? view.data : null;
+  const errorCode = view.status === 'error' ? view.errorCode : null;
+  const isError = view.status === 'error';
+  const loading = view.status === 'loading';
+
+  const peakCps = data ? peakCpsOf(data.cue_metrics) : null;
+  const peakText = peakCps !== null ? peakCps.toFixed(1) : null;
+  const totalFindings = data?.findings.length ?? 0;
+  const visibleFindings = data
+    ? (errorsOnly ? data.findings.filter(f => f.severity === 'error') : data.findings)
+    : [];
+  const shownFindings = visibleFindings.slice(0, SUBTITLE_QA_SHOWN);
+
+  const jumpToSlot = (slotStart: number | null) => {
+    if (slotStart === null || view.status !== 'ready') return;
+    const row = segmentStatusRows[slotStart];
+    if (row) {
+      if (row.targetSpan && row.targetText.trim().length > 0) {
+        locate('target', row.targetSpan);
+      } else {
+        locate('source', row.sourceSpan);
+      }
+      return;
+    }
+    const targetSeg = segmentParagraphs(snapshot.draft.target)[slotStart];
+    if (targetSeg && targetSeg.text.trim().length > 0) {
+      locate('target', { start: targetSeg.coreStart, end: targetSeg.coreEnd, text: targetSeg.text });
+      return;
+    }
+    const sourceSeg = segmentParagraphs(snapshot.draft.source)[slotStart];
+    if (sourceSeg) {
+      locate('source', { start: sourceSeg.coreStart, end: sourceSeg.coreEnd, text: sourceSeg.text });
+    }
+  };
+
+  let conclusionText = '';
+  if (data) {
+    const { cue_count: total, translated_count: translated, error_count: errors, warning_count: warnings } = data.summary;
+    if (totalFindings === 0) {
+      if (translated === 0) {
+        conclusionText = fill(sq.passUntranslated, { total });
+      } else if (peakText !== null) {
+        conclusionText = translated < total
+          ? fill(sq.passPartialWithPeak, { total, translated, peak: peakText })
+          : fill(sq.passWithPeak, { total, peak: peakText });
+      } else {
+        conclusionText = fill(sq.passNoPeak, { total });
+      }
+    } else if (errors > 0 && warnings > 0) {
+      conclusionText = peakText !== null
+        ? fill(sq.summaryBoth, { errors, warnings, total, peak: peakText })
+        : fill(sq.summaryBothNoPeak, { errors, warnings, total });
+    } else if (errors > 0) {
+      conclusionText = fill(sq.summaryErrorsOnly, { errors, total });
+    } else {
+      conclusionText = peakText !== null
+        ? fill(sq.summaryWarningsOnly, { warnings, total, peak: peakText })
+        : fill(sq.summaryWarningsNoPeak, { warnings, total });
+    }
+  }
+
+  const errorText = errorCode
+    ? ((m.errors as Record<string, string>)[errorCode] ?? m.errors.structured_kernel_unavailable)
+    : '';
+
+  return <section
+    className="layer-panel layer-subtitle-qa"
+    aria-labelledby="subtitle-qa-title"
+    data-layer="subtitle-qa"
+    data-phase={view.status}
+    data-preset={preset}
+    data-testid="subtitle-qa-panel"
+  >
+    <div className="subtitle-qa-head">
+      <h3 id="subtitle-qa-title">{sq.title}</h3>
+      <div className="subtitle-qa-controls">
+        <select
+          className="subtitle-qa-preset-select"
+          aria-label={sq.presetAria}
+          data-testid="subtitle-qa-preset"
+          value={preset}
+          onChange={e => doc.setSubtitleQaPreset(e.target.value as SrtQaPreset)}
+        >
+          {SRT_QA_PRESETS.map(key => (
+            <option key={key} value={key}>{sq.presets[key]}</option>
+          ))}
+        </select>
+        {totalFindings > 0 && (
+          <label className="inline-check subtitle-qa-errors-only">
+            <input
+              type="checkbox"
+              data-testid="subtitle-qa-errors-only"
+              checked={errorsOnly}
+              onChange={e => setErrorsOnly(e.target.checked)}
+            />
+            <span>{sq.errorsOnly}</span>
+          </label>
+        )}
+      </div>
+    </div>
+
+    {loading && <p className="track-note" role="status" data-testid="subtitle-qa-loading">{sq.checking}</p>}
+    {isError && <p className="review-stale" role="alert" data-testid="subtitle-qa-error">{errorText}</p>}
+
+    {data && totalFindings === 0 && (
+      <p
+        className={data.summary.translated_count > 0 ? 'subtitle-qa-pass' : 'track-note'}
+        role="status"
+        aria-live="polite"
+        data-testid="subtitle-qa-pass"
+      >
+        {conclusionText}
+      </p>
+    )}
+
+    {data && totalFindings > 0 && <>
+      <p
+        className={data.summary.error_count > 0 ? 'subtitle-qa-summary subtitle-qa-summary-error' : 'subtitle-qa-summary'}
+        role="status"
+        aria-live="polite"
+        data-testid="subtitle-qa-summary"
+      >
+        {conclusionText}
+      </p>
+      {shownFindings.length === 0 ? (
+        <p className="track-note" role="status">{fill(sq.noErrorsHiddenWarnings, { warnings: data.summary.warning_count })}</p>
+      ) : (
+        <ul className="subtitle-qa-list" data-testid="subtitle-qa-findings">
+          {shownFindings.map((finding, idx) => {
+            const cueNumber = finding.cue_index + 1;
+            const timecode = `${formatSrtTimecode(finding.start_ms)}–${formatSrtTimecode(finding.end_ms)}`;
+            const conclusion = formatSubtitleQaFindingMessage(finding, lang);
+            const severityLabel = finding.severity === 'error' ? sq.severityError : sq.severityWarning;
+            const content = <>
+              <span className="subtitle-qa-item-meta">
+                <span className="subtitle-qa-badge" data-severity={finding.severity}>{severityLabel}</span>
+                <span className="subtitle-qa-cue">#{cueNumber}</span>
+                <span className="subtitle-qa-sep" aria-hidden="true">·</span>
+                <span className="subtitle-qa-time">{timecode}</span>
+              </span>
+              <span className="subtitle-qa-message">{conclusion}</span>
+            </>;
+            return <li key={`${finding.cue_index}-${idx}`} className="subtitle-qa-row" data-severity={finding.severity}>
+              {finding.slot_start !== null ? (
+                <button
+                  type="button"
+                  className="subtitle-qa-item"
+                  data-severity={finding.severity}
+                  data-cue-index={finding.cue_index}
+                  data-slot-start={finding.slot_start}
+                  aria-label={`${fill(sq.jumpAria, { cue: cueNumber })}: ${conclusion}`}
+                  onClick={() => jumpToSlot(finding.slot_start)}
+                >
+                  {content}
+                </button>
+              ) : (
+                <div className="subtitle-qa-item subtitle-qa-item-static" data-severity={finding.severity} data-cue-index={finding.cue_index}>
+                  {content}
+                  <span className="subtitle-qa-notext">{sq.noTextCue}</span>
+                </div>
+              )}
+            </li>;
+          })}
+        </ul>
+      )}
+      {visibleFindings.length > shownFindings.length && (
+        <p className="track-note">{fill(sq.moreFindings, { shown: shownFindings.length, total: visibleFindings.length })}</p>
+      )}
+    </>}
+  </section>;
 }
 
 export function StructureLayer({ doc, snapshot, lang, locate, active = true }: {

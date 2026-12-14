@@ -18,7 +18,7 @@ import { emptyTargetedReview, isLong, sessionReviewFeatures, type RepairPreviewR
 import { initialRun } from './semantic-run.js';
 import { emptySemantic, mapSemanticEdit, reconcileState, semanticSegmentViews } from './semantic-state.js';
 import { emptyStructure } from './structure-layer.ts';
-import { releaseStructuredDocument } from './structured-formats.ts';
+import { releaseStructuredDocument, type SrtQaData, type SrtQaPreset } from './structured-formats.ts';
 import { createStructureKernelClient, type LocalStructureChecker } from './structure-worker-client.ts';
 import type { TermbaseEntry } from './termbase.ts';
 import type { TmServiceBasis } from './tm-live-provenance.ts';
@@ -108,8 +108,11 @@ import {
   appendInvalidations,
   canonicalOf,
   cleanSnapshot,
+  currentSubtitleQaView,
   defaultClock,
   defaultUid,
+  effectiveSubtitleQaPreset,
+  emptySubtitleQa,
   historyEntryMatchesLive,
   isRunActive,
   liveSegmentMatchesView,
@@ -117,7 +120,9 @@ import {
   snapshotMatchesDocument,
   workPresent,
   type CommitInput,
+  type CurrentSubtitleQaView,
   type QuickTranslation,
+  type SubtitleQaState,
   type TranslationBaseline,
   type UndoEntry,
   type WorkbenchClock,
@@ -144,15 +149,19 @@ import {
 import { postWorkbench } from './workbench-transport.ts';
 import {
   exportMarkdown as ioExportMarkdown,
+  exportProofsheet as ioExportProofsheet,
   exportProseTxt as ioExportProseTxt,
   exportResult as ioExportResult,
   exportStructured as ioExportStructured,
   exportTxt as ioExportTxt,
   importFile as ioImportFile,
   resolveConflictingChoicesAndSave as ioResolveConflictsAndSave,
+  runSubtitleQa as ioRunSubtitleQa,
   saveCompatibleCopy as ioSaveCompatibleCopy,
   saveWorkfile as ioSaveWorkfile,
   shouldConfirmImport as ioShouldConfirmImport,
+  type ExportProofsheetControllerOptions,
+  type RunSubtitleQaOptions,
 } from './workbench-workfile-io.ts';
 
 export {
@@ -163,6 +172,8 @@ export {
   TYPING_COALESCE_MS,
   canonicalOf,
   cleanSnapshot,
+  currentSubtitleQaView,
+  effectiveSubtitleQaPreset,
   historyEntryMatchesLive,
   isRunActive,
   liveSegmentMatchesView,
@@ -172,14 +183,18 @@ export {
 };
 export type {
   AutoPropagateResult,
+  CurrentSubtitleQaView,
   EntityProfile,
   EntityProfileValidationErrorCode,
+  ExportProofsheetControllerOptions,
   PromptReferenceCall,
   PromptReferenceEntryKind,
   PromptReferenceItem,
   PromptReferenceRecord,
   PromptReferencesData,
   QuickTranslation,
+  RunSubtitleQaOptions,
+  SubtitleQaState,
   TranslationBaseline,
   TranslationRetrievalMode,
   WorkbenchClock,
@@ -241,6 +256,10 @@ export class WorkbenchController {
       capabilitiesPromise: null,
       structureAbort: null,
       structureWorker: null,
+      subtitleQaAbort: null,
+      subtitleQaSeq: 0,
+      proofsheetExportAbort: null,
+      proofsheetExportSeq: 0,
       targetedAbort: null,
       tmPrepareAbort: null,
       tmPrepareGeneration: 0,
@@ -300,6 +319,8 @@ export class WorkbenchController {
       documentPromptReference: null,
       segmentPromptReferences: {},
       structuredFormat: null,
+      subtitleQa: emptySubtitleQa(),
+      subtitleQaPresetChoice: null,
       formatEnvelope: null,
       paragraphProtection: [],
       untouchedMachineTargetSegments: [],
@@ -395,6 +416,12 @@ export class WorkbenchController {
     this.rt.structureAbort = null;
     this.rt.structureWorker?.dispose();
     this.rt.structureWorker = null;
+    this.rt.subtitleQaAbort?.abort();
+    this.rt.subtitleQaAbort = null;
+    this.rt.subtitleQaSeq += 1;
+    this.rt.proofsheetExportAbort?.abort();
+    this.rt.proofsheetExportAbort = null;
+    this.rt.proofsheetExportSeq += 1;
     this.rt.targetedAbort?.abort();
     this.rt.targetedAbort = null;
     this.rt.tmPrepareAbort?.abort();
@@ -493,6 +520,8 @@ export class WorkbenchController {
     this.setState({
       alignmentInvalidations: [],
       structuredFormat: null,
+      subtitleQa: emptySubtitleQa(),
+      subtitleQaPresetChoice: null,
       formatEnvelope: null,
       paragraphProtection: [],
       entityProfiles: [],
@@ -526,6 +555,12 @@ export class WorkbenchController {
     this.rt.structureAbort = null;
     this.rt.structureWorker?.dispose();
     this.rt.structureWorker = null;
+    this.rt.subtitleQaAbort?.abort();
+    this.rt.subtitleQaAbort = null;
+    this.rt.subtitleQaSeq += 1;
+    this.rt.proofsheetExportAbort?.abort();
+    this.rt.proofsheetExportAbort = null;
+    this.rt.proofsheetExportSeq += 1;
     // The document the cached kernel handle belonged to is gone (or was
     // replaced); free its slot instead of leaving it to the next acquire.
     if (previousStructured && this.state.structuredFormat !== previousStructured) {
@@ -745,6 +780,20 @@ export class WorkbenchController {
   dismissAutoPropagateFeedback(): void { this.setState({ lastAutoPropagate: null }); }
   setRetrievalMode(mode: TranslationRetrievalMode): void { this.setState({ retrievalMode: mode }); }
   setIncludePromptReferences(include: boolean): void { this.setState({ includePromptReferences: include }); }
+  setSubtitleQaPreset(preset: SrtQaPreset): void {
+    const prevEffective = effectiveSubtitleQaPreset(this.state);
+    if (this.state.subtitleQaPresetChoice === preset && prevEffective === preset) return;
+    this.rt.proofsheetExportAbort?.abort();
+    this.rt.proofsheetExportAbort = null;
+    this.rt.proofsheetExportSeq += 1;
+    this.rt.subtitleQaAbort?.abort();
+    this.rt.subtitleQaAbort = null;
+    this.rt.subtitleQaSeq += 1;
+    this.setState({
+      subtitleQaPresetChoice: preset,
+      ...(this.state.subtitleQa.preset !== preset ? { subtitleQa: emptySubtitleQa() } : {}),
+    });
+  }
 
   upsertEntityProfile(
     input: { name: string; rendering?: string; pronoun?: string; address?: string },
@@ -995,6 +1044,8 @@ export class WorkbenchController {
   exportProseTxt(): ExportArtifact { return ioExportProseTxt(this.host); }
   exportTxt(): ExportArtifact { return ioExportTxt(this.host); }
   exportStructured(options?: { bilingual?: boolean }): Promise<ExportArtifact | null> { return ioExportStructured(this.host, options); }
+  runSubtitleQa(options?: RunSubtitleQaOptions): Promise<SrtQaData | null> { return ioRunSubtitleQa(this.host, options); }
+  exportProofsheet(options?: ExportProofsheetControllerOptions): Promise<ExportArtifact | null> { return ioExportProofsheet(this.host, options); }
   exportResult(): ExportArtifact { return ioExportResult(this.host); }
   exportMarkdown(lang: UiLanguage = this.state.lang): ExportArtifact { return ioExportMarkdown(this.host, lang); }
 

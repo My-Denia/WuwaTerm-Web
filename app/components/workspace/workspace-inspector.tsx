@@ -11,7 +11,7 @@ import type { TmActiveSegment, TmSegmentAlignmentStatus } from '../../../lib/tm-
 import type { TmLexicalTermReference } from '../../../lib/tm-term-promote';
 import type { TmDirection, TmEntry } from '../../../lib/translation-memory';
 import type { UiLanguage } from '../../../lib/ui-language';
-import type { WorkbenchController, WorkbenchSnapshot } from '../../../lib/workbench-controller';
+import { currentSubtitleQaView, type WorkbenchController, type WorkbenchSnapshot } from '../../../lib/workbench-controller';
 import type { Span } from '../../../lib/workbench-model';
 import type { SegmentRowSnapshotStamp, SegmentStatusRow } from '../../../lib/workbench-segment-filter';
 import {
@@ -24,7 +24,7 @@ import { KnowledgeLookup, type KnowledgeLookupPersisted, type KnowledgeLookupReq
 import { MyMemory, type ApplySuggestionOutcome, type TmDictionaryStatusView, type TmPersistenceAdapter } from '../my-memory';
 import { MyTerms, type MyTermsPersisted, type TermbaseDraftSeed, type TermbaseExternalFeedback } from '../my-terms';
 import { QuickTermLookup, type QuickTermLookupPersisted, type QuickTermLookupRequestManager } from '../quick-term-lookup';
-import { ConsistencyLqaLayer, StructureLayer, StyleLayer, TargetedReviewLayer } from '../review-layers';
+import { ConsistencyLqaLayer, StructureLayer, StyleLayer, SubtitleQaLayer, TargetedReviewLayer } from '../review-layers';
 import { SemanticWorkbench } from '../semantic-workbench';
 import { EntityProfilesCard } from './entity-profiles-card';
 import { SegmentFilterBar } from './segment-filter-bar';
@@ -289,6 +289,8 @@ export function WorkspaceInspector({
   const w = m.workspace;
   const sm = semanticMsg(lang);
   const { choices, semantic, phase } = snapshot;
+  const subtitleQaView = currentSubtitleQaView(snapshot);
+  const isSrt = subtitleQaView.status !== 'hidden';
   const reviewActive = inspectorTab === 'review';
   const reasonText = (item: { reason: string; code?: string }) =>
     ((m.choiceReasons as Record<string, string>)[item.code ?? ''] ?? item.reason);
@@ -366,7 +368,16 @@ export function WorkspaceInspector({
           return <div className="choice-record" key={i}><p>{choice.candidate ? fill(m.review.choicePair, { span: choice.source_span.text, zh: choice.candidate.zh, en: choice.candidate.en }) : fill(m.review.choiceNotTerm, { span: choice.source_span.text })} — {reconciled[i].status === 'applicable' ? m.review.choiceApplicable : m.review.choicePending}</p><p>{reasonText(reconciled[i])}</p><div className="finding-actions">{canConfirm && <button type="button" className="text-button" disabled={phase === 'loading'} onClick={() => doc.confirmChoice(i)}>{m.review.choiceConfirm}</button>}<button type="button" className="text-button" onClick={() => doc.removeChoice(i)}>{m.review.choiceRemove}</button></div></div>;
         })}
       </div>}
-      {(semanticOn || structureOn || consistencyScan.issues.length > 0) && <div className="issue-overview layer-overview" role="group" aria-label={sm.overviewAria}>
+      {(semanticOn || structureOn || consistencyScan.issues.length > 0 || isSrt) && <div className="issue-overview layer-overview" role="group" aria-label={sm.overviewAria}>
+        {subtitleQaView.status !== 'hidden' && <button type="button" className="secondary-button" data-layer="subtitle-qa" data-status={subtitleQaView.status} onClick={() => scrollTo('#subtitle-qa-title')}>
+          {subtitleQaView.status === 'loading'
+            ? m.subtitleQa.overviewChecking
+            : subtitleQaView.status === 'error'
+              ? m.subtitleQa.overviewError
+              : subtitleQaView.data.findings.length > 0
+                ? fill(m.subtitleQa.overviewCount, { n: subtitleQaView.data.findings.length })
+                : m.subtitleQa.overviewOk}
+        </button>}
         {structureOn && <button type="button" className="secondary-button" data-layer="1" onClick={() => scrollTo('#layer1-title')}>
           {layer1Summary.checked ? fill(sm.layers.ovL1, { n: layer1Summary.findings + layer1Summary.omitted }) : sm.layers.ovL1None}</button>}
         {consistencyScan.issues.length > 0 && <button type="button" className="secondary-button" data-layer="consistency" onClick={() => scrollTo('#consistency-lqa-title')}>
@@ -379,6 +390,13 @@ export function WorkspaceInspector({
         {semanticOn && layer2.covered > 0 && <span className="overview-note" data-covered={layer2.covered}>{fill(sm.layers.ovCovered, { n: layer2.covered })}</span>}
         <button type="button" className="secondary-button" data-layer="3" data-on={styleOn ? 'true' : 'false'} onClick={() => scrollTo('#layer3-title')}>{styleOn ? sm.layers.ovL3On : sm.layers.ovL3Off}</button>
       </div>}
+      <SubtitleQaLayer
+        doc={doc}
+        snapshot={snapshot}
+        lang={lang}
+        locate={onJumpTo}
+        segmentStatusRows={segmentStatusRows}
+      />
       <StructureLayer doc={doc} snapshot={snapshot} lang={lang} locate={onJumpTo} active={reviewActive} />
       <ConsistencyLqaLayer
         doc={doc}

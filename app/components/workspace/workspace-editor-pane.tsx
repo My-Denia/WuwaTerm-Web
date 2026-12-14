@@ -3,6 +3,7 @@
 import { useState, type FormEvent, type RefObject } from 'react';
 import { fill, msg } from '../../../lib/messages';
 import type { PoolView } from '../../../lib/runtime-store';
+import type { ProofsheetDelimiter } from '../../../lib/structured-formats';
 import type { TmActiveSegment } from '../../../lib/tm-segment';
 import type { UiLanguage } from '../../../lib/ui-language';
 import type { WorkbenchController, WorkbenchSnapshot } from '../../../lib/workbench-controller';
@@ -70,6 +71,7 @@ type Props = {
   onExportProseTxt: () => void;
   onExportTxt: () => void;
   onExportStructured: (bilingual?: boolean) => void;
+  onExportProofsheet: (delimiter?: ProofsheetDelimiter) => void;
   onChangeStructuredColumns: (sourceColIndex: number, targetColIndex: number) => void;
   onExportResult: () => void;
   onExportMarkdown: () => void;
@@ -132,6 +134,7 @@ export function WorkspaceEditorPane({
   onExportProseTxt,
   onExportTxt,
   onExportStructured,
+  onExportProofsheet,
   onChangeStructuredColumns,
   onExportResult,
   onExportMarkdown,
@@ -524,6 +527,7 @@ export function WorkspaceEditorPane({
             {structuredFormat.kind === 'srt' && (
               <button type="button" className="secondary-button" onClick={() => onExportStructured(true)}>{m.structured.exportBilingualSrt}</button>
             )}
+            <button type="button" className="secondary-button" data-testid="export-proofsheet-csv" onClick={() => onExportProofsheet(',')}>{m.structured.exportProofsheetCsv}</button>
           </div>
         </div>
       )}

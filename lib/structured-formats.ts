@@ -1,33 +1,72 @@
 // Thin async WASM adapter for lossless structured localization formats (SRT
-// subtitles, RFC 4180 CSV/TSV bilingual tables, and flat/nested key-value JSON)
-// backed by the shared Core Rust text kernel (`structured-formats-v1`, 0.3.0).
-// Stateless raw-text-driven envelopes: no cross-language AST, zero React imports.
+// subtitles, RFC 4180 CSV/TSV bilingual tables, and flat/nested key-value JSON),
+// deterministic SubRip QA (`subtitle-qa-v1`), and bilingual LQA proofsheet
+// export (`proofsheet-export-v1`) backed by the shared Core Rust text kernel
+// (`0.4.0`). Stateless raw-text-driven envelopes: no cross-language AST, zero
+// React imports.
+import type { ConsistencyScanResult } from './consistency-lqa.ts';
 import { MAX_SEGMENTS, MAX_WORKFILE_BYTES } from './manuscript.js';
 import { formatsEnvelopeKey } from './kernel-sessions.ts';
+import { semanticMsg } from './semantic-messages.ts';
+import type { StructureView } from './structure-layer.ts';
 import {
   TextKernelUnavailableError,
   wasmFormatsExport,
+  wasmFormatsExportProofsheet,
   wasmFormatsParse,
   wasmFormatsReconfigure,
   wasmFormatsRelease,
+  wasmFormatsSrtQa,
   wasmFormatsValidateSlots,
   wasmRfc4180FormatRows,
   wasmRfc4180ParseRows,
 } from './structure-worker-client.ts';
+import type { UiLanguage } from './ui-language.ts';
 import type {
   AlignmentItem,
   FormatsParseData,
+  FormatsProofsheetData,
   FormatsValidateSlotsData,
+  ProofsheetDelimiter,
+  ProofsheetHeaderLocale,
+  ProofsheetQaConfig,
   SrtCueMetric,
+  SrtQaData,
+  SrtQaFinding,
+  SrtQaPreset,
+  SrtQaRuleCode,
+  SrtQaSeverity,
+  SrtQaSummary,
+  SrtQaThresholdOverrides,
+  SrtQaThresholds,
   StructuredError,
   StructuredFormatErrorCode as KernelStructuredFormatErrorCode,
   StructuredFormatKind as KernelStructuredFormatKind,
 } from './wasm/index.mjs';
-import { scalarOffset, type Alignment } from './workbench-model.ts';
+import { scalarOffset, type Alignment, type Direction } from './workbench-model.ts';
 
 export const MAX_STRUCTURED_FILE_BYTES = MAX_WORKFILE_BYTES; // 1 MiB
 export const MAX_STRUCTURED_SEGMENTS = MAX_SEGMENTS; // 512
 export const MAX_JSON_DEPTH = 64;
+export const MAX_PROOFSHEET_SEGMENT_NOTES = 512;
+export const MAX_PROOFSHEET_NOTE_BYTES = 1024;
+export const SRT_QA_PRESETS = ['cjk_standard', 'latin_standard', 'cjk_strict', 'latin_strict'] as const;
+
+export type {
+  FormatsProofsheetData,
+  ProofsheetDelimiter,
+  ProofsheetHeaderLocale,
+  ProofsheetQaConfig,
+  SrtCueMetric,
+  SrtQaData,
+  SrtQaFinding,
+  SrtQaPreset,
+  SrtQaRuleCode,
+  SrtQaSeverity,
+  SrtQaSummary,
+  SrtQaThresholdOverrides,
+  SrtQaThresholds,
+};
 
 export type StructuredFormatKind = KernelStructuredFormatKind;
 
@@ -133,6 +172,187 @@ export type StructuredExportResult = {
   untranslatedCount: number;
   srtMetrics: SrtCueMetric[] | null;
 };
+
+export type SubtitleQaOptions = {
+  sourceText?: string | null;
+  alignments?: readonly Alignment[] | null;
+  preset: SrtQaPreset;
+  thresholds?: SrtQaThresholdOverrides | null;
+  reportUntranslated?: boolean;
+  signal?: AbortSignal;
+};
+
+export type ProofsheetExportOptions = {
+  sourceText?: string | null;
+  alignments?: readonly Alignment[] | null;
+  segmentNotes?: Readonly<Record<number, string>> | null;
+  delimiter?: ProofsheetDelimiter;
+  includeBom?: boolean;
+  eol?: '\r\n' | '\n';
+  headerLocale?: ProofsheetHeaderLocale;
+  neutralizeFormulas?: boolean;
+  qaConfig?: ProofsheetQaConfig | null;
+  signal?: AbortSignal;
+};
+
+export type ProofsheetExportResult = {
+  filename: string;
+  content: string;
+  mimeType: string;
+  delimiter: ProofsheetDelimiter;
+  headerLocale: ProofsheetHeaderLocale;
+  includeBom: boolean;
+  eol: '\r\n' | '\n';
+  columnCount: number;
+  rowCount: number;
+  translatedCount: number;
+  untranslatedCount: number;
+  nonTranslatableCount: number;
+};
+
+/** Default subtitle QA preset for a translation direction (`zh` target -> CJK, `en` target -> Latin). */
+export function defaultSrtQaPreset(direction: Direction): SrtQaPreset {
+  return direction === 'zh' ? 'cjk_standard' : 'latin_standard';
+}
+
+const SRT_QA_THRESHOLD_KEYS = [
+  'max_cps',
+  'max_line_chars',
+  'max_lines',
+  'min_duration_ms',
+  'max_duration_ms',
+] as const;
+
+/**
+ * Reject non-finite threshold numbers fail-closed before serialization so
+ * `JSON.stringify` can never turn `NaN` / `Infinity` into `null` ("disabled").
+ */
+function assertFiniteQaThresholds(thresholds?: SrtQaThresholdOverrides | null): void {
+  if (thresholds === undefined || thresholds === null) return;
+  for (const key of SRT_QA_THRESHOLD_KEYS) {
+    const value = thresholds[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value === 'number' && !Number.isFinite(value)) {
+      throw new StructuredFormatError('structured_invalid_request', `thresholds.${key} must be a finite number or null`);
+    }
+  }
+}
+
+const PROOFSHEET_UTF8 = new TextEncoder();
+const DISALLOWED_NOTE_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/gu;
+const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/gu;
+
+function sanitizeProofsheetNoteText(raw: string): string {
+  return raw
+    .replace(DISALLOWED_NOTE_CONTROL_RE, '')
+    .replace(LONE_SURROGATE_RE, '')
+    .replace(/\r\n?|[\n\t]/gu, ' ')
+    .trim();
+}
+
+/** Truncates a note to at most `maxBytes` UTF-8 bytes without splitting Unicode scalars. */
+export function truncateUtf8Bytes(text: string, maxBytes = MAX_PROOFSHEET_NOTE_BYTES): string {
+  if (maxBytes <= 0) return '';
+  if (PROOFSHEET_UTF8.encode(text).byteLength <= maxBytes) return text;
+  const ellipsis = '…';
+  const ellipsisBytes = PROOFSHEET_UTF8.encode(ellipsis).byteLength;
+  const budget = maxBytes >= ellipsisBytes ? maxBytes - ellipsisBytes : maxBytes;
+  let used = 0;
+  let out = '';
+  for (const ch of text) {
+    const len = PROOFSHEET_UTF8.encode(ch).byteLength;
+    if (used + len > budget) break;
+    out += ch;
+    used += len;
+  }
+  return maxBytes >= ellipsisBytes ? `${out}${ellipsis}` : out;
+}
+
+/**
+ * Extracts bounded per-segment reviewer notes (`<= 512` entries, each `<= 1024`
+ * UTF-8 bytes, valid `0 <= slot_index < slotCount`, C0-free) from active Layer 1
+ * structure findings and cross-segment consistency LQA results.
+ */
+export function buildProofsheetSegmentNotes(input: {
+  slotCount: number;
+  consistencyScan?: ConsistencyScanResult | null;
+  layer1?: readonly StructureView[] | null;
+  lang?: UiLanguage;
+}): Record<number, string> | null {
+  const slotLimit = Math.min(Math.max(0, Math.floor(input.slotCount)), MAX_PROOFSHEET_SEGMENT_NOTES);
+  if (slotLimit === 0) return null;
+  const lang: UiLanguage = input.lang ?? 'zh';
+  const rules = semanticMsg(lang).layers.rules;
+  const bySlot = new Map<number, string[]>();
+
+  const appendNote = (slotIndex: number, text: string) => {
+    if (!Number.isInteger(slotIndex) || slotIndex < 0 || slotIndex >= slotLimit) return;
+    const clean = sanitizeProofsheetNoteText(text);
+    if (!clean) return;
+    let bucket = bySlot.get(slotIndex);
+    if (!bucket) {
+      if (bySlot.size >= MAX_PROOFSHEET_SEGMENT_NOTES) return;
+      bucket = [];
+      bySlot.set(slotIndex, bucket);
+    }
+    if (!bucket.includes(clean)) bucket.push(clean);
+  };
+
+  if (input.layer1) {
+    const joiner = lang === 'en' ? ', ' : '、';
+    for (const view of input.layer1) {
+      const result = view.result;
+      if (!result || (result.findings.length === 0 && result.omitted === 0)) continue;
+      const labels: string[] = [];
+      for (const finding of result.findings) {
+        const label = rules[finding.rule_id] ?? finding.rule_id;
+        if (!labels.includes(label)) labels.push(label);
+      }
+      if (result.omitted > 0) {
+        labels.push(lang === 'en' ? `+${result.omitted} more` : `另有 ${result.omitted} 项`);
+      }
+      if (labels.length > 0) {
+        appendNote(
+          view.index,
+          lang === 'en'
+            ? `Structure: ${labels.join(joiner)}`
+            : `结构：${labels.join(joiner)}`,
+        );
+      }
+    }
+  }
+
+  if (input.consistencyScan?.issues?.length) {
+    for (const issue of input.consistencyScan.issues) {
+      if (issue.kind === 'source_rendering_inconsistency') {
+        const variants = issue.variants.slice(0, 3).map(v => v.display).join(' / ');
+        const text = lang === 'en'
+          ? `Inconsistent "${issue.source}": ${variants}`
+          : `异译「${issue.source}」：${variants}`;
+        for (const idx of issue.segmentIndices) {
+          appendNote(idx, text);
+        }
+      } else {
+        const text = lang === 'en'
+          ? `My terms "${issue.source}" -> "${issue.expectedTarget}"`
+          : `词表「${issue.source}」建议「${issue.expectedTarget}」`;
+        for (const idx of issue.segmentIndices) {
+          appendNote(idx, text);
+        }
+      }
+    }
+  }
+
+  if (bySlot.size === 0) return null;
+  const noteJoiner = lang === 'en' ? '; ' : '；';
+  const sortedIndices = [...bySlot.keys()].sort((a, b) => a - b).slice(0, MAX_PROOFSHEET_SEGMENT_NOTES);
+  const out: Record<number, string> = {};
+  for (const idx of sortedIndices) {
+    const joined = truncateUtf8Bytes(bySlot.get(idx)!.join(noteJoiner), MAX_PROOFSHEET_NOTE_BYTES);
+    if (joined) out[idx] = joined;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
 
 const RESERVED_WUWATERM_FORMAT_RE = /^wuwaterm-/iu;
 
@@ -405,6 +625,76 @@ export async function exportStructuredDocument(
       totalCount: res.data.total_count,
       untranslatedCount: res.data.untranslated_count,
       srtMetrics: res.data.srt_metrics ?? null,
+    };
+  } catch (cause) {
+    wrapKernelFailure(cause);
+  }
+}
+
+export async function runSubtitleQaDocument(
+  envelope: StructuredFormatEnvelope,
+  targetText: string,
+  options: SubtitleQaOptions,
+): Promise<SrtQaData> {
+  assertFiniteQaThresholds(options.thresholds);
+  try {
+    const res = await wasmFormatsSrtQa({
+      raw: envelope.raw,
+      kind: envelope.kind,
+      filename: envelope.filename,
+      source: options.sourceText ?? null,
+      target: targetText,
+      alignments: toKernelAlignments(options.alignments),
+      preset: options.preset,
+      ...(options.thresholds !== undefined ? { thresholds: options.thresholds } : {}),
+      ...(options.reportUntranslated !== undefined ? { report_untranslated: options.reportUntranslated } : {}),
+    }, options.signal, formatsEnvelopeKey(envelope));
+    if (!res.ok) throw toStructuredError(res.error);
+    return res.data;
+  } catch (cause) {
+    wrapKernelFailure(cause);
+  }
+}
+
+export async function exportProofsheetDocument(
+  envelope: StructuredFormatEnvelope,
+  targetText: string,
+  options: ProofsheetExportOptions = {},
+): Promise<ProofsheetExportResult> {
+  assertFiniteQaThresholds(options.qaConfig?.thresholds);
+  try {
+    const res = await wasmFormatsExportProofsheet({
+      raw: envelope.raw,
+      kind: envelope.kind,
+      filename: envelope.filename,
+      columns: envelope.kind === 'csv' || envelope.kind === 'tsv'
+        ? { source: envelope.sourceColIndex, target: envelope.targetColIndex >= 0 ? envelope.targetColIndex : null }
+        : null,
+      source: options.sourceText ?? null,
+      target: targetText,
+      alignments: toKernelAlignments(options.alignments),
+      ...(options.segmentNotes !== undefined ? { segment_notes: options.segmentNotes } : {}),
+      ...(options.delimiter !== undefined ? { delimiter: options.delimiter } : {}),
+      ...(options.includeBom !== undefined ? { include_bom: options.includeBom } : {}),
+      ...(options.eol !== undefined ? { eol: options.eol } : {}),
+      ...(options.headerLocale !== undefined ? { header_locale: options.headerLocale } : {}),
+      ...(options.neutralizeFormulas !== undefined ? { neutralize_formulas: options.neutralizeFormulas } : {}),
+      ...(options.qaConfig !== undefined ? { qa_config: options.qaConfig } : {}),
+    }, options.signal, formatsEnvelopeKey(envelope));
+    if (!res.ok) throw toStructuredError(res.error);
+    return {
+      filename: res.data.filename,
+      content: res.data.content,
+      mimeType: res.data.mime_type,
+      delimiter: res.data.delimiter,
+      headerLocale: res.data.header_locale,
+      includeBom: res.data.include_bom,
+      eol: res.data.eol,
+      columnCount: res.data.column_count,
+      rowCount: res.data.row_count,
+      translatedCount: res.data.translated_count,
+      untranslatedCount: res.data.untranslated_count,
+      nonTranslatableCount: res.data.non_translatable_count,
     };
   } catch (cause) {
     wrapKernelFailure(cause);

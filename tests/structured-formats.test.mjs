@@ -7,9 +7,14 @@ import test from 'node:test';
 import { serializeWorkfile } from '../lib/manuscript.js';
 import { formatsEnvelopeKey } from '../lib/kernel-sessions.ts';
 import { setSharedTextKernelClientOverride } from '../lib/structure-worker-client.ts';
-import { loadKernel } from '../lib/wasm/index.mjs';
+import { WuwaTermKernelError, loadKernel } from '../lib/wasm/index.mjs';
 import {
+  MAX_PROOFSHEET_NOTE_BYTES,
+  MAX_PROOFSHEET_SEGMENT_NOTES,
   StructuredFormatError,
+  buildProofsheetSegmentNotes,
+  defaultSrtQaPreset,
+  exportProofsheetDocument,
   exportStructuredDocument,
   isReservedWuwaTermJson,
   parseCsv,
@@ -18,9 +23,12 @@ import {
   parseStructuredJson,
   parseTsv,
   reconfigureCsvColumns,
+  runSubtitleQaDocument,
+  truncateUtf8Bytes,
   validateStructuredSlots,
 } from '../lib/structured-formats.ts';
-import { createWorkbenchController } from '../lib/workbench-controller.ts';
+import { createWorkbenchController, currentSubtitleQaView, effectiveSubtitleQaPreset } from '../lib/workbench-controller.ts';
+import { captureSegmentRowSnapshotStamp } from '../lib/workbench-segment-filter.ts';
 import { scalarOffset } from '../lib/workbench-model.ts';
 
 function fileFromText(name, text) {
@@ -259,4 +267,379 @@ test('same bytes under two file names never share a kernel document handle', asy
   const switched = await reconfigureCsvColumns(a.envelope, 0, 2);
   assert.equal(switched.envelope.filename, 'a.csv');
   assert.equal((await exportStructuredDocument(switched.envelope, '1\n\n2')).filename, 'a-translated.csv');
+});
+
+test('subtitle QA and proofsheet export cover handle_miss fallback, CSV BOM + formula neutralization, non-finite thresholds, and segment_notes bounds', async () => {
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const kernel = await loadKernel(readFileSync(join(root, 'public', 'wasm', 'wuwaterm_text_kernel_wasm.wasm')));
+
+  const srtRaw = [
+    '1',
+    '00:00:01,000 --> 00:00:02,000',
+    '今汐在今州城外迎战无音区残象。',
+    '',
+    '2',
+    '00:00:01,500 --> 00:00:03,500',
+    '=SUM(1,1)',
+    '',
+    '3',
+    '00:00:04,000 --> 00:00:06,000',
+    '- 好的，明白。',
+    '',
+  ].join('\n');
+  const parsedSrt = await parseSrt(srtRaw, 'pv02.srt');
+  const targetText = '今汐在今州城外迎战无音区残象，准备发动共鸣解放。\n\n=SUM(1,1)\n\n- 对话开始';
+
+  // Direct QA findings: cue 1 exceeds CJK CPS/line limits; cue 2 overlaps cue 1.
+  const qaCjk = await runSubtitleQaDocument(parsedSrt.envelope, targetText, {
+    sourceText: parsedSrt.source,
+    preset: 'cjk_standard',
+  });
+  assert.equal(qaCjk.qa_version, 'subtitle-qa-v1');
+  assert.ok(qaCjk.findings.some(f => f.cue_index === 0 && f.code === 'cps_exceeded'));
+  assert.ok(qaCjk.findings.some(f => f.cue_index === 1 && f.code === 'timing_overlap' && f.severity === 'error'));
+  assert.equal(qaCjk.cue_metrics.length, 3);
+  assert.equal(defaultSrtQaPreset('zh'), 'cjk_standard');
+  assert.equal(defaultSrtQaPreset('en'), 'latin_standard');
+
+  // Non-finite thresholds must fail closed both at the adapter and raw kernel wrapper.
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    assert.equal(
+      await errorCode(() => runSubtitleQaDocument(parsedSrt.envelope, targetText, {
+        preset: 'cjk_standard',
+        thresholds: { max_cps: bad },
+      })),
+      'structured_invalid_request',
+    );
+    assert.equal(
+      await errorCode(() => exportProofsheetDocument(parsedSrt.envelope, targetText, {
+        qaConfig: { preset: 'cjk_standard', thresholds: { max_cps: bad } },
+      })),
+      'structured_invalid_request',
+    );
+    assert.throws(
+      () => kernel.formatsSrtQa({ raw: srtRaw, kind: 'srt', target: targetText, preset: 'cjk_standard', thresholds: { max_cps: bad } }),
+      WuwaTermKernelError,
+    );
+    assert.throws(
+      () => kernel.formatsExportProofsheet({ raw: srtRaw, kind: 'srt', target: targetText, qa_config: { preset: 'cjk_standard', thresholds: { max_cps: bad } } }),
+      WuwaTermKernelError,
+    );
+  }
+
+  // Proofsheet CSV: UTF-8 BOM + localized headers + formula neutralization (=SUM(1,1), - 对话) + QA flags + segment_notes.
+  const proofsheet = await exportProofsheetDocument(parsedSrt.envelope, targetText, {
+    sourceText: parsedSrt.source,
+    delimiter: ',',
+    includeBom: true,
+    headerLocale: 'zh',
+    neutralizeFormulas: true,
+    qaConfig: { preset: 'cjk_standard' },
+    segmentNotes: { 0: '结构：占位符缺失', 1: '=HYPERLINK("bad")' },
+  });
+  assert.equal(proofsheet.filename, 'pv02-proofsheet.csv');
+  assert.equal(proofsheet.includeBom, true);
+  assert.equal(proofsheet.columnCount, 12);
+  assert.equal(proofsheet.rowCount, 3);
+  assert.ok(proofsheet.content.startsWith('\uFEFF序号,开始,结束,时长(秒),原文,译文,状态,CPS,最长行字符数,行数,QA 标记,校对备注\r\n'));
+  assert.ok(proofsheet.content.includes("'=SUM(1,1)"), 'formula cell starting with = must be neutralized');
+  assert.ok(proofsheet.content.includes("'- 对话开始"), 'cell starting with - must be neutralized');
+  assert.ok(proofsheet.content.includes(`"'=HYPERLINK(""bad"")"`), 'formula inside lqa_notes must also be neutralized');
+  assert.ok(proofsheet.content.includes('timing_overlap'), 'SRT qa_flags column carries finding codes');
+
+  // Verify handle -> handle_miss -> stateless fallback for both QA and proofsheet.
+  let qaHandleMisses = 0;
+  let qaStatelessCalls = 0;
+  let psHandleMisses = 0;
+  let psStatelessCalls = 0;
+  setSharedTextKernelClientOverride({
+    formatsSrtQaHandle: async () => {
+      qaHandleMisses += 1;
+      return { ok: false, reason: 'handle_miss' };
+    },
+    formatsSrtQa: async (req) => {
+      qaStatelessCalls += 1;
+      return { ok: true, result: kernel.formatsSrtQa(req) };
+    },
+    formatsExportProofsheetHandle: async () => {
+      psHandleMisses += 1;
+      return { ok: false, reason: 'handle_miss' };
+    },
+    formatsExportProofsheet: async (req) => {
+      psStatelessCalls += 1;
+      return { ok: true, result: kernel.formatsExportProofsheet(req) };
+    },
+  });
+  try {
+    const qaFallback = await runSubtitleQaDocument(parsedSrt.envelope, targetText, {
+      sourceText: parsedSrt.source,
+      preset: 'cjk_standard',
+    });
+    assert.deepEqual(qaFallback, qaCjk);
+    assert.equal(qaHandleMisses, 1);
+    assert.equal(qaStatelessCalls, 1);
+
+    const psFallback = await exportProofsheetDocument(parsedSrt.envelope, targetText, {
+      sourceText: parsedSrt.source,
+      delimiter: ',',
+      includeBom: true,
+      headerLocale: 'zh',
+      neutralizeFormulas: true,
+      qaConfig: { preset: 'cjk_standard' },
+      segmentNotes: { 0: '结构：占位符缺失', 1: '=HYPERLINK("bad")' },
+    });
+    assert.deepEqual(psFallback, proofsheet);
+    assert.equal(psHandleMisses, 1);
+    assert.equal(psStatelessCalls, 1);
+  } finally {
+    setSharedTextKernelClientOverride(null);
+  }
+
+  // segment_notes boundaries: <= 512 entries, <= 1024 UTF-8 bytes, all C0 (including \t) cleaned, out-of-range indices dropped.
+  const shortCleanedNotes = buildProofsheetSegmentNotes({
+    slotCount: 3,
+    consistencyScan: {
+      issues: [{
+        kind: 'termbase_drift',
+        id: 'tb:short',
+        entryId: 'e-short',
+        source: '今\u0000汐\u0007\t令尹\r\n一',
+        rawTarget: 'X',
+        expectedTarget: 'Jin\u0001hsi\tMagistrate\nLine',
+        entryKind: 'community_term',
+        segmentIndices: [0],
+        segments: [],
+      }],
+      inconsistencies: [],
+      termbaseDrifts: [],
+      scannedSegments: 3,
+    },
+    lang: 'zh',
+  });
+  assert.deepEqual(shortCleanedNotes, { 0: '词表「今汐 令尹 一」建议「Jinhsi Magistrate Line」' });
+  assert.equal(/[\u0000-\u001F]/u.test(shortCleanedNotes[0]), false, 'zero C0 control characters including TAB may survive');
+
+  const hugeLayer1 = Array.from({ length: 600 }, (_, index) => ({
+    index,
+    result: {
+      findings: [{ rule_id: 'placeholder_missing', source_span: null, target_span: null }],
+      omitted: 0,
+      layout: { source_paragraphs: 1, target_paragraphs: 1, source_lines: 1, target_lines: 1 },
+    },
+  }));
+  const longSurface = '鸣潮术语'.repeat(160);
+  const builtNotes = buildProofsheetSegmentNotes({
+    slotCount: 600,
+    layer1: hugeLayer1,
+    consistencyScan: {
+      issues: [{
+        kind: 'termbase_drift',
+        id: 'tb:1',
+        entryId: 'e1',
+        source: longSurface,
+        rawTarget: 'X',
+        expectedTarget: '超长译文'.repeat(160),
+        entryKind: 'community_term',
+        segmentIndices: [0, 511, 512, 599, -1],
+        segments: [],
+      }],
+      inconsistencies: [],
+      termbaseDrifts: [],
+      scannedSegments: 600,
+    },
+    lang: 'zh',
+  });
+  assert.ok(builtNotes);
+  const noteKeys = Object.keys(builtNotes).map(Number);
+  assert.equal(noteKeys.length, MAX_PROOFSHEET_SEGMENT_NOTES);
+  assert.equal(Math.max(...noteKeys), MAX_PROOFSHEET_SEGMENT_NOTES - 1);
+  const encoder = new TextEncoder();
+  for (const val of Object.values(builtNotes)) {
+    assert.ok(encoder.encode(val).byteLength <= MAX_PROOFSHEET_NOTE_BYTES, 'note exceeds 1024 UTF-8 bytes');
+    assert.equal(/[\u0000-\u001F]/u.test(val), false, 'all C0 control chars must be stripped or replaced');
+  }
+  const truncated = truncateUtf8Bytes('今汐😀'.repeat(300), MAX_PROOFSHEET_NOTE_BYTES);
+  assert.ok(encoder.encode(truncated).byteLength <= MAX_PROOFSHEET_NOTE_BYTES);
+  assert.ok(truncated.endsWith('…'));
+});
+
+test('WorkbenchController unifies Subtitle QA freshness, invalidates in-flight proofsheet export on preset switch, and excludes stale notes', async () => {
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const kernel = await loadKernel(readFileSync(join(root, 'public', 'wasm', 'wuwaterm_text_kernel_wasm.wasm')));
+  const doc = createWorkbenchController({
+    initialCapabilities: ['structure-check-v1'],
+    post: async () => { throw new Error('unexpected network call'); },
+    localStructureCheck: async (segments) => ({
+      ok: true,
+      result: kernel.checkStructureBatch(segments, { maxFindings: 16, includeUtf16: false }),
+    }),
+  });
+
+  // Non-SRT: hidden.
+  assert.deepEqual(currentSubtitleQaView(doc.getSnapshot()), { status: 'hidden' });
+
+  const srtRaw = '1\n00:00:01,000 --> 00:00:02,000\n今汐 3 个声骸\n\n2\n00:00:03,000 --> 00:00:05,000\n声骸 7 枚\n';
+  assert.equal((await doc.importFile(fileFromText('race-qa.srt', srtRaw))).status, 'imported');
+  // Freshly imported SRT before first QA resolves must report loading (never false pass).
+  assert.equal(currentSubtitleQaView(doc.getSnapshot()).status, 'loading');
+
+  doc.editText('target', '一二三四五六七八九十一二三四五六七八\n\nEcho');
+  assert.equal(currentSubtitleQaView(doc.getSnapshot()).status, 'loading');
+
+  // Out-of-order async QA replies & preset switching mid-flight during proofsheet export (success & failure).
+  const qaGates = [];
+  const abortedSignals = [];
+  const proofsheetGates = [];
+  const proofsheetAborts = [];
+  setSharedTextKernelClientOverride({
+    formatsSrtQaHandle: (_key, req, signal) => new Promise(resolve => {
+      signal?.addEventListener('abort', () => abortedSignals.push(req.preset), { once: true });
+      qaGates.push(() => resolve({ ok: true, result: kernel.formatsSrtQa({ raw: srtRaw, kind: 'srt', ...req }) }));
+    }),
+    formatsExportProofsheetHandle: (_key, req, signal) => new Promise(resolve => {
+      signal?.addEventListener('abort', () => proofsheetAborts.push(req.qa_config?.preset ?? 'none'), { once: true });
+      proofsheetGates.push({
+        succeed: () => resolve({ ok: true, result: kernel.formatsExportProofsheet({ raw: srtRaw, kind: 'srt', ...req }) }),
+        fail: () => resolve({ ok: false, reason: 'execution_failed' }),
+      });
+    }),
+  });
+  try {
+    const pFirst = doc.runSubtitleQa({ preset: 'cjk_strict' });
+    assert.equal(currentSubtitleQaView(doc.getSnapshot()).status, 'loading');
+    const pSecond = doc.runSubtitleQa({ preset: 'latin_standard' });
+    assert.equal(qaGates.length, 2);
+    assert.deepEqual(abortedSignals, ['cjk_strict'], 'starting a newer QA run must abort the prior AbortSignal');
+    // Resolve newer request first, then older request.
+    qaGates[1]();
+    const secondRes = await pSecond;
+    assert.ok(secondRes);
+    assert.equal(secondRes.preset, 'latin_standard');
+    assert.equal(currentSubtitleQaView(doc.getSnapshot()).status, 'ready');
+
+    qaGates[0]();
+    assert.equal(await pFirst, null, 'stale QA reply must return null');
+    assert.equal(doc.getSnapshot().subtitleQa.preset, 'latin_standard', 'stale QA reply must never overwrite newer preset state');
+
+    // Editing target or switching preset immediately marks the unified view loading (never shows old findings).
+    doc.setSubtitleQaPreset('cjk_standard');
+    assert.deepEqual(currentSubtitleQaView(doc.getSnapshot()), { status: 'loading', preset: 'cjk_standard' });
+
+    // Switching preset while proofsheet export is in flight aborts and silently discards both success and failure replies.
+    doc.setNotice(null);
+    doc.setError(null);
+    const pendingSuccess = doc.exportProofsheet({ delimiter: ',' });
+    assert.equal(proofsheetGates.length, 1);
+    doc.setSubtitleQaPreset('cjk_strict');
+    assert.deepEqual(proofsheetAborts, ['cjk_standard']);
+    proofsheetGates[0].succeed();
+    assert.equal(await pendingSuccess, null, 'proofsheet export invalidated by preset switch must resolve null');
+    assert.equal(doc.getSnapshot().notice, null, 'stale proofsheet export must not emit success notice');
+    assert.equal(doc.getSnapshot().error, null);
+
+    proofsheetGates.length = 0;
+    const pendingFail = doc.exportProofsheet({ delimiter: ',' });
+    assert.equal(proofsheetGates.length, 1);
+    doc.setSubtitleQaPreset('latin_strict');
+    proofsheetGates[0].fail();
+    assert.equal(await pendingFail, null);
+    assert.equal(doc.getSnapshot().error, null, 'stale proofsheet failure after preset switch must not surface error');
+
+    // Proofsheet export started before a document replacement must resolve null and not touch notice/error.
+    proofsheetGates.length = 0;
+    const pendingReplace = doc.exportProofsheet({ delimiter: ',' });
+    assert.equal(proofsheetGates.length, 1);
+    doc.replaceWithText('替换后的纯文本');
+    proofsheetGates[0].succeed();
+    assert.equal(await pendingReplace, null);
+    assert.equal(doc.getSnapshot().structuredFormat, null);
+    assert.deepEqual(currentSubtitleQaView(doc.getSnapshot()), { status: 'hidden' });
+  } finally {
+    setSharedTextKernelClientOverride(null);
+  }
+
+  // Stale deferred notes guard: after an edit, stale consistencyScan is excluded and Layer 1 is recomputed for live draft.
+  const staleImport = await doc.importFile(fileFromText('stale-notes.srt', srtRaw));
+  assert.equal(staleImport.status, 'needs_confirm_structured');
+  doc.replaceWithStructured(staleImport.pendingStructured);
+  doc.edit({
+    ...doc.getSnapshot().draft,
+    target: 'Jinhsi Echo\n\nEcho',
+    alignments: [
+      { source: { start: scalarOffset(0), end: scalarOffset(8), text: '今汐 3 个声骸' }, target: { start: scalarOffset(0), end: scalarOffset(11), text: 'Jinhsi Echo' } },
+      { source: { start: scalarOffset(10), end: scalarOffset(16), text: '声骸 7 枚' }, target: { start: scalarOffset(13), end: scalarOffset(17), text: 'Echo' } },
+    ],
+  });
+  await doc.runStructureChecks();
+  const staleStamp = captureSegmentRowSnapshotStamp(doc.getSnapshot());
+  const staleConsistency = {
+    issues: [{
+      kind: 'termbase_drift',
+      id: 'tb:stale',
+      entryId: 'e1',
+      source: '今汐',
+      rawTarget: 'Jinhsi',
+      expectedTarget: 'OLD_STALE_NOTE',
+      entryKind: 'community_term',
+      segmentIndices: [0, 1],
+      segments: [],
+    }],
+    inconsistencies: [],
+    termbaseDrifts: [],
+    scannedSegments: 2,
+  };
+  const staleLayer1 = [{
+    index: 0,
+    result: {
+      findings: [{ rule_id: 'tag_unbalanced', source_span: null, target_span: null }],
+      omitted: 0,
+      layout: { source_paragraphs: 1, target_paragraphs: 1, source_lines: 1, target_lines: 1 },
+    },
+  }];
+  // Edit segment 0 while leaving segment 1 untouched: `staleStamp` is now behind live state.
+  doc.edit({
+    ...doc.getSnapshot().draft,
+    target: 'Jinhsi 3 Echoes\n\nEcho',
+    alignments: [
+      { source: { start: scalarOffset(0), end: scalarOffset(8), text: '今汐 3 个声骸' }, target: { start: scalarOffset(0), end: scalarOffset(15), text: 'Jinhsi 3 Echoes' } },
+      { source: { start: scalarOffset(10), end: scalarOffset(16), text: '声骸 7 枚' }, target: { start: scalarOffset(17), end: scalarOffset(21), text: 'Echo' } },
+    ],
+  });
+  const exportedAfterEdit = await doc.exportProofsheet({
+    delimiter: ',',
+    consistencyScan: staleConsistency,
+    layer1: staleLayer1,
+    notesStale: true,
+    notesStamp: staleStamp,
+    lang: 'zh',
+  });
+  assert.ok(exportedAfterEdit);
+  assert.equal(exportedAfterEdit.content.includes('OLD_STALE_NOTE'), false, 'stale consistencyScan notes must be excluded');
+  assert.equal(exportedAfterEdit.content.includes('未闭合'), false, 'stale deferred layer1 notes must not leak onto edited segment');
+  assert.ok(exportedAfterEdit.content.includes('译文缺少数字'), 'freshly recomputed Layer 1 note on untouched segment 1 must be preserved');
+
+  // Auto QA never pins `subtitleQaPresetChoice`: switching direction from en -> zh follows `latin_standard` -> `cjk_standard`
+  // and catches 16-20 CPS cues that pass Latin (20 CPS) but exceed CJK (15 CPS).
+  const dirDoc = createWorkbenchController({ post: async () => { throw new Error('unexpected network call'); } });
+  const oneSecSrt = '1\n00:00:01,000 --> 00:00:02,000\nLine one.\n';
+  assert.equal((await dirDoc.importFile(fileFromText('dir-follow.srt', oneSecSrt))).status, 'imported');
+  dirDoc.editText('target', '一二三四五六七八九十一二三四五六七八'); // 18 chars / 1s = 18 CPS
+  assert.equal(dirDoc.getSnapshot().draft.direction, 'en');
+  assert.equal(effectiveSubtitleQaPreset(dirDoc.getSnapshot()), 'latin_standard');
+  const enQa = await dirDoc.runSubtitleQa();
+  assert.ok(enQa);
+  assert.equal(enQa.preset, 'latin_standard');
+  assert.equal(enQa.findings.some(f => f.code === 'cps_exceeded'), false);
+  assert.equal(dirDoc.getSnapshot().subtitleQaPresetChoice, null, 'automatic QA must not lock preset choice');
+
+  dirDoc.setDirection('zh');
+  assert.equal(effectiveSubtitleQaPreset(dirDoc.getSnapshot()), 'cjk_standard');
+  assert.deepEqual(currentSubtitleQaView(dirDoc.getSnapshot()), { status: 'loading', preset: 'cjk_standard' });
+  const zhQa = await dirDoc.runSubtitleQa();
+  assert.ok(zhQa);
+  assert.equal(zhQa.preset, 'cjk_standard');
+  assert.equal(zhQa.findings.some(f => f.code === 'cps_exceeded'), true, '18 CPS must be flagged after switching direction to zh');
+  assert.equal(currentSubtitleQaView(dirDoc.getSnapshot()).status, 'ready');
+  dirDoc.dispose();
+  doc.dispose();
 });

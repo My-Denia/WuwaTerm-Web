@@ -1,5 +1,6 @@
 // Workfile import, save, conflict resolution, and TXT/JSON/Markdown export
 // operations for WorkbenchController. Zero React imports.
+import type { ConsistencyScanResult } from './consistency-lqa.ts';
 import { longFromWorkfile, recordView, segmentInputs } from './long-review.ts';
 import {
   MAX_V3_WORKFILE_BYTES,
@@ -20,11 +21,20 @@ import {
 } from './manuscript.js';
 import { isMarkdownReportExport, renderMarkdownReport, type MarkdownCurrency } from './markdown-report.ts';
 import { emptySemantic } from './semantic-state.js';
+import { structureViews, type StructureView } from './structure-layer.ts';
 import {
+  buildProofsheetSegmentNotes,
+  exportProofsheetDocument,
   exportStructuredDocument,
   isReservedWuwaTermJson,
   parseStructuredFile,
   parseStructuredJson,
+  runSubtitleQaDocument,
+  type ProofsheetDelimiter,
+  type ProofsheetHeaderLocale,
+  type SrtQaData,
+  type SrtQaPreset,
+  type SrtQaThresholdOverrides,
   type StructuredFormatKind,
 } from './structured-formats.ts';
 import { warmupTextKernel } from './structure-worker-client.ts';
@@ -40,12 +50,18 @@ import { semanticExport, semanticFromWorkfile } from './workbench-persistence.ts
 import {
   canonicalOf,
   cleanSnapshot,
+  effectiveSubtitleQaPreset,
+  emptySubtitleQa,
   errorFrom,
   manuscriptBody,
   snapshotMatchesDocument,
   workPresent,
   type WorkbenchHost,
 } from './workbench-store.ts';
+import {
+  isSegmentRowSnapshotCurrent,
+  type SegmentRowSnapshotStamp,
+} from './workbench-segment-filter.ts';
 
 export function shouldConfirmImport(host: WorkbenchHost): boolean {
   const { draft, choices, reports, semantic, basis, importedCanonical, downloadedCanonical, formatEnvelope, paragraphProtection, entityProfiles } = host.getState();
@@ -439,6 +455,241 @@ export async function exportStructured(
       });
     }
     return null;
+  }
+}
+
+export type RunSubtitleQaOptions = {
+  preset?: SrtQaPreset;
+  thresholds?: SrtQaThresholdOverrides | null;
+  reportUntranslated?: boolean;
+  signal?: AbortSignal;
+};
+
+export async function runSubtitleQa(
+  host: WorkbenchHost,
+  options: RunSubtitleQaOptions = {},
+): Promise<SrtQaData | null> {
+  const state = host.getState();
+  const { structuredFormat, draft } = state;
+  if (!structuredFormat || structuredFormat.kind !== 'srt') {
+    host.rt.subtitleQaAbort?.abort();
+    host.rt.subtitleQaAbort = null;
+    host.rt.subtitleQaSeq += 1;
+    if (state.subtitleQa.phase !== 'idle' || state.subtitleQa.data !== null || state.subtitleQa.errorCode !== null) {
+      host.setState({ subtitleQa: emptySubtitleQa() });
+    }
+    return null;
+  }
+  if (host.rt.disposed || options.signal?.aborted) return null;
+
+  host.rt.subtitleQaAbort?.abort();
+  const abort = new AbortController();
+  host.rt.subtitleQaAbort = abort;
+  const seq = ++host.rt.subtitleQaSeq;
+  const onExternalAbort = () => abort.abort();
+  options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+  const startEffectivePreset = effectiveSubtitleQaPreset(state);
+  const preset = options.preset ?? startEffectivePreset;
+  const mineEpoch = host.rt.documentEpoch;
+  const mineSourceRev = state.sourceRevision;
+  const mineTargetRev = state.targetRevision;
+  host.setState({
+    subtitleQa: {
+      ...emptySubtitleQa(),
+      phase: 'running',
+      preset,
+      structuredFormat,
+      documentEpoch: mineEpoch,
+      sourceRevision: mineSourceRev,
+      targetRevision: mineTargetRev,
+      draft,
+    },
+  });
+
+  const isQaStillCurrent = (): boolean => {
+    const live = host.getState();
+    return !host.rt.disposed
+      && !abort.signal.aborted
+      && host.rt.subtitleQaSeq === seq
+      && host.rt.documentEpoch === mineEpoch
+      && live.structuredFormat === structuredFormat
+      && live.draft === draft
+      && effectiveSubtitleQaPreset(live) === startEffectivePreset;
+  };
+
+  try {
+    const data = await runSubtitleQaDocument(structuredFormat, draft.target, {
+      sourceText: draft.source,
+      alignments: draft.alignments,
+      preset,
+      ...(options.thresholds !== undefined ? { thresholds: options.thresholds } : {}),
+      ...(options.reportUntranslated !== undefined ? { reportUntranslated: options.reportUntranslated } : {}),
+      signal: abort.signal,
+    });
+    if (!isQaStillCurrent()) {
+      return null;
+    }
+    host.setState({
+      subtitleQa: {
+        phase: 'ready',
+        preset,
+        data,
+        errorCode: null,
+        documentEpoch: mineEpoch,
+        sourceRevision: mineSourceRev,
+        targetRevision: mineTargetRev,
+        draft,
+        structuredFormat,
+      },
+    });
+    return data;
+  } catch (cause) {
+    if (!isQaStillCurrent()) {
+      return null;
+    }
+    const parsedError = errorFrom(cause, 'structured_kernel_unavailable');
+    host.setState({
+      subtitleQa: {
+        phase: 'error',
+        preset,
+        data: null,
+        errorCode: parsedError?.code ?? 'structured_kernel_unavailable',
+        documentEpoch: mineEpoch,
+        sourceRevision: mineSourceRev,
+        targetRevision: mineTargetRev,
+        draft,
+        structuredFormat,
+      },
+    });
+    return null;
+  } finally {
+    options.signal?.removeEventListener('abort', onExternalAbort);
+    if (host.rt.subtitleQaAbort === abort) {
+      host.rt.subtitleQaAbort = null;
+    }
+  }
+}
+
+export type ExportProofsheetControllerOptions = {
+  delimiter?: ProofsheetDelimiter;
+  includeBom?: boolean;
+  eol?: '\r\n' | '\n';
+  headerLocale?: ProofsheetHeaderLocale;
+  neutralizeFormulas?: boolean;
+  qaPreset?: SrtQaPreset | null;
+  qaThresholds?: SrtQaThresholdOverrides | null;
+  consistencyScan?: ConsistencyScanResult | null;
+  layer1?: readonly StructureView[] | null;
+  /** When true or when `notesStamp` no longer matches live state, drop stale consistency notes and recompute Layer 1 views for the live draft. */
+  notesStale?: boolean;
+  notesStamp?: SegmentRowSnapshotStamp | null;
+  segmentNotes?: Readonly<Record<number, string>> | null;
+  lang?: UiLanguage;
+  signal?: AbortSignal;
+};
+
+export async function exportProofsheet(
+  host: WorkbenchHost,
+  options: ExportProofsheetControllerOptions = {},
+): Promise<ExportArtifact | null> {
+  const state = host.getState();
+  const { structuredFormat, draft } = state;
+  if (!structuredFormat || host.rt.disposed || options.signal?.aborted) return null;
+
+  host.rt.proofsheetExportAbort?.abort();
+  const abort = new AbortController();
+  host.rt.proofsheetExportAbort = abort;
+  const seq = ++host.rt.proofsheetExportSeq;
+  const onExternalAbort = () => abort.abort();
+  options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+  const mineGen = host.rt.docGeneration;
+  const mineEpoch = host.rt.documentEpoch;
+  const lang = options.lang ?? state.lang;
+  const delimiter: ProofsheetDelimiter = options.delimiter ?? ',';
+  const includeBom = options.includeBom ?? (delimiter === ',');
+  const headerLocale: ProofsheetHeaderLocale = options.headerLocale ?? (lang === 'zh' ? 'zh' : 'en');
+  const neutralizeFormulas = options.neutralizeFormulas ?? true;
+  const deferredNotesStale = options.notesStale === true
+    || (options.notesStamp !== undefined && options.notesStamp !== null && !isSegmentRowSnapshotCurrent(state, options.notesStamp));
+  const segmentNotes = options.segmentNotes !== undefined
+    ? options.segmentNotes
+    : buildProofsheetSegmentNotes({
+        slotCount: structuredFormat.slotCount,
+        consistencyScan: deferredNotesStale ? null : options.consistencyScan,
+        layer1: deferredNotesStale || !options.layer1 ? structureViews(draft, state.structure) : options.layer1,
+        lang,
+      });
+  const startEffectivePreset = effectiveSubtitleQaPreset(state);
+  const usedPreset = structuredFormat.kind === 'srt' && options.qaPreset !== null
+    ? (options.qaPreset ?? startEffectivePreset)
+    : null;
+  const qaConfig = usedPreset !== null
+    ? {
+        preset: usedPreset,
+        ...(options.qaThresholds !== undefined ? { thresholds: options.qaThresholds } : {}),
+      }
+    : undefined;
+
+  const isExportStillCurrent = (): boolean => {
+    const live = host.getState();
+    if (
+      host.rt.disposed
+      || abort.signal.aborted
+      || options.signal?.aborted
+      || host.rt.proofsheetExportSeq !== seq
+      || host.rt.docGeneration !== mineGen
+      || host.rt.documentEpoch !== mineEpoch
+      || live.draft !== draft
+      || live.structuredFormat !== structuredFormat
+    ) {
+      return false;
+    }
+    if (usedPreset !== null && effectiveSubtitleQaPreset(live) !== startEffectivePreset) {
+      return false;
+    }
+    return true;
+  };
+
+  try {
+    const result = await exportProofsheetDocument(structuredFormat, draft.target, {
+      sourceText: draft.source,
+      alignments: draft.alignments,
+      segmentNotes,
+      delimiter,
+      includeBom,
+      ...(options.eol !== undefined ? { eol: options.eol } : {}),
+      headerLocale,
+      neutralizeFormulas,
+      ...(qaConfig !== undefined ? { qaConfig } : {}),
+      signal: abort.signal,
+    });
+    if (!isExportStillCurrent()) {
+      return null;
+    }
+    host.setState({
+      error: null,
+      notice: delimiter === '\t' ? 'exportProofsheetTsv' : 'exportProofsheetCsv',
+    });
+    return {
+      filename: result.filename,
+      content: result.content,
+      mimeType: result.mimeType,
+    };
+  } catch (cause) {
+    if (isExportStillCurrent()) {
+      host.setState({
+        error: errorFrom(cause, 'structured_export_alignment_mismatch'),
+        notice: null,
+      });
+    }
+    return null;
+  } finally {
+    options.signal?.removeEventListener('abort', onExternalAbort);
+    if (host.rt.proofsheetExportAbort === abort) {
+      host.rt.proofsheetExportAbort = null;
+    }
   }
 }
 
