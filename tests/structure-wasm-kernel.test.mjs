@@ -654,14 +654,20 @@ test('structure kernel worker reuses one LQA session and one formats document ac
   const originalFetch = globalThis.fetch;
   const originalSelf = globalThis.self;
   let messageHandler = null;
-  const pendingReplies = new Map();
+  // Replies are consumed in request order: `send` is always awaited before the
+  // next request, so no external key ever indexes into a function table.
+  const waiters = [];
   let nextId = 1;
   globalThis.self = {
     addEventListener: (type, fn) => { if (type === 'message') messageHandler = fn; },
     postMessage: message => {
-      const resolve = pendingReplies.get(message.id);
-      pendingReplies.delete(message.id);
-      resolve?.(message);
+      const waiter = waiters.shift();
+      if (!waiter) throw new Error(`unexpected worker reply ${message.id}`);
+      if (message.id !== waiter.id) {
+        waiter.reject(new Error(`worker reply ${message.id} does not match queued request ${waiter.id}`));
+        return;
+      }
+      waiter.resolve(message);
     },
   };
   globalThis.fetch = async () => new Response(wasmBytes, { status: 200 });
@@ -672,11 +678,14 @@ test('structure kernel worker reuses one LQA session and one formats document ac
       expectedSha256: STRUCTURE_KERNEL_WASM_SHA256,
       expectedKernelVersion: STRUCTURE_KERNEL_VERSION,
     };
-    const send = request => new Promise(resolve => {
+    const send = request => new Promise((resolve, reject) => {
       const id = nextId++;
-      pendingReplies.set(id, resolve);
       // Validate before invoking: the handler is installed by the worker module.
-      if (typeof messageHandler !== 'function') throw new Error('worker did not register a message handler');
+      if (typeof messageHandler !== 'function') {
+        reject(new Error('worker did not register a message handler'));
+        return;
+      }
+      waiters.push({ id, resolve, reject });
       messageHandler({ data: { ...base, ...request, id } });
     });
 
