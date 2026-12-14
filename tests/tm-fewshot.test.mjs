@@ -834,7 +834,7 @@ test('BFF proxy strips user-memory-context fields for old Core and forwards + ac
     assert.deepEqual(body.prompt_references, newPromptRefs);
   });
 
-  // 4. Boundary checks for 280 base budget / 420 total budget and invalid wire shapes
+  // 4. Boundary checks for 280 base budget / 720 long-doc total budget and invalid wire shapes
   //    (over cap, >400 scalars, blank including Python Unicode whitespace U+0085/U+001C, NUL/surrogate).
   // Exact 280 base scalars + 140 rendering scalars = 420 total -> valid.
   assert.equal(validTranslationContext({
@@ -856,7 +856,8 @@ test('BFF proxy strips user-memory-context fields for old Core and forwards + ac
       active_entities: ['c'.repeat(41)],
     },
   }), false);
-  // 280 base scalars + 141 rendering scalars = 421 total -> rejected.
+  // long-doc-ledger-v1 widens the total budget to 720: 280 base + 141 rendering = 421 -> valid,
+  // and the widened bound still rejects 721 (280 base + 3 x 120 + 81).
   assert.equal(validTranslationContext({
     document_anchor: {
       topic: 'a'.repeat(120),
@@ -865,6 +866,19 @@ test('BFF proxy strips user-memory-context fields for old Core and forwards + ac
       established_renderings: [
         { source: 's'.repeat(60), target: 't'.repeat(60) },
         { source: 'u'.repeat(11), target: 'v'.repeat(10) },
+      ],
+    },
+  }), true);
+  assert.equal(validTranslationContext({
+    document_anchor: {
+      topic: 'a'.repeat(120),
+      section_heading: 'b'.repeat(120),
+      active_entities: ['c'.repeat(40)],
+      established_renderings: [
+        { source: 's'.repeat(60), target: 't'.repeat(60) },
+        { source: 'u'.repeat(60), target: 'v'.repeat(60) },
+        { source: 'w'.repeat(60), target: 'x'.repeat(60) },
+        { source: 'y'.repeat(41), target: 'z'.repeat(40) },
       ],
     },
   }), false);

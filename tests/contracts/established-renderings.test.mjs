@@ -6,11 +6,17 @@
 // `contracts/established-renderings-v1.json` fails, so a future fixture deletion in
 // Core can never pass here silently. Behavior itself is pinned by
 // `tests/established-renderings-contract.test.mjs`, which needs no backend checkout.
+//
+// A Core advertising `long-doc-ledger-v1` (Core ADR 0026) widens the anchor bound to 12
+// pairs while the vendored snapshot still pins the pre-ledger 6-pair expectation Web
+// extraction uses; that one case is compared against the published bound instead of the
+// snapshot, and every other case stays strictly equal.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { CAPABILITY_LONG_DOC_LEDGER, LONG_DOC_LEDGER_LIMITS } from '../../lib/knowledge-query.js';
 import { requireBackendCheckout } from './backend-source.mjs';
 
 const KNOWN_PRE_FIXTURE_PIN = 'f48597a0a96a96c578f169b853d1f7806d42bc6a';
@@ -22,6 +28,12 @@ function backendHead(root) {
   } catch {
     return null;
   }
+}
+
+function advertisesLongDocLedger(root) {
+  const openapi = JSON.parse(readFileSync(join(root, 'docs', 'api', 'openapi.json'), 'utf8'));
+  const capabilities = openapi.components?.schemas?.CapabilitiesResponseBody?.properties?.capabilities?.items?.enum ?? [];
+  return Array.isArray(capabilities) && capabilities.includes(CAPABILITY_LONG_DOC_LEDGER);
 }
 
 test('vendored established-renderings fixture matches the backend checkout', (t) => {
@@ -40,5 +52,25 @@ test('vendored established-renderings fixture matches the backend checkout', (t)
   }
   const vendored = JSON.parse(readFileSync(new URL('../fixtures/established-renderings-v1.json', import.meta.url), 'utf8'));
   const backend = JSON.parse(readFileSync(backendFixturePath, 'utf8'));
-  assert.deepEqual(vendored, backend);
+  if (!advertisesLongDocLedger(backendRoot)) {
+    assert.deepEqual(vendored, backend);
+    return;
+  }
+  assert.equal(backend.version, vendored.version);
+  assert.equal(backend.function, vendored.function);
+  const backendCases = new Map(backend.cases.map(case_ => [case_.name, case_]));
+  assert.deepEqual(
+    [...backendCases.keys()].sort(),
+    vendored.cases.map(case_ => case_.name).sort(),
+  );
+  for (const vendoredCase of vendored.cases) {
+    const backendCase = backendCases.get(vendoredCase.name);
+    if (vendoredCase.name !== 'established_renderings_cap') {
+      assert.deepEqual(vendoredCase, backendCase, vendoredCase.name);
+      continue;
+    }
+    const cap = LONG_DOC_LEDGER_LIMITS.documentAnchorEstablishedRenderings;
+    assert.equal(backendCase.bounded_expected.length, cap);
+    assert.deepEqual(backendCase.bounded_expected, backendCase.expected.slice(0, cap));
+  }
 });
