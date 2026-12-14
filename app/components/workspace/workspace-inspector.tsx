@@ -1,7 +1,7 @@
 'use client';
 
-import type { Dispatch, ReactNode, SetStateAction } from 'react';
-import type { ConsistencyScanResult, OfficialTermIndex } from '../../../lib/consistency-lqa';
+import { useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
+import type { ConsistencyPropagationRequest, ConsistencyScanResult, OfficialTermIndex } from '../../../lib/consistency-lqa';
 import { fill, msg } from '../../../lib/messages';
 import type { PoolView } from '../../../lib/runtime-store';
 import { semanticMsg } from '../../../lib/semantic-messages';
@@ -12,6 +12,7 @@ import type { TmLexicalTermReference } from '../../../lib/tm-term-promote';
 import type { TmDirection, TmEntry } from '../../../lib/translation-memory';
 import type { UiLanguage } from '../../../lib/ui-language';
 import { currentSubtitleQaView, type WorkbenchController, type WorkbenchSnapshot } from '../../../lib/workbench-controller';
+import { isRunActive } from '../../../lib/workbench-store';
 import type { Span } from '../../../lib/workbench-model';
 import type { SegmentRowSnapshotStamp, SegmentStatusRow } from '../../../lib/workbench-segment-filter';
 import {
@@ -23,10 +24,11 @@ import {
 import { KnowledgeLookup, type KnowledgeLookupPersisted, type KnowledgeLookupRequestManager } from '../knowledge-lookup';
 import { MyMemory, type ApplySuggestionOutcome, type TmDictionaryStatusView, type TmPersistenceAdapter } from '../my-memory';
 import { MyTerms, type MyTermsPersisted, type TermbaseDraftSeed, type TermbaseExternalFeedback } from '../my-terms';
-import { QuickTermLookup, type QuickTermLookupPersisted, type QuickTermLookupRequestManager } from '../quick-term-lookup';
+import { QuickTermLookup, type TermSeed, type QuickTermLookupPersisted, type QuickTermLookupRequestManager } from '../quick-term-lookup';
 import { ConsistencyLqaLayer, StructureLayer, StyleLayer, SubtitleQaLayer, TargetedReviewLayer } from '../review-layers';
 import { SemanticWorkbench } from '../semantic-workbench';
 import { EntityProfilesCard } from './entity-profiles-card';
+import { ConsistencyPreview } from './consistency-preview';
 import { SegmentFilterBar } from './segment-filter-bar';
 
 export type SharedToolsProps = {
@@ -37,7 +39,8 @@ export type SharedToolsProps = {
   lookupPersisted: QuickTermLookupPersisted;
   onLookupPersistedChange: Dispatch<SetStateAction<QuickTermLookupPersisted>>;
   lookupRequestManager: QuickTermLookupRequestManager;
-  onSeedLocalizedTermbase: (item: { sourceLang: 'zh' | 'en'; query: string }) => void;
+  onReturnToSelection?: () => void;
+  onSeedLocalizedTermbase: (item: TermSeed) => void;
   knowledgeOn: boolean;
   knowledgePersisted: KnowledgeLookupPersisted;
   onKnowledgePersistedChange: Dispatch<SetStateAction<KnowledgeLookupPersisted>>;
@@ -129,8 +132,9 @@ function KnowledgePanel({ quick, embedded, tools }: { quick: boolean; embedded?:
   />;
 }
 
-function TermsPanel({ tools }: { tools: SharedToolsProps }) {
+function TermsPanel({ tools, onPreview }: { tools: SharedToolsProps; onPreview?: (entry: TermbaseEntry) => void }) {
   return <MyTerms
+    onPreview={onPreview}
     source={tools.source}
     direction={tools.effectiveTermbaseDirection}
     entries={tools.termbaseEntries}
@@ -223,6 +227,8 @@ type InspectorProps = {
   semanticOn: boolean;
   longDocLedgerOn: boolean;
   layer1Summary: ReturnType<typeof structureSummary>;
+  scanReady: boolean;
+  retryScan: () => void;
   consistencyScan: ConsistencyScanResult;
   consistencyScanError?: boolean;
   layer2: { listed: number; pending: number; high: number; medium: number; low: number; covered: number };
@@ -266,7 +272,7 @@ export function WorkspaceInspector({
   semanticOn,
   longDocLedgerOn,
   layer1Summary,
-  consistencyScan,
+  scanReady, retryScan, consistencyScan,
   consistencyScanError = false,
   layer2,
   termTotal,
@@ -291,6 +297,11 @@ export function WorkspaceInspector({
   const { choices, semantic, phase } = snapshot;
   const subtitleQaView = currentSubtitleQaView(snapshot);
   const isSrt = subtitleQaView.status !== 'hidden';
+  const [preview, setPreview] = useState<{ request: ConsistencyPropagationRequest; key: number } | null>(null);
+  function openPreview(request: ConsistencyPropagationRequest) {
+    setPreview(prev => ({ request, key: (prev?.key ?? 0) + 1 }));
+    onSelectTab('review');
+  }
   const reviewActive = inspectorTab === 'review';
   const reasonText = (item: { reason: string; code?: string }) =>
     ((m.choiceReasons as Record<string, string>)[item.code ?? ''] ?? item.reason);
@@ -344,6 +355,13 @@ export function WorkspaceInspector({
       className="inspector-panel"
       hidden={inspectorTab !== 'review'}
     >
+      {preview && <ConsistencyPreview key={preview.key} doc={doc} snapshot={snapshot} lang={lang}
+        request={preview.request} official={tools.knownOfficialTerms} scan={scanReady ? consistencyScan : null}
+        scanError={consistencyScanError} entries={tools.termbaseEntries}
+        reviewDisabled={snapshot.inFlight || snapshot.translating || isRunActive(snapshot.run, snapshot.pairTranslating)
+          || (pool.kind === 'success' && pool.data.reviews.remaining === 0)}
+        pending={[tools.lookupPersisted.terms, tools.lookupPersisted.localizedTerms].some(state => state?.kind === 'loading')}
+        onClose={() => setPreview(null)} onRetry={() => { retryScan(); openPreview(preview.request); }} />}
       {segmentStatusRows.length > 1 && (
         <SegmentFilterBar
           lang={lang}
@@ -399,13 +417,11 @@ export function WorkspaceInspector({
       />
       <StructureLayer doc={doc} snapshot={snapshot} lang={lang} locate={onJumpTo} active={reviewActive} />
       <ConsistencyLqaLayer
-        doc={doc}
-        snapshot={snapshot}
         lang={lang}
         locate={onJumpTo}
         scan={consistencyScan}
         scanError={consistencyScanError}
-        officialTerms={tools.knownOfficialTerms}
+        onPreview={openPreview}
         active={reviewActive}
       />
       <TargetedReviewLayer doc={doc} snapshot={snapshot} lang={lang} pool={pool} locate={onJumpTo} active={reviewActive} />
@@ -430,9 +446,13 @@ export function WorkspaceInspector({
       className="inspector-panel inspector-stack"
       hidden={inspectorTab !== 'terms'}
     >
+      {tools.onReturnToSelection && <button className="text-button" type="button" onClick={tools.onReturnToSelection}>{m.consistency.back}</button>}
       <LookupPanel quick={false} embedded tools={tools} />
       <KnowledgePanel quick={false} embedded tools={tools} />
-      <TermsPanel tools={tools} />
+      <TermsPanel tools={tools} onPreview={entry => openPreview({
+        kind: 'termbase_drift', entryId: entry.id, source: entry.source, rawTarget: entry.target,
+        expectedTarget: entry.kind === 'do_not_translate' ? entry.source : entry.target, entryKind: entry.kind,
+      })} />
       <EntityProfilesCard
         lang={lang}
         profiles={snapshot.entityProfiles}

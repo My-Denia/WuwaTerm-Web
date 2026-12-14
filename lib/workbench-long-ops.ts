@@ -2,11 +2,12 @@
 // and Layer 1 structure checks for WorkbenchController. Zero React imports.
 import {
   applyConsistencyPatchesToDraft,
-  collectSessionOfficialTerms,
+  extractConsistencySegments,
+  findOfficialTermCollision,
+  normalizeSourceKey,
   planConsistencyPropagation,
   type ConsistencyPropagationRequest,
   type ConsistencyPropagationResult,
-  type KnownOfficialTerm,
   type OfficialTermIndex,
 } from './consistency-lqa.ts';
 import {
@@ -54,7 +55,8 @@ import {
 } from './workbench-segment-filter.ts';
 import { scalarOffset } from './workbench-model.ts';
 import { segmentParagraphs } from './tm-segment.ts';
-import { addParagraphProtection } from './workbench-protection.ts';
+import { validateStructuredSlots } from './structured-formats.ts';
+import { addParagraphProtection, paragraphProtectionNeeded } from './workbench-protection.ts';
 import type {
   Decision, Draft, ParagraphCut, Region, SemanticDecisionCommand, SemanticDecisionResult,
   SemanticState, Span, Splice, TermCandidateRef, TermFindingRef, TermOccurrenceAction,
@@ -563,88 +565,93 @@ export function convertLinesToParagraphs(host: WorkbenchHost, scope?: { side: 's
   return true;
 }
 
-/**
- * Applies a safe, deterministic cross-segment consistency propagation across all uniquely
- * locatable affected segments as a single atomic undo step. Never mutates or pushes undo
- * when zero segments can be safely replaced.
- */
-export async function propagateConsistencyFix(
+/** A plan is bound to immutable document inputs. Applying a subset never replans. */
+export async function previewConsistencyFix(
   host: WorkbenchHost,
   request: ConsistencyPropagationRequest,
-  options: { officialTerms?: OfficialTermIndex | readonly KnownOfficialTerm[] | null } = {},
-): Promise<ConsistencyPropagationResult> {
+  officialTerms: OfficialTermIndex,
+) {
   const state = host.getState();
-  const mineGen = host.rt.docGeneration;
-  const mineEpoch = host.rt.documentEpoch;
-  const expectedDraft = state.draft;
-  const expectedTermbase = host.currentTermbaseEntries();
-  const expectedProtection = state.paragraphProtection;
-  const expectedStructured = state.structuredFormat;
-  const officialTerms = options.officialTerms !== undefined
-    ? options.officialTerms
-    : collectSessionOfficialTerms({
-        reports: state.reports,
-        longRecords: state.semantic.long.records,
-        documentPromptReference: state.documentPromptReference,
-        segmentPromptReferences: state.segmentPromptReferences,
-      });
-
-  const plan = await planConsistencyPropagation(expectedDraft, request, {
-    termbaseEntries: expectedTermbase,
-    officialTerms,
+  const generation = host.rt.docGeneration;
+  const epoch = host.rt.documentEpoch;
+  const entries = host.currentTermbaseEntries();
+  const { draft, paragraphProtection, structuredFormat } = state;
+  const collision = findOfficialTermCollision({ source: request.source, direction: draft.direction }, officialTerms);
+  if (structuredFormat) {
+    const slots = await validateStructuredSlots(structuredFormat, draft.target, {
+      sourceText: draft.source, alignments: draft.alignments,
+      expectedRawSha256: structuredFormat.rawSha256,
+      expectedSourceSlotsSha256: structuredFormat.sourceSlotsSha256,
+    });
+    if (!slots.valid || slots.slot_count !== structuredFormat.slotCount) throw new Error('structured_export_alignment_mismatch');
+  }
+  const segments = new Map(extractConsistencySegments(draft).map(seg => [seg.index, seg]));
+  // Official terms suppress drift findings. Count matching source segments here without
+  // submitting a personal replacement for them, even if it equals the official rendering.
+  const sourceKey = normalizeSourceKey(request.source.normalize('NFKC'));
+  const plan = collision ? {
+    patches: [], appliedSegments: [], truncated: false,
+    skippedSegments: [...segments.values()]
+      .filter(seg => normalizeSourceKey(seg.source.normalize('NFKC')).includes(sourceKey))
+      .map(seg => ({ segmentIndex: seg.index, reason: 'official_collision' as const })),
+  } : await planConsistencyPropagation(draft, request, {
+    termbaseEntries: entries, officialTerms, paragraphProtection,
   });
-
-  // Revalidate document, termbase, protection, and structured state after async WASM call.
-  const live = host.getState();
-  if (
-    host.rt.disposed
-    || host.rt.docGeneration !== mineGen
-    || host.rt.documentEpoch !== mineEpoch
-    || live.draft !== expectedDraft
-    || live.paragraphProtection !== expectedProtection
-    || live.structuredFormat !== expectedStructured
-    || host.currentTermbaseEntries() !== expectedTermbase
-  ) {
-    return {
-      applied: 0,
-      skipped: 0,
-      appliedSegments: [],
-      skippedSegments: [],
-    };
-  }
-
-  if (plan.patches.length === 0) {
-    return {
-      applied: 0,
-      skipped: plan.skippedSegments.length,
-      appliedSegments: [],
-      skippedSegments: plan.skippedSegments,
-    };
-  }
-
-  const applied = applyConsistencyPatchesToDraft(live.draft, plan.patches);
-  if (applied.appliedCount === 0) {
-    return {
-      applied: 0,
-      skipped: plan.skippedSegments.length,
-      appliedSegments: [],
-      skippedSegments: plan.skippedSegments,
-    };
-  }
-
-  host.commit({
-    draft: applied.draft,
-    invalidated: applied.invalidated,
-    ...(applied.singleSplice ? { splices: { target: applied.singleSplice } } : {}),
-    notice: 'consistencyPropagated',
-  });
-
-  return {
-    applied: applied.appliedCount,
-    skipped: plan.skippedSegments.length,
-    appliedSegments: applied.appliedSegments,
-    skippedSegments: plan.skippedSegments,
+  const current = (official: OfficialTermIndex) => {
+    const live = host.getState();
+    return !host.rt.disposed && host.rt.docGeneration === generation && host.rt.documentEpoch === epoch
+      && live.draft === draft && live.paragraphProtection === paragraphProtection
+      && live.structuredFormat === structuredFormat && live.formatEnvelope === state.formatEnvelope
+      && live.reports === state.reports && live.semantic.long.records === state.semantic.long.records
+      && live.documentPromptReference === state.documentPromptReference
+      && live.segmentPromptReferences === state.segmentPromptReferences
+      && host.currentTermbaseEntries() === entries && official === officialTerms;
   };
+  const apply = (selected: ReadonlySet<number>, official: OfficialTermIndex): ConsistencyPropagationResult | null => {
+    if (!current(official) || collision || plan.truncated) return null;
+    const patches = plan.patches.filter(p => selected.has(p.segmentIndex)).sort((a, b) => a.docSpan.start - b.docSpan.start);
+    if (!patches.length || patches.some(p => /[\r\n]/.test(p.oldSurface + p.replacement))) return null;
+    const applied = applyConsistencyPatchesToDraft(draft, patches);
+    // Reject the whole selection on a failed slice check or overlapping patches.
+    if (applied.appliedCount !== patches.length || (structuredFormat && applied.invalidated.length)) return null;
+    // The controller's default single splice would mark unchecked paragraphs between edits as manual.
+    const touched = new Set<number>();
+    if (paragraphProtectionNeeded(state)) {
+      const paragraphs = segmentParagraphs(draft.target);
+      let cursor = 0;
+      for (const patch of patches) {
+        while (cursor < paragraphs.length && paragraphs[cursor].end <= patch.docSpan.start) cursor++;
+        if (cursor < paragraphs.length) touched.add(paragraphs[cursor].index);
+      }
+    }
+    const { items } = segmentInputs(applied.draft);
+    const review = new Set<number>();
+    let delta = 0;
+    for (const patch of patches) {
+      const start = patch.docSpan.start + delta;
+      const end = start + chars(patch.replacement).length;
+      delta += end - start - (patch.docSpan.end - patch.docSpan.start);
+      for (const { pair, range } of items) {
+        if (pair.status === 'ready' && range.target_end > start && range.target_start < end) review.add(pair.index);
+      }
+    }
+    host.commit({
+      draft: applied.draft,
+      invalidated: applied.invalidated,
+      ...(applied.singleSplice ? { splices: { target: applied.singleSplice } } : {}),
+      notice: 'consistencyPropagated',
+      ...(touched.size ? { extraPatch: () => ({
+        paragraphProtection: addParagraphProtection(paragraphProtection, applied.draft.target, [...touched], 'manual'),
+        untouchedMachineTargetSegments: state.untouchedMachineTargetSegments.filter(i => !touched.has(i)),
+      }) } : {}),
+    });
+    return {
+      applied: applied.appliedCount, appliedSegments: applied.appliedSegments,
+      skipped: plan.skippedSegments.length, skippedSegments: plan.skippedSegments,
+      reviewIndices: [...review],
+    };
+  };
+  return { plan, segments, collision, current, apply };
 }
 
 export type AutoPropagateResult = {

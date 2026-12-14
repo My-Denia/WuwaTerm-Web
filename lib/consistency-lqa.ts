@@ -1,5 +1,5 @@
 // Thin async WASM adapter for zero-LLM cross-segment consistency LQA scanning
-// and safe deterministic one-click propagation backed by the shared Core Rust
+// and safe deterministic previewed propagation backed by the shared Core Rust
 // text kernel (`consistency-lqa-v1`, 0.3.0), plus synchronous session
 // official-term collision helpers shared by MyTerms UI and termbase CSV import.
 // Zero third-party libraries, zero React imports.
@@ -16,6 +16,7 @@ import {
   cleanControlText,
   scalarCount,
 } from './text-surface-helpers.ts';
+import { protectedParagraphIndices } from './workbench-protection.ts';
 import { segmentParagraphs } from './tm-segment.ts';
 import type {
   AnchorHarvest,
@@ -26,6 +27,7 @@ import type {
 import {
   scalarOffset,
   type Draft,
+  type ParagraphProtectionEntry,
   type PromptReferenceRecord,
   type ScalarOffset,
   type Snapshot,
@@ -302,6 +304,7 @@ export type ConsistencyIssue = SourceInconsistencyIssue | TermbaseDriftIssue;
 export type ConsistencyScanOptions = {
   termbaseEntries?: readonly TermbaseEntry[];
   officialTerms?: OfficialTermIndex | readonly KnownOfficialTerm[] | null;
+  paragraphProtection?: readonly ParagraphProtectionEntry[];
   protectedSegments?: ReadonlySet<number> | null;
   signal?: AbortSignal;
 };
@@ -355,6 +358,7 @@ export type ConsistencyPropagationPlan = {
 };
 
 export type ConsistencyPropagationResult = {
+  reviewIndices: number[];
   applied: number;
   skipped: number;
   appliedSegments: number[];
@@ -717,16 +721,30 @@ export async function scanConsistencySegments(
   };
 }
 
+// An explicit alignment can cover several paragraphs, or just part of one.
+function withProtection(draft: Draft, segments: readonly ConsistencySegment[], options: ConsistencyScanOptions) {
+  if (!options.paragraphProtection?.length) return options;
+  const locked = protectedParagraphIndices(options.paragraphProtection, draft.target);
+  const paragraphs = segmentParagraphs(draft.target).filter(p => locked.has(p.index));
+  const protectedSegments = new Set(options.protectedSegments);
+  let cursor = 0;
+  for (const seg of segments) {
+    while (cursor < paragraphs.length && paragraphs[cursor].end <= seg.targetStart) cursor++;
+    if (cursor < paragraphs.length && paragraphs[cursor].start < seg.targetEnd) protectedSegments.add(seg.index);
+  }
+  return { ...options, protectedSegments };
+}
+
 /** Runs the full 0-LLM cross-segment consistency LQA scan directly on a workbench `Draft`. */
 export function scanConsistencyLqa(
   draft: Draft,
   options: ConsistencyScanOptions = {},
 ): Promise<ConsistencyScanResult> {
   const segments = extractConsistencySegments(draft);
-  return scanConsistencySegments(segments, draft.direction, options);
+  return scanConsistencySegments(segments, draft.direction, withProtection(draft, segments, options));
 }
 
-// ---- Safe Deterministic One-Click Propagation ----
+// ---- Safe Deterministic Propagation ----
 
 /**
  * Computes an exact, deterministic propagation plan on the LIVE draft via the
@@ -743,7 +761,7 @@ export async function planConsistencyPropagation(
     return { patches: [], appliedSegments: [], skippedSegments: [] };
   }
 
-  const { snapshot, sentEntries } = buildLqaSnapshot(segments, draft.direction, options);
+  const { snapshot, sentEntries } = buildLqaSnapshot(segments, draft.direction, withProtection(draft, segments, options));
   let source = '';
   let replacement = '';
 
@@ -813,25 +831,8 @@ export async function planConsistencyPropagation(
     },
     options.signal,
   );
-  if (!res.ok) {
-    return { patches: [], appliedSegments: [], skippedSegments: [] };
-  }
-
+  if (!res.ok) throw new Error(`consistency_lqa_plan_failed:${res.error.code}`);
   const data = res.data;
-  if (
-    !explicitSelection
-    && data.patches.length === 0
-    && data.skipped.length > 0
-    && data.skipped.every(
-      item =>
-        item.reason === 'stale_selection'
-        || item.reason === 'official_collision'
-        || item.reason === 'empty_replacement',
-    )
-  ) {
-    return { patches: [], appliedSegments: [], skippedSegments: [], truncated: data.truncated };
-  }
-
   const patches: ConsistencySegmentPatch[] = [];
   const appliedSegments: number[] = [];
   for (const patch of data.patches) {

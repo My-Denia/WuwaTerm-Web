@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { TERMBASE_LIMITS } from '../../../lib/generated/termbase-contract';
+import { localizedTermPair } from '../../../lib/localized-terms';
+import type { TermSeed } from '../quick-term-lookup';
 import { fill, msg } from '../../../lib/messages';
 import {
   inferDirection,
@@ -121,21 +123,22 @@ export function useTermbaseWorkspace(options: {
     });
   }, [promoteToTermbase, effectiveTermbaseDirection]);
 
-  const seedLocalizedTermbaseDraft = useCallback((item: { sourceLang: 'zh' | 'en'; query: string }) => {
-    // Hard isolation (ADR 0021 / ADR 0028): only Chinese or English surfaces may prefill wuwaterm-termbase-v1.
-    if (item.sourceLang !== 'zh' && item.sourceLang !== 'en') return;
-    const trimmed = item.query.trim();
-    if (!trimmed) return;
+  const seedLocalizedTermbaseDraft = useCallback((item: TermSeed) => {
+    const pair = 'zh' in item ? localizedTermPair(item, effectiveTermbaseDirection)
+      : item.sourceLang === 'zh' || item.sourceLang === 'en'
+        ? { source: item.query.trim(), target: '', direction: item.sourceLang === 'zh' ? 'en' as const : 'zh' as const }
+        : null;
+    if (!pair?.source) return;
     const m = msg(lang);
-    const targetDirection: TermbaseDirection = item.sourceLang === 'zh' ? 'en' : 'zh';
-    const scalarCount = Array.from(trimmed).length;
-    const feedback = scalarCount > TERMBASE_LIMITS.source.max
+    const field = Array.from(pair.source).length > TERMBASE_LIMITS.source.max ? 'source' : 'target';
+    const scalarCount = Array.from(pair[field]).length;
+    const feedback = scalarCount > TERMBASE_LIMITS[field].max
       ? {
           kind: 'error' as const,
           text: fill(m.termbase.errors.prefillSourceTooLong, {
-            field: m.termbase.fieldSource,
+            field: field === 'source' ? m.termbase.fieldSource : m.termbase.fieldTarget,
             current: scalarCount,
-            max: TERMBASE_LIMITS.source.max,
+            max: TERMBASE_LIMITS[field].max,
           }),
         }
       : { kind: 'notice' as const, text: m.termbase.notices.prefilled };
@@ -147,14 +150,12 @@ export function useTermbaseWorkspace(options: {
     // Attach feedback to the seed so MyTerms only displays it after the seed is applied (protecting unsaved drafts).
     setTermbaseDraftSeed({
       key: seedKey,
-      source: trimmed,
-      target: '',
-      direction: targetDirection,
+      ...pair,
       kind: 'community_term',
       note: '',
       feedback,
     });
-  }, [lang, quick, onOpenTermsInspector]);
+  }, [lang, quick, onOpenTermsInspector, effectiveTermbaseDirection]);
 
   return {
     termbaseEntries,

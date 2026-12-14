@@ -6,6 +6,7 @@ import {
   LOCALIZED_MATCH_KINDS,
   LOCALIZED_SOURCE_LANGS,
   filterExactLocalizedMatches,
+  localizedTermPair,
   validLocalizedTermCandidatesBody,
   validLocalizedTermsBody,
 } from '../lib/localized-terms.js';
@@ -583,6 +584,13 @@ test('strict exact and candidate validators stay disjoint on match_kind and filt
   assert.equal(validLocalizedTermCandidatesBody({
     query: '音骸', source_lang: 'ja', matches: [{ ...candExact, extra: true }], request_id: 'r2',
   }, { query: '音骸', sourceLang: 'ja', limit: 5 }), false);
+
+  // Selecting a candidate transfers only the complete pair, never the original query or other surfaces.
+  assert.deepEqual(localizedTermPair({ ...candPrefix, query: '音骸' }, 'en'),
+    { source: '声骸共鸣', target: 'Echo Resonance', direction: 'en' });
+  assert.deepEqual(localizedTermPair({ ...candContains, query: '에코' }, 'zh'),
+    { source: 'Resonating Echo', target: '共鸣音骸', direction: 'zh' });
+  assert.equal(localizedTermPair({ ...candExact, en: '' }, 'zh'), null);
 
   // Official-term conflict index isolation: only exact hits pass through.
   assert.deepEqual(filterExactLocalizedMatches([exactMatch]), [exactMatch]);

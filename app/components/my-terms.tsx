@@ -74,6 +74,7 @@ type Props = {
   setEntries: Dispatch<SetStateAction<TermbaseEntry[]>>;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
+  onPreview?: (entry: TermbaseEntry) => void;
   draftSeed?: TermbaseDraftSeed | null;
   externalFeedback?: TermbaseExternalFeedback | null;
   /** Optional parent-owned state so unsaved form drafts survive quick <-> manuscript layout switches. */
@@ -93,7 +94,7 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
  * explicit opt-in and only to a backend that supports personal references.
  * Matches follow the current source text and direction. Import and export are explicit file actions.
  */
-export function MyTerms({ source, direction, entries, setEntries, open: controlledOpen, onOpenChange, draftSeed, externalFeedback, persisted, onPersistedChange, knownOfficialTerms }: Props) {
+export function MyTerms({ onPreview, source, direction, entries, setEntries, open: controlledOpen, onOpenChange, draftSeed, externalFeedback, persisted, onPersistedChange, knownOfficialTerms }: Props) {
   const { lang } = useUiLanguage();
   const t = msg(lang).termbase;
   const [localOpen, setLocalOpen] = useState(false);
@@ -409,6 +410,10 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
     const validated = validateTermbase({ format: TERMBASE_FORMAT, schema_version: 1, updated_at: stamp, entries: next }).entries;
     entriesRef.current = validated;
     setEntries(validated);
+    if ((event.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'preview') {
+      const saved = editing === null ? validated.at(-1) : validated.find(entry => entry.id === editing);
+      if (saved) onPreview?.(saved);
+    }
     setState(prev => ({ ...prev, editing: null, draft: BLANK, pendingSeed: null, feedback: { kind: 'notice', text: editing === null ? t.notices.added : t.notices.updated } }));
   }
 
@@ -564,6 +569,7 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
         <input id="my-terms-note" value={draft.note} autoComplete="off" onChange={e => setDraft({ ...draft, note: e.target.value })} />
         <div className="my-terms-actions">
           <button type="submit">{editing === null ? t.add : t.update}</button>
+          {onPreview && <button type="submit" value="preview" disabled={formDirection !== direction}>{msg(lang).consistency.savePreview}</button>}
           {editing !== null && <button type="button" className="secondary-button" onClick={cancelEdit}>{t.cancelEdit}</button>}
         </div>
       </form>
