@@ -215,6 +215,7 @@ export class WorkbenchController {
       tmPrepareAbort: null,
       tmPrepareGeneration: 0,
       tmSimilarIndex: null,
+      establishedRenderingsCache: null,
       runGeneration: 0,
       runAbort: null,
       inflight: null,
@@ -364,6 +365,7 @@ export class WorkbenchController {
     this.rt.tmPrepareGeneration += 1;
     this.rt.inflight = null;
     this.rt.translateRun = null;
+    this.rt.establishedRenderingsCache = null;
     this.translationBaselines.clear();
   }
 
@@ -479,6 +481,7 @@ export class WorkbenchController {
     this.rt.structureWorker = null;
     this.rt.targetedAbort?.abort();
     this.rt.targetedAbort = null;
+    this.rt.establishedRenderingsCache = null;
     this.translationBaselines.clear();
   }
 
@@ -669,6 +672,7 @@ export class WorkbenchController {
         delete this.rt.translateRun.staged.segmentPromptReferences;
       }
     }
+    this.rt.establishedRenderingsCache = null;
     this.setState({ documentPromptReference: null, segmentPromptReferences: {} });
   }
   setNotice(notice: NoticeState): void { this.setState({ notice }); }

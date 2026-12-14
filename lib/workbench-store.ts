@@ -1,5 +1,10 @@
 // Shared store types, constants, pure manuscript helpers, and internal host
 // contract for the WuwaTerm workbench controller submodules. Zero React imports.
+import type {
+  DocumentAnchorRenderingPayload,
+  EstablishedRenderingAccumulator,
+  EstablishedRenderingPromptRef,
+} from './document-anchor.ts';
 import {
   CAPABILITY_KNOWLEDGE_RETRIEVAL,
   CAPABILITY_PROMPT_REFERENCES,
@@ -224,6 +229,14 @@ export type TranslateRunPlan = {
   tmBasis?: TmServiceBasis;
   /** Prompt references returned for each completed step index in this run, used to accumulate established_renderings. */
   stepPromptReferences?: Record<number, readonly PromptReferenceItem[]>;
+  /** Lazily cached segmented source slices for `blank` runs so per-step context building avoids re-slicing. */
+  cachedBlankSegments?: string[];
+  /** Lazily cached segmented prefix/tail slices for `partial_prefix` runs. */
+  cachedPartialSegments?: {
+    prefixSegments: string[];
+    prefixTargetSegments: string[];
+    tailSegments: string[];
+  };
   /**
    * Deferred commit for `sourceDirtyForTranslation` incremental updates: keeps the user's
    * existing target untouched in the editor until the first untranslated segment succeeds.
@@ -256,6 +269,19 @@ export type CommitInput = {
   extraPatch?: (nextSemantic: SemanticState, serial: number | null) => Partial<WorkbenchSnapshot>;
 };
 
+export type CachedEstablishedRenderingSegment = {
+  source: string;
+  target: string;
+  promptReferences: readonly EstablishedRenderingPromptRef[] | null;
+};
+
+export type EstablishedRenderingsCache = {
+  direction: 'en' | 'zh';
+  explicit: readonly DocumentAnchorRenderingPayload[];
+  segments: CachedEstablishedRenderingSegment[];
+  accumulator: EstablishedRenderingAccumulator;
+};
+
 export type WorkbenchRuntimeState = {
   disposed: boolean;
   docAbort: AbortController | null;
@@ -275,6 +301,7 @@ export type WorkbenchRuntimeState = {
   tmPrepareAbort: AbortController | null;
   tmPrepareGeneration: number;
   tmSimilarIndex: { entries: readonly TmEntry[]; index: TmSimilarIndex } | null;
+  establishedRenderingsCache: EstablishedRenderingsCache | null;
   runGeneration: number;
   runAbort: AbortController | null;
   inflight: { key: string; attempt: number } | null;
