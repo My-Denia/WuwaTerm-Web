@@ -5,6 +5,7 @@ import type {
   ConsistencyPropagationRequest, ConsistencyPropagationResult, ConsistencyScanResult,
   ConsistencySkippedReason, OfficialTermIndex,
 } from '../../../lib/consistency-lqa';
+import { isLong } from '../../../lib/long-review';
 import { fill, msg } from '../../../lib/messages';
 import type { TermbaseEntry } from '../../../lib/termbase';
 import type { UiLanguage } from '../../../lib/ui-language';
@@ -56,6 +57,8 @@ export function ConsistencyPreview({ doc, snapshot, lang, request, official, sca
   const close = <button type="button" className="text-button" onClick={onClose}>{c.close}</button>;
   if (done) {
     const { result, live } = done;
+    const n = result.reviewIndices.length;
+    const reviewLabel = !isLong(live.draft) ? c.recheckAll : n === 1 ? c.recheckOne : fill(c.recheck, { n });
     const unchanged = live.draft === snapshot.draft && live.history === snapshot.history;
     return <section className="layer-panel term-preview" data-testid="term-applied">
       <h3 ref={title} tabIndex={-1}>{fill(c.done, { n: result.applied })}</h3>
@@ -63,8 +66,8 @@ export function ConsistencyPreview({ doc, snapshot, lang, request, official, sca
         : scan ? fill(c.remaining, { n: scan.issues.length }) : c.pending}</p>
       <div className="term-actions">
         {unchanged && <button type="button" className="secondary-button" onClick={() => { doc.undo(); onClose(); }}>{c.undo}</button>}
-        {unchanged && result.reviewIndices.length > 0 && <button type="button" className="primary-button"
-          disabled={reviewDisabled} onClick={() => doc.startTermRun(result.reviewIndices)}>{fill(c.recheck, { n: result.reviewIndices.length })}</button>}
+        {unchanged && n > 0 && <button type="button" className="primary-button"
+          disabled={reviewDisabled} onClick={() => doc.startTermRun(result.reviewIndices)}>{reviewLabel}</button>}
         {close}
       </div>
     </section>;
@@ -74,6 +77,7 @@ export function ConsistencyPreview({ doc, snapshot, lang, request, official, sca
   const selected = new Set(patches.map(p => p.segmentIndex).filter(i => !excluded.has(i)));
   const counts = new Map<ConsistencySkippedReason, number>();
   for (const { reason } of preview?.plan.skippedSegments ?? []) counts.set(reason, (counts.get(reason) ?? 0) + 1);
+  const notes = [...counts].map(([reason, n]) => `${c.reasons[reason]} × ${n}`);
   const collision = preview?.collision;
   const warning = !snapshot.draft.source.trim() || !snapshot.draft.target.trim() ? c.empty : stale ? c.stale : scanError || failed ? c.propagateFailed
     : scan?.truncated || preview?.plan.truncated ? c.scanTruncated
@@ -82,10 +86,10 @@ export function ConsistencyPreview({ doc, snapshot, lang, request, official, sca
   return <section className="layer-panel term-preview" data-testid="term-preview">
     <h3 ref={title} tabIndex={-1}>{fill(c.preview, { source: request.source, target })}</h3>
     {warning ? <p role="status">{warning}</p> : collision
-      ? <p role="status">{c.reasons.official_collision} × {counts.get('official_collision') ?? 0} (official_collision) · <a href="#term-track-title">{fill(c.collision, { zh: collision.zh, en: collision.en })}</a></p>
+      ? <p role="status" data-skip-reason="official_collision">{c.reasons.official_collision} × {counts.get('official_collision') ?? 0} · <a href="#term-track-title">{fill(c.collision, { zh: collision.zh, en: collision.en })}</a></p>
       : <>
         <strong>{fill(c.selected, { n: selected.size, total: patches.length, skip: preview?.plan.skippedSegments.length ?? 0 })}</strong>
-        <p className="track-note">{[...counts].map(([reason, n]) => `${c.reasons[reason]} × ${n}`).join(' · ')} {c.ignoredNote}</p>
+        <p className="track-note">{[...notes, c.ignoredNote].join(' · ')}</p>
         {!patches.length && <p>{c.empty}</p>}
         <div className="term-patches">
           {patches.map(p => <label key={p.segmentIndex}>

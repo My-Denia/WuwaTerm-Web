@@ -41,7 +41,7 @@ for (const [name, width, height] of [['desktop', 1440, 900], ['mobile', 390, 844
     await page.getByRole('button', { name: '保存并预览全稿' }).press('Enter');
     const preview = page.getByTestId('term-preview');
     await expect(preview.getByRole('checkbox')).toHaveCount(12);
-    await expect(preview).toContainText('未定位到旧译 × 1');
+    await expect(preview).toContainText('未定位到旧译 × 1 · 未单独记录忽略状态。');
     await capture('preview', preview);
     await fillEditor(page, '#review-target', target + '!');
     await expect(preview.getByRole('button', { name: /应用所选/ })).toBeDisabled();
@@ -52,11 +52,11 @@ for (const [name, width, height] of [['desktop', 1440, 900], ['mobile', 390, 844
     await preview.getByRole('button', { name: '应用所选（11）' }).press('Enter');
     const done = page.getByTestId('term-applied');
     await expect(done).toContainText('剩余');
-    await expect(done).toContainText('复核改动的 1 段');
+    await expect(done).toContainText('复核全稿');
     await expectEditorValue(page, '#review-target', target.replaceAll('Yanyang', 'Yangyang').replace('Yangyang', 'Yanyang'));
     expect(rec.reviews).toHaveLength(0);
     await capture('applied', done);
-    await done.getByRole('button', { name: '复核改动的 1 段' }).press('Enter');
+    await done.getByRole('button', { name: '复核全稿' }).press('Enter');
     await expect.poll(() => rec.reviews.length).toBe(1);
     await done.getByRole('button', { name: '撤回本批改动' }).press('Enter');
     await expectEditorValue(page, '#review-target', target);
@@ -71,7 +71,9 @@ for (const [name, width, height] of [['desktop', 1440, 900], ['mobile', 390, 844
     await choose.click();
     await page.locator('.term-lookup .clear-input').click();
     await page.getByRole('button', { name: '保存并预览全稿' }).click();
-    await expect(preview).toContainText('official_collision');
+    const collision = preview.locator('[data-skip-reason="official_collision"]');
+    await expect(collision).toContainText('官方同源词');
+    await expect(collision).not.toContainText('official_collision');
     await expect(preview.getByRole('button', { name: /应用所选/ })).toBeDisabled();
     await expectEditorValue(page, '#review-target', target);
     expect(errors).toEqual([]);
