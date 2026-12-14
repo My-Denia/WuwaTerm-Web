@@ -252,6 +252,32 @@ function reassembleSlots(slotValues: readonly string[], meta: SlotSplitMeta): st
   return restoreInternalNewlines(out, meta.internalEol);
 }
 
+/**
+ * Consumes `meta.slotCount` paragraph slots from `targetSlots` starting at `cursor`.
+ * When this is the final entry and extra target paragraphs exist, appends them to
+ * the final slot rather than silently discarding user text.
+ */
+function consumeTargetSlots(
+  targetSlots: readonly string[],
+  cursor: number,
+  meta: SlotSplitMeta,
+  totalSlotCount: number,
+): string | null {
+  const needed = meta.slotCount;
+  if (targetSlots.length === 0 || cursor >= targetSlots.length) return null;
+  const taken: string[] = [];
+  for (let s = 0; s < needed; s += 1) {
+    const idx = cursor + s;
+    if (idx >= targetSlots.length || targetSlots[idx].trim().length === 0) return null;
+    taken.push(targetSlots[idx]);
+  }
+  if (cursor + needed === totalSlotCount && targetSlots.length > totalSlotCount) {
+    const extras = targetSlots.slice(totalSlotCount);
+    taken[taken.length - 1] = `${taken[taken.length - 1]}\n${extras.join('\n')}`;
+  }
+  return reassembleSlots(taken, meta);
+}
+
 function extractParagraphTexts(text: string): string[] {
   if (!text) return [];
   const chars = Array.from(text);
@@ -435,35 +461,10 @@ function exportSrt(
       continue;
     }
 
-    const needed = cue.slotMeta.slotCount;
-    let translatedText: string | null = null;
-    if (hasAnyTarget && slotCursor < targetSlots.length) {
-      const taken: string[] = [];
-      let allPresent = true;
-      for (let s = 0; s < needed; s += 1) {
-        const idx = slotCursor + s;
-        if (idx < targetSlots.length && targetSlots[idx].trim().length > 0) {
-          taken.push(targetSlots[idx]);
-        } else {
-          allPresent = false;
-        }
-      }
-      if (allPresent && taken.length === needed) {
-        // If this is the very last translatable cue and extra target paragraphs exist, keep them inside the last cue rather than silently dropping user work.
-        const isLastTranslatable = slotCursor + needed === envelope.slotCount;
-        if (isLastTranslatable && targetSlots.length > envelope.slotCount) {
-          const extras = targetSlots.slice(envelope.slotCount);
-          taken[taken.length - 1] = `${taken[taken.length - 1]}\n${extras.join('\n')}`;
-        }
-        translatedText = reassembleSlots(taken, cue.slotMeta);
-        exportedCount += 1;
-      } else {
-        untranslatedCount += 1;
-      }
-    } else {
-      untranslatedCount += 1;
-    }
-    slotCursor += needed;
+    const translatedText = consumeTargetSlots(targetSlots, slotCursor, cue.slotMeta, envelope.slotCount);
+    if (translatedText !== null) exportedCount += 1;
+    else untranslatedCount += 1;
+    slotCursor += cue.slotMeta.slotCount;
 
     const originalFormatted = restoreInternalNewlines(cue.originalText, envelope.eol);
     let bodyText: string;
@@ -599,9 +600,9 @@ function parseRfc4180Rows(body: string, delimiter: ',' | '\t'): { rows: CsvRowEn
   while (pos < len) {
     const cellStart = pos;
     let value = '';
+    const isQuoted = body.charCodeAt(pos) === 0x22;
 
-    if (body.charCodeAt(pos) === 0x22) {
-      // Quoted field
+    if (isQuoted) {
       pos += 1;
       let closed = false;
       while (pos < len) {
@@ -623,46 +624,9 @@ function parseRfc4180Rows(body: string, delimiter: ',' | '\t'): { rows: CsvRowEn
       if (!closed) {
         throw new StructuredFormatError('structured_invalid_csv');
       }
-      const rawCell = body.slice(cellStart, pos);
-      rawCells.push(rawCell);
+      rawCells.push(body.slice(cellStart, pos));
       values.push(value);
-
-      if (pos < len) {
-        const next = body[pos];
-        if (next === delimiter) {
-          pos += 1;
-          // Trailing delimiter at EOF produces one final empty field on this row.
-          if (pos === len) {
-            rawCells.push('');
-            values.push('');
-            rows.push({ rawCells, values, rowEol: '' });
-            rawCells = [];
-            values = [];
-          }
-          continue;
-        }
-        if (next === '\r' && pos + 1 < len && body[pos + 1] === '\n') {
-          pos += 2;
-          rows.push({ rawCells, values, rowEol: '\r\n' });
-          rawCells = [];
-          values = [];
-          continue;
-        }
-        if (next === '\n') {
-          pos += 1;
-          rows.push({ rawCells, values, rowEol: '\n' });
-          rawCells = [];
-          values = [];
-          continue;
-        }
-        throw new StructuredFormatError('structured_invalid_csv');
-      } else {
-        rows.push({ rawCells, values, rowEol: '' });
-        rawCells = [];
-        values = [];
-      }
     } else {
-      // Unquoted field
       while (pos < len) {
         const ch = body[pos];
         if (ch === delimiter || ch === '\n' || ch === '\r') break;
@@ -674,46 +638,36 @@ function parseRfc4180Rows(body: string, delimiter: ',' | '\t'): { rows: CsvRowEn
       const rawCell = body.slice(cellStart, pos);
       rawCells.push(rawCell);
       values.push(rawCell);
+    }
 
-      if (pos < len) {
-        const next = body[pos];
-        if (next === delimiter) {
-          pos += 1;
-          if (pos === len) {
-            rawCells.push('');
-            values.push('');
-            rows.push({ rawCells, values, rowEol: '' });
-            rawCells = [];
-            values = [];
-          }
-          continue;
-        }
-        if (next === '\r' && pos + 1 < len && body[pos + 1] === '\n') {
-          pos += 2;
-          rows.push({ rawCells, values, rowEol: '\r\n' });
-          rawCells = [];
-          values = [];
-          continue;
-        }
-        if (next === '\n') {
-          pos += 1;
-          rows.push({ rawCells, values, rowEol: '\n' });
-          rawCells = [];
-          values = [];
-          continue;
-        }
-        if (next === '\r') {
-          pos += 1;
-          rows.push({ rawCells, values, rowEol: '\n' });
-          rawCells = [];
-          values = [];
-          continue;
-        }
-      } else {
+    if (pos >= len) {
+      rows.push({ rawCells, values, rowEol: '' });
+      rawCells = [];
+      values = [];
+      break;
+    }
+    const next = body[pos];
+    if (next === delimiter) {
+      pos += 1;
+      if (pos === len) {
+        rawCells.push('');
+        values.push('');
         rows.push({ rawCells, values, rowEol: '' });
         rawCells = [];
         values = [];
       }
+    } else if (next === '\r' && pos + 1 < len && body[pos + 1] === '\n') {
+      pos += 2;
+      rows.push({ rawCells, values, rowEol: '\r\n' });
+      rawCells = [];
+      values = [];
+    } else if (next === '\n' || (!isQuoted && next === '\r')) {
+      pos += 1;
+      rows.push({ rawCells, values, rowEol: '\n' });
+      rawCells = [];
+      values = [];
+    } else {
+      throw new StructuredFormatError('structured_invalid_csv');
     }
   }
 
@@ -980,35 +934,15 @@ function exportCsv(
       continue;
     }
 
-    const needed = entry.slotMeta.slotCount;
-    if (hasAnyTarget && slotCursor < targetSlots.length) {
-      const taken: string[] = [];
-      let allPresent = true;
-      for (let s = 0; s < needed; s += 1) {
-        const idx = slotCursor + s;
-        if (idx < targetSlots.length && targetSlots[idx].trim().length > 0) {
-          taken.push(targetSlots[idx]);
-        } else {
-          allPresent = false;
-        }
-      }
-      if (allPresent && taken.length === needed) {
-        const isLastEntry = slotCursor + needed === envelope.slotCount;
-        if (isLastEntry && targetSlots.length > envelope.slotCount) {
-          const extras = targetSlots.slice(envelope.slotCount);
-          taken[taken.length - 1] = `${taken[taken.length - 1]}\n${extras.join('\n')}`;
-        }
-        updatedByRow.set(entry.rowIndex, reassembleSlots(taken, entry.slotMeta));
-        exportedCount += 1;
-      } else {
-        updatedByRow.set(entry.rowIndex, entry.existingTarget);
-        untranslatedCount += 1;
-      }
+    const translated = consumeTargetSlots(targetSlots, slotCursor, entry.slotMeta, envelope.slotCount);
+    if (translated !== null) {
+      updatedByRow.set(entry.rowIndex, translated);
+      exportedCount += 1;
     } else {
       updatedByRow.set(entry.rowIndex, entry.existingTarget);
       untranslatedCount += 1;
     }
-    slotCursor += needed;
+    slotCursor += entry.slotMeta.slotCount;
   }
 
   const outLines: string[] = [];
@@ -1235,33 +1169,14 @@ function exportJson(
 
   for (let i = 0; i < envelope.entries.length; i += 1) {
     const entry = envelope.entries[i];
-    const needed = entry.slotMeta.slotCount;
-    if (hasAnyTarget && slotCursor < targetSlots.length) {
-      const taken: string[] = [];
-      let allPresent = true;
-      for (let s = 0; s < needed; s += 1) {
-        const idx = slotCursor + s;
-        if (idx < targetSlots.length && targetSlots[idx].trim().length > 0) {
-          taken.push(targetSlots[idx]);
-        } else {
-          allPresent = false;
-        }
-      }
-      if (allPresent && taken.length === needed) {
-        const isLastEntry = slotCursor + needed === envelope.slotCount;
-        if (isLastEntry && targetSlots.length > envelope.slotCount) {
-          const extras = targetSlots.slice(envelope.slotCount);
-          taken[taken.length - 1] = `${taken[taken.length - 1]}\n${extras.join('\n')}`;
-        }
-        setAtJsonPath(cloned, entry.path, reassembleSlots(taken, entry.slotMeta));
-        exportedCount += 1;
-      } else {
-        untranslatedCount += 1;
-      }
+    const translated = consumeTargetSlots(targetSlots, slotCursor, entry.slotMeta, envelope.slotCount);
+    if (translated !== null) {
+      setAtJsonPath(cloned, entry.path, translated);
+      exportedCount += 1;
     } else {
       untranslatedCount += 1;
     }
-    slotCursor += needed;
+    slotCursor += entry.slotMeta.slotCount;
   }
 
   let serialized = JSON.stringify(cloned, null, envelope.indent);
