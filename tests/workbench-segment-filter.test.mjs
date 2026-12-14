@@ -7,6 +7,7 @@ import { freshSemantic } from '../lib/semantic-state.js';
 import { parseStructuredFile } from '../lib/structured-formats.ts';
 import { structureViews } from '../lib/structure-layer.ts';
 import {
+  MAX_TM_BYTES,
   MAX_TM_ENTRIES,
   TM_FORMAT,
   TM_ORIGIN_HUMAN,
@@ -384,6 +385,72 @@ test('batch confirm enforces TM cap and deduplicates identical-context candidate
   assert.equal(reparsed.entries.length, 2);
 });
 
+test('batch confirm accepts an exact 8 MiB (8,388,608-byte) TM document and rejects 8,388,609 bytes', () => {
+  const fixedNow = new Date('2026-12-14T12:00:00Z');
+  const stamp = tmNow(fixedNow);
+  const encoder = new TextEncoder();
+
+  // Build existing entries (~8 MiB minus ~1,200 bytes) using 2,000-char source/target entries (~4,375 bytes each).
+  const chunkCount = 1917;
+  const existing = Array.from({ length: chunkCount }, (_, i) => {
+    const tag = String(i).padStart(4, '0');
+    return {
+      direction: 'en',
+      source_text: `S${tag}${'a'.repeat(1995)}`,
+      target_text: `T${tag}${'b'.repeat(1995)}`,
+      prev_source_hash: null,
+      next_source_hash: null,
+      origin: TM_ORIGIN_HUMAN,
+      terms_db_revision: null,
+      game_version: null,
+      note: '',
+      use_count: 1,
+      created_at: stamp,
+      updated_at: stamp,
+    };
+  });
+
+  // Measure the serialized size of existing + a probe candidate, then pad the final candidate's target_text
+  // so total canonical serialized UTF-8 byte length is EXACTLY MAX_TM_BYTES (8,388,608).
+  const probeRow = buildSegmentStatusRows({
+    draft: makeDraft('exact-cap-source', 'x', 'en'),
+  })[0];
+  const probeMerged = batchConfirmSegmentsToTm(existing, [probeRow], { direction: 'en', now: fixedNow });
+  assert.equal(probeMerged.stoppedError, null);
+  const probeBytes = encoder.encode(serializeTranslationMemory({
+    format: TM_FORMAT,
+    schema_version: TM_SCHEMA_VERSION,
+    exported_at: stamp,
+    entries: probeMerged.entries,
+  })).byteLength;
+
+  const deltaNeeded = MAX_TM_BYTES - probeBytes;
+  assert.equal(deltaNeeded > 0 && deltaNeeded < 1999, true, `unexpected deltaNeeded=${deltaNeeded}`);
+
+  const exactFitRow = buildSegmentStatusRows({
+    draft: makeDraft('exact-cap-source', `x${'z'.repeat(deltaNeeded)}`, 'en'),
+  })[0];
+  const exactOutcome = batchConfirmSegmentsToTm(existing, [exactFitRow], { direction: 'en', now: fixedNow });
+  assert.equal(exactOutcome.stoppedError, null);
+  assert.deepEqual(exactOutcome.confirmedIndices, [0]);
+  const exactSerialized = serializeTranslationMemory({
+    format: TM_FORMAT,
+    schema_version: TM_SCHEMA_VERSION,
+    exported_at: stamp,
+    entries: exactOutcome.entries,
+  });
+  assert.equal(encoder.encode(exactSerialized).byteLength, MAX_TM_BYTES);
+
+  // Adding 1 single extra byte (8,388,609 bytes total) MUST be rejected with list_too_large.
+  const oneByteOverRow = buildSegmentStatusRows({
+    draft: makeDraft('exact-cap-source', `x${'z'.repeat(deltaNeeded + 1)}`, 'en'),
+  })[0];
+  const overOutcome = batchConfirmSegmentsToTm(existing, [oneByteOverRow], { direction: 'en', now: fixedNow });
+  assert.equal(overOutcome.stoppedError, 'list_too_large');
+  assert.deepEqual(overOutcome.confirmedIndices, []);
+  assert.equal(overOutcome.entries.length, existing.length);
+});
+
 test('implicit-alignment sequential typing, split, merge, and lines-to-paragraphs protect human translations from auto-propagate', () => {
   // Exact counterexample: typing paragraph by paragraph into an empty target under 3 identical source paragraphs.
   const doc = createWorkbenchController({ disableLocalStructureWorker: true });
@@ -423,7 +490,27 @@ test('implicit-alignment sequential typing, split, merge, and lines-to-paragraph
   assert.equal(splitProp.skippedEdited, 1);
   assert.equal(splitDoc.getSnapshot().draft.target.startsWith('HumanA\n\nHumanB\n\nHumanB'), true);
 
-  // Merge keeps manual provenance on merged paragraph; linesToParagraphs keeps manual provenance on split lines.
+  // Merge keeps manual provenance on merged paragraph while preserving non-manual provenance on untouched paragraphs.
+  const mergeDoc = createWorkbenchController({ disableLocalStructureWorker: true });
+  loadDraft(mergeDoc, makeDraft('甲\n\n甲', 'DraftA\n\nDraftB\n\nUntouched', 'en'));
+  mergeDoc.editText('target', 'HumanA\n\nDraftB\n\nUntouched', { coalesce: false });
+  assert.deepEqual(mergeDoc.getSnapshot().manuallyEditedSegments, [0]);
+  // Merge target paragraphs 0 and 1 ("HumanA\n\nDraftB" -> "HumanA\nDraftB"), leaving paragraph 1 ("Untouched") untouched.
+  const gapStart = Array.from('HumanA').length;
+  const gapEnd = Array.from('HumanA\n\n').length;
+  assert.equal(mergeDoc.mergeParagraphsAt('target', gapStart, gapEnd), true);
+  assert.deepEqual(mergeDoc.getSnapshot().manuallyEditedSegments, [0]);
+  // Confirming seg 1 ("Untouched") must NOT overwrite merged manual seg 0 ("HumanA\nDraftB").
+  const mergeProp = mergeDoc.autoPropagateConfirmedSegment({
+    segmentIndex: 1,
+    sourceText: '甲',
+    targetText: 'Untouched',
+  });
+  assert.equal(mergeProp.applied, 0);
+  assert.equal(mergeProp.skippedEdited, 1);
+  assert.equal(mergeDoc.getSnapshot().draft.target, 'HumanA DraftB\n\nUntouched');
+
+  // linesToParagraphs keeps manual provenance on split lines.
   const lineDoc = createWorkbenchController({ disableLocalStructureWorker: true });
   loadDraft(lineDoc, makeDraft('甲\n\n甲', 'Draft1\nDraft2', 'en'));
   lineDoc.editText('target', 'HumanLine1\nHumanLine2', { coalesce: false });
@@ -439,42 +526,47 @@ test('implicit-alignment sequential typing, split, merge, and lines-to-paragraph
   assert.equal(lineDoc.getSnapshot().draft.target, 'HumanLine1\n\nHumanLine2');
 });
 
-test('stale deferred snapshot stamp rejects confirmation after edit, direction switch, or document replace', () => {
+test('stale deferred snapshot stamp rejects confirmation after edit, alignment change, direction switch, or document replace', () => {
   const doc = createWorkbenchController({ disableLocalStructureWorker: true });
   loadDraft(doc, makeDraft('甲\n\n乙', 'A\n\nB', 'en'));
-  const live0 = doc.getSnapshot();
-  const stamp0 = {
-    documentEpoch: live0.documentEpoch,
-    sourceRevision: live0.sourceRevision,
-    targetRevision: live0.targetRevision,
-    direction: live0.draft.direction,
-  };
+  const stampOf = snap => ({
+    documentEpoch: snap.documentEpoch,
+    sourceRevision: snap.sourceRevision,
+    targetRevision: snap.targetRevision,
+    direction: snap.draft.direction,
+    alignments: snap.draft.alignments,
+  });
+
+  const stamp0 = stampOf(doc.getSnapshot());
   assert.equal(isSegmentRowSnapshotCurrent(doc.getSnapshot(), stamp0), true);
+
+  // Re-aligning segment 0 source ("甲") to segment 1 target ("B") changes `draft.alignments`
+  // WITHOUT changing sourceRevision, targetRevision, documentEpoch, or direction -> stamp MUST be rejected.
+  const alignedOk = doc.recordAlignment(
+    { start: scalarOffset(0), end: scalarOffset(1), text: '甲' },
+    { start: scalarOffset(3), end: scalarOffset(4), text: 'B' },
+  );
+  assert.equal(alignedOk, true);
+  assert.equal(doc.getSnapshot().sourceRevision, stamp0.sourceRevision);
+  assert.equal(doc.getSnapshot().targetRevision, stamp0.targetRevision);
+  assert.equal(doc.getSnapshot().documentEpoch, stamp0.documentEpoch);
+  assert.equal(isSegmentRowSnapshotCurrent(doc.getSnapshot(), stamp0), false);
+
+  const stampAligned = stampOf(doc.getSnapshot());
+  assert.equal(isSegmentRowSnapshotCurrent(doc.getSnapshot(), stampAligned), true);
 
   // Target edit invalidates targetRevision.
   doc.editText('target', 'A!\n\nB', { coalesce: false });
-  assert.equal(isSegmentRowSnapshotCurrent(doc.getSnapshot(), stamp0), false);
+  assert.equal(isSegmentRowSnapshotCurrent(doc.getSnapshot(), stampAligned), false);
 
-  const live1 = doc.getSnapshot();
-  const stamp1 = {
-    documentEpoch: live1.documentEpoch,
-    sourceRevision: live1.sourceRevision,
-    targetRevision: live1.targetRevision,
-    direction: live1.draft.direction,
-  };
+  const stamp1 = stampOf(doc.getSnapshot());
   assert.equal(isSegmentRowSnapshotCurrent(doc.getSnapshot(), stamp1), true);
 
   // Direction change invalidates direction.
   doc.setDirection('zh');
   assert.equal(isSegmentRowSnapshotCurrent(doc.getSnapshot(), stamp1), false);
 
-  const live2 = doc.getSnapshot();
-  const stamp2 = {
-    documentEpoch: live2.documentEpoch,
-    sourceRevision: live2.sourceRevision,
-    targetRevision: live2.targetRevision,
-    direction: live2.draft.direction,
-  };
+  const stamp2 = stampOf(doc.getSnapshot());
   // Replacing document invalidates documentEpoch.
   doc.replaceWithText('丙\n\n丁');
   assert.equal(isSegmentRowSnapshotCurrent(doc.getSnapshot(), stamp2), false);

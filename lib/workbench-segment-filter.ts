@@ -3,7 +3,7 @@
 // Zero React imports, zero third-party packages, ES2017 safe.
 import type { ConsistencyScanResult } from './consistency-lqa.ts';
 import { scalarLength } from './editor-coords.ts';
-import { isAmbiguousMention, segmentInputs } from './long-review.ts';
+import { isAmbiguousMention, sameAlignments, segmentInputs } from './long-review.ts';
 import { validAlignments, type InvalidatedAlignment } from './manuscript.js';
 import { core } from './segmentation.ts';
 import { diffSplice } from './semantic-run.js';
@@ -50,6 +50,7 @@ export type SegmentRowSnapshotStamp = {
   sourceRevision: number;
   targetRevision: number;
   direction: Direction;
+  alignments: Alignment[] | null;
 };
 
 export type SegmentStatusRow = {
@@ -142,7 +143,7 @@ type AlignedParagraphSlot = {
 };
 
 const UTF8_ENCODER = new TextEncoder();
-const TM_ENVELOPE_OVERHEAD_BYTES = 140;
+const TM_ENTRIES_SUFFIX_BYTES = UTF8_ENCODER.encode('\n  ]\n}\n').byteLength;
 
 function tmExactKey(direction: TmDirection, sourceText: string, targetText: string): string {
   return `${direction}\u0000${sourceText.trim()}\u0000${targetText.trim()}`;
@@ -171,7 +172,7 @@ function toIndexSet(input: readonly number[] | ReadonlySet<number> | null | unde
 
 /** Verifies whether a deferred segment filter snapshot still matches the live controller state. */
 export function isSegmentRowSnapshotCurrent(
-  live: { documentEpoch: number; sourceRevision: number; targetRevision: number; draft: Pick<Draft, 'direction'> },
+  live: { documentEpoch: number; sourceRevision: number; targetRevision: number; draft: Pick<Draft, 'direction' | 'alignments'> },
   stamp: SegmentRowSnapshotStamp,
 ): boolean {
   return (
@@ -179,6 +180,7 @@ export function isSegmentRowSnapshotCurrent(
     && live.sourceRevision === stamp.sourceRevision
     && live.targetRevision === stamp.targetRevision
     && live.draft.direction === stamp.direction
+    && (live.draft.alignments === stamp.alignments || sameAlignments(live.draft.alignments, stamp.alignments))
   );
 }
 
@@ -753,7 +755,7 @@ export function selectBatchConfirmEligible(visibleRows: readonly SegmentStatusRo
   return visibleRows.filter(row => row.eligibleForBatchConfirm);
 }
 
-/** Estimates the formatted UTF-8 byte contribution of one entry inside a canonical `wuwaterm-tm-v1` JSON document. */
+/** Exact UTF-8 byte length of one entry inside a canonical `wuwaterm-tm-v1` JSON document (excluding `,\n` separator). */
 function formattedEntryByteLength(entry: TmEntry): number {
   const json = JSON.stringify({
     direction: entry.direction,
@@ -769,9 +771,14 @@ function formattedEntryByteLength(entry: TmEntry): number {
     created_at: entry.created_at,
     updated_at: entry.updated_at,
   }, null, 2);
-  // Each line inside `"entries": [...]` gets 4 spaces of indentation plus trailing `,\n`.
+  // Each line inside `"entries": [...]` gets 4 spaces of indentation.
   const lineCount = json.split('\n').length;
-  return UTF8_ENCODER.encode(json).byteLength + lineCount * 4 + 2;
+  return UTF8_ENCODER.encode(json).byteLength + lineCount * 4;
+}
+
+function tmEnvelopeByteLength(stamp: string): number {
+  const prefix = `{\n  "format": "${TM_FORMAT}",\n  "schema_version": ${TM_SCHEMA_VERSION},\n  "exported_at": "${stamp}",\n  "entries": [\n`;
+  return UTF8_ENCODER.encode(prefix).byteLength + TM_ENTRIES_SUFFIX_BYTES;
 }
 
 /**
@@ -807,14 +814,18 @@ export function batchConfirmSegmentsToTm(
   }
 
   const mergedByKey = new Map<string, { entry: TmEntry; bytes: number }>();
-  let totalBytes = TM_ENVELOPE_OVERHEAD_BYTES;
+  const envelopeBytes = tmEnvelopeByteLength(stamp);
+  let entriesByteSum = 0;
 
   for (const item of existingEntries) {
     const id = tmEntryIdentityKey(item);
     const bytes = formattedEntryByteLength(item);
     mergedByKey.set(id, { entry: item, bytes });
-    totalBytes += bytes;
+    entriesByteSum += bytes;
   }
+
+  const serializedBytes = (byteSum: number, entryCount: number): number =>
+    (entryCount === 0 ? 0 : envelopeBytes + byteSum + 2 * (entryCount - 1));
 
   type BatchCommitStep = {
     segIndex: number;
@@ -876,8 +887,8 @@ export function batchConfirmSegmentsToTm(
         updated_at: stamp,
       };
       const nextBytes = formattedEntryByteLength(nextEntry);
-      const nextTotalBytes = totalBytes - existingRecord.bytes + nextBytes;
-      if (nextTotalBytes > MAX_TM_BYTES) {
+      const nextEntriesByteSum = entriesByteSum - existingRecord.bytes + nextBytes;
+      if (serializedBytes(nextEntriesByteSum, mergedByKey.size) > MAX_TM_BYTES) {
         stoppedError = 'list_too_large';
         break;
       }
@@ -890,7 +901,7 @@ export function batchConfirmSegmentsToTm(
       });
       mergedByKey.set(key, { entry: nextEntry, bytes: nextBytes });
       batchByKey.set(key, nextEntry);
-      totalBytes = nextTotalBytes;
+      entriesByteSum = nextEntriesByteSum;
       updated += 1;
     } else {
       if (mergedByKey.size >= MAX_TM_ENTRIES) {
@@ -898,8 +909,8 @@ export function batchConfirmSegmentsToTm(
         break;
       }
       const nextBytes = formattedEntryByteLength(validated);
-      const nextTotalBytes = totalBytes + nextBytes;
-      if (nextTotalBytes > MAX_TM_BYTES) {
+      const nextEntriesByteSum = entriesByteSum + nextBytes;
+      if (serializedBytes(nextEntriesByteSum, mergedByKey.size + 1) > MAX_TM_BYTES) {
         stoppedError = 'list_too_large';
         break;
       }
@@ -912,7 +923,7 @@ export function batchConfirmSegmentsToTm(
       });
       mergedByKey.set(key, { entry: validated, bytes: nextBytes });
       batchByKey.set(key, validated);
-      totalBytes = nextTotalBytes;
+      entriesByteSum = nextEntriesByteSum;
       added += 1;
     }
   }

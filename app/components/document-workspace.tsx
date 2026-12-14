@@ -328,8 +328,9 @@ export function DocumentWorkspace() {
       sourceRevision: deferred.sourceRevision,
       targetRevision: deferred.targetRevision,
       direction: deferred.draft.direction,
+      alignments: deferred.draft.alignments,
     }),
-    [deferred.documentEpoch, deferred.sourceRevision, deferred.targetRevision, deferred.draft.direction],
+    [deferred.documentEpoch, deferred.sourceRevision, deferred.targetRevision, deferred.draft.direction, deferred.draft.alignments],
   );
   const segmentRowsStale = !isSegmentRowSnapshotCurrent(snapshot, segmentRowStamp);
 
