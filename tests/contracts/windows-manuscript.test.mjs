@@ -1023,3 +1023,51 @@ test('shared operation traces produce identical checkpoints and canonical v3/v4 
     }
   }
 });
+
+// ---- Manuscript v6: both consumers read, write and reject it alike -----------------------------------------------------------
+// The v6 container adds the format envelope and paragraph protection (contracts/manuscript-v6/SPEC.md). It is exchanged as
+// whole files: each consumer reads the other's bytes as its own and writes the same canonical file back.
+
+const v6Dir = fileURLToPath(new URL('../../contracts/manuscript-v6/', import.meta.url));
+const v6Cases = JSON.parse(readFileSync(join(v6Dir, 'cases.json'), 'utf8'));
+const readV6 = file => readFileSync(join(v6Dir, file), 'utf8');
+
+test('every valid v6 fixture: Web and Windows read it alike and write its canonical bytes, in a lower format where one holds it', () => {
+  const written = new Set();
+  for (const c of v6Cases.valid) {
+    const content = readV6(c.file);
+    const web = parseWorkfile(content);
+    const canonical = readV6(c.canonical);
+    assert.equal(serializeWorkfile(web), canonical, `${c.file}: Web bytes`);
+    const fromWindows = windows({ operation: 'parse', content });
+    assert.ok(fromWindows.result, `${c.file}: Windows rejected it (${fromWindows.error})`);
+    assert.deepEqual(fromWindows.result, web, `${c.file}: Windows parse differs from Web parse`);
+    assert.equal(windows({ operation: 'serialize', payload: fromWindows.result }).result, canonical, `${c.file}: Windows bytes`);
+    written.add(formatOf(canonical));
+  }
+  // valid-v6-fits-v5 writes the v5 companion back, so both formats are written from v6 input.
+  assert.deepEqual([...written].sort(), [5, 6].map(n => `wuwaterm-manuscript-v${n}`));
+});
+
+test('a tampered v6 digest still opens the draft in both consumers, and both rewrite it alike', () => {
+  for (const c of v6Cases.tampered) {
+    const content = readV6(c.file);
+    const web = parseWorkfile(content);
+    const fromWindows = windows({ operation: 'parse', content });
+    assert.ok(fromWindows.result, `${c.file}: Windows rejected it (${fromWindows.error})`);
+    assert.deepEqual(fromWindows.result, web, `${c.file}: Windows parse differs from Web parse`);
+    assert.equal(windows({ operation: 'serialize', payload: fromWindows.result }).result, serializeWorkfile(web), `${c.file}: rewrite differs`);
+  }
+});
+
+test('every invalid v6 fixture: Web and Windows give its code', () => {
+  const differing = [];
+  for (const c of v6Cases.invalid) {
+    const content = readV6(c.file);
+    let web = null;
+    try { parseWorkfile(content); } catch (cause) { web = cause.code; }
+    const fromWindows = windows({ operation: 'parse', content }).error ?? null;
+    if (web !== c.error || fromWindows !== c.error) differing.push(`${c.file}: expected ${c.error}, Web ${web}, Windows ${fromWindows}`);
+  }
+  assert.deepEqual(differing, []);
+});
