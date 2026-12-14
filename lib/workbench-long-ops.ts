@@ -17,6 +17,7 @@ import {
   emptyTargetedReview,
   hasTargetedRepairCapability,
   hasTargetedReviewCapability,
+  isLong,
   reconfirmChoice,
   removeChoice,
   removeHistoryEntry,
@@ -624,15 +625,22 @@ export async function previewConsistencyFix(
         if (cursor < paragraphs.length) touched.add(paragraphs[cursor].index);
       }
     }
-    const { items } = segmentInputs(applied.draft);
     const review = new Set<number>();
-    let delta = 0;
-    for (const patch of patches) {
-      const start = patch.docSpan.start + delta;
-      const end = start + chars(patch.replacement).length;
-      delta += end - start - (patch.docSpan.end - patch.docSpan.start);
-      for (const { pair, range } of items) {
-        if (pair.status === 'ready' && range.target_end > start && range.target_start < end) review.add(pair.index);
+    if (!isLong(applied.draft)) {
+      // The short-document endpoint reviews the whole draft even when local pairing splits it.
+      review.add(0);
+    } else {
+      const { items } = segmentInputs(applied.draft);
+      let delta = 0;
+      let cursor = 0;
+      for (const patch of patches) {
+        const start = patch.docSpan.start + delta;
+        const end = start + chars(patch.replacement).length;
+        delta += end - start - (patch.docSpan.end - patch.docSpan.start);
+        while (cursor < items.length && items[cursor].range.target_end <= start) cursor++;
+        for (let i = cursor; i < items.length && items[i].range.target_start < end; i++) {
+          if (items[i].pair.status === 'ready') review.add(items[i].pair.index);
+        }
       }
     }
     host.commit({

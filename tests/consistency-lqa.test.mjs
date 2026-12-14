@@ -314,6 +314,15 @@ test('preview binds 12 safe patches to the draft, maps protection and review spa
   const guarded = await doc.previewConsistencyFix({ ...request, segmentIndices: [0] }, index);
   assert.deepEqual(guarded.plan.skippedSegments, [{ segmentIndex: 0, reason: 'protected' }]);
   assert.equal(guarded.plan.patches.length, 0);
+  // Pairing splits at 1,800 scalars, but a manuscript up to 2,000 still uses a single review request.
+  const boundary = makeDraft('例。'.repeat(900) + '\n\n秧秧：你好。', 'A.'.repeat(900) + '\n\nYanyang: Hello.');
+  load(boundary, []);
+  const lastOnly = await doc.previewConsistencyFix({ ...request, segmentIndices: [1] }, index);
+  assert.deepEqual(lastOnly.apply(new Set([1]), index).reviewIndices, [0]);
+  const long = makeDraft(boundary.source + '例。'.repeat(120), boundary.target + 'A.'.repeat(120));
+  load(long, []);
+  const secondUnit = await doc.previewConsistencyFix({ ...request, segmentIndices: [1] }, index);
+  assert.deepEqual(secondUnit.apply(new Set([1]), index).reviewIndices, [1]);
   const oversized = makeDraft(Array(513).fill('秧秧：你好。').join('\n\n'), Array(513).fill('Yanyang: Hello.').join('\n\n'));
   assert.equal((await scanConsistencyLqa(oversized, { termbaseEntries: entries })).truncated, true);
   doc.dispose();
