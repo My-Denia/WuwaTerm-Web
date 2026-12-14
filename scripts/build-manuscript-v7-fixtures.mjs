@@ -97,13 +97,13 @@ export function buildFixtures() {
     ...JSON.parse(v7File({ entity_profiles: [profile('Alice')] })),
     future_field: 1,
   }));
-  // The v7 label spelled `\u0037` after a real v5 label: JSON.parse keeps the last one, so only a scan of the text sees the duplicate.
+  // The v7 label spelled `\u0037` before a real v5 label: JSON.parse keeps the last one, so only a scan of the text sees the duplicate.
   files.set('invalid-escaped-v7-format-duplicate.json', `{"format":"wuwaterm-manuscript-v\\u0037",${baseContent.slice(1)}`);
 
   const legacy = content => (Buffer.byteLength(content, 'utf8') > 1_048_576 ? 'workfile_too_large' : 'workfile_unsupported_format');
   /** @param {string} file @param {string} [note] */
   const valid = (file, canonical, note) => ({ file, canonical, legacy_error: legacy(files.get(file)), ...(note ? { note } : {}) });
-  /** @param {string} file @param {'invalid' | 'reader-only'} schema @param {string} [note] */
+  /** @param {string} file @param {'invalid' | 'reader-only' | 'full-only'} schema @param {string} [note] */
   const invalid = (file, schema, note) => ({
     file,
     error: 'workfile_invalid_content',

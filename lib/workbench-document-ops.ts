@@ -509,10 +509,11 @@ export function undoStep(host: WorkbenchHost): void {
     && state.lastAutoPropagate.undoSerial === last.serial;
   const cp = state.documentCheckpoint;
   const clearCheckpoint = !!(last.replacedDocument && cp && cp.entry.serial !== undefined && cp.entry.serial === last.serial);
-  const { draft, choices, imported, reports, semantic, alignmentInvalidations, structuredFormat, formatEnvelope, paragraphProtection, untouchedMachineTargetSegments } = state;
+  const { draft, choices, imported, reports, semantic, alignmentInvalidations, structuredFormat, formatEnvelope, paragraphProtection, entityProfiles, untouchedMachineTargetSegments } = state;
   const redoEntry: UndoEntry = {
     draft, choices, imported, semantic, serial: last.serial, invalidations: alignmentInvalidations,
     formatEnvelope: formatEnvelope ?? null, paragraphProtection: paragraphProtection ? [...paragraphProtection] : [],
+    entityProfiles: entityProfiles.map(profile => ({ ...profile })),
     untouchedMachineTargetSegments: [...untouchedMachineTargetSegments],
     ...(last.replacedDocument ? { reports, replacedDocument: true, structuredFormat } : {}),
     ...(clearCheckpoint && cp ? { checkpoint: cp } : {}),
@@ -526,6 +527,7 @@ export function undoStep(host: WorkbenchHost): void {
     alignmentInvalidations: invalidationsOf(last),
     formatEnvelope: last.formatEnvelope ?? null,
     paragraphProtection: last.paragraphProtection ? [...last.paragraphProtection] : [],
+    entityProfiles: last.entityProfiles ? last.entityProfiles.map(profile => ({ ...profile })) : [],
     untouchedMachineTargetSegments: last.untouchedMachineTargetSegments ? [...last.untouchedMachineTargetSegments] : [],
     sourceDirtyForTranslation: false,
     ...(clearCheckpoint ? { documentCheckpoint: null } : {}),
@@ -544,10 +546,11 @@ export function redoStep(host: WorkbenchHost): boolean {
   const step = host.rt.future.at(-1);
   if (!step) return false;
   host.rt.future = host.rt.future.slice(0, -1);
-  const { draft, choices, imported, reports, semantic, history, alignmentInvalidations, structuredFormat, formatEnvelope, paragraphProtection, untouchedMachineTargetSegments } = host.getState();
+  const { draft, choices, imported, reports, semantic, history, alignmentInvalidations, structuredFormat, formatEnvelope, paragraphProtection, entityProfiles, untouchedMachineTargetSegments } = host.getState();
   const back: UndoEntry = {
     draft, choices, imported, semantic, serial: step.serial, invalidations: alignmentInvalidations,
     formatEnvelope: formatEnvelope ?? null, paragraphProtection: paragraphProtection ? [...paragraphProtection] : [],
+    entityProfiles: entityProfiles.map(profile => ({ ...profile })),
     untouchedMachineTargetSegments: [...untouchedMachineTargetSegments],
     ...(step.replacedDocument ? { reports, replacedDocument: true, structuredFormat } : {}),
   };
@@ -559,6 +562,7 @@ export function redoStep(host: WorkbenchHost): boolean {
     alignmentInvalidations: invalidationsOf(step),
     formatEnvelope: step.formatEnvelope ?? null,
     paragraphProtection: step.paragraphProtection ? [...step.paragraphProtection] : [],
+    entityProfiles: step.entityProfiles ? step.entityProfiles.map(profile => ({ ...profile })) : [],
     untouchedMachineTargetSegments: step.untouchedMachineTargetSegments ? [...step.untouchedMachineTargetSegments] : [],
     sourceDirtyForTranslation: false,
     ...(step.reports ? { reports: step.reports } : {}),
@@ -582,6 +586,7 @@ export function restoreDocumentCheckpoint(host: WorkbenchHost): boolean {
     structuredFormat: restored.structuredFormat ?? null,
     formatEnvelope: restored.formatEnvelope ?? null,
     paragraphProtection: restored.paragraphProtection ? [...restored.paragraphProtection] : [],
+    entityProfiles: restored.entityProfiles ? restored.entityProfiles.map(profile => ({ ...profile })) : [],
     alignmentInvalidations: invalidationsOf(restored),
     untouchedMachineTargetSegments: restored.untouchedMachineTargetSegments ? [...restored.untouchedMachineTargetSegments] : [],
     history,
@@ -676,6 +681,7 @@ export async function setStructuredCsvColumns(
       live.draft.source !== current.initialSource
       || live.draft.target !== current.initialTarget
       || live.paragraphProtection.length > 0
+      || live.entityProfiles.length > 0
       || live.choices.length > 0
       || live.reports.length > 0
       || live.semantic.decisions.length > 0
@@ -738,14 +744,15 @@ export function replaceWithWorkfile(host: WorkbenchHost, pending: PendingWorkfil
     structuredFormat: pending.structuredFormat ?? null,
     formatEnvelope: pending.formatEnvelope ?? null,
     paragraphProtection: pending.paragraphProtection ? [...pending.paragraphProtection] : [],
+    entityProfiles: pending.entityProfiles ? pending.entityProfiles.map(profile => ({ ...profile })) : [],
     notice: pending.notice ?? 'imported',
     workspaceMode: 'manuscript',
   }, pending.semantic);
 }
 
 export function clearDraft(host: WorkbenchHost): boolean {
-  const { draft, choices, reports, semantic, paragraphProtection, formatEnvelope } = host.getState();
-  if (!workPresent(draft, choices, reports, semantic, paragraphProtection, formatEnvelope)) return false;
+  const { draft, choices, reports, semantic, paragraphProtection, formatEnvelope, entityProfiles } = host.getState();
+  if (!workPresent(draft, choices, reports, semantic, paragraphProtection, formatEnvelope, entityProfiles)) return false;
   const { history: nextHistory, checkpoint } = host.pushDocumentUndo('clear');
   host.replaceDocumentState({
     draft: EMPTY_DRAFT,
@@ -757,6 +764,7 @@ export function clearDraft(host: WorkbenchHost): boolean {
     structuredFormat: null,
     formatEnvelope: null,
     paragraphProtection: [],
+    entityProfiles: [],
     sourceDirtyForTranslation: false,
     notice: 'clearedDraft',
   }, emptySemantic() as SemanticState);

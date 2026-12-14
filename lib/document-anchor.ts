@@ -10,6 +10,7 @@ import {
   LONG_DOC_LEDGER_LIMITS,
   USER_MEMORY_CONTEXT_LIMITS,
 } from './knowledge-query.js';
+import { entityProfileNameKey } from './manuscript.js';
 import { wasmAnchorExtract } from './structure-worker-client.ts';
 import {
   ENGLISH_FUNCTION_WORDS,
@@ -264,8 +265,22 @@ export function totalEntityProfileScalars(profiles: readonly EntityProfile[]): n
 }
 
 /**
- * Trims and validates one character profile draft against Core ADR 0026 & BFF
- * `validDocumentAnchorEntityProfile` / `LONG_DOC_LEDGER_LIMITS` bounds.
+ * Normalizes entity profiles for `.wuwaterm` v7 serialization: trims SPEC edge blanks on text
+ * fields and rebuilds the exact four keys without dropping or deduplicating entries (so the
+ * container validator still fails closed on invalid or colliding input).
+ */
+export function normalizeEntityProfilesForSave(profiles: readonly EntityProfile[]): EntityProfile[] {
+  return profiles.map(profile => ({
+    name: typeof profile.name === 'string' ? trimUnicode(profile.name) : profile.name,
+    rendering: typeof profile.rendering === 'string' ? trimUnicode(profile.rendering) : profile.rendering,
+    pronoun: profile.pronoun,
+    address: typeof profile.address === 'string' ? trimUnicode(profile.address) : profile.address,
+  }));
+}
+
+/**
+ * Trims and validates one character profile draft against Core ADR 0026, BFF bounds,
+ * and the frozen `.wuwaterm` v7 file identity key (`contracts/manuscript-v7/SPEC.md`).
  */
 export function validateEntityProfileDraft(
   draft: { name: string; rendering?: string; pronoun?: string; address?: string },
@@ -299,11 +314,11 @@ export function validateEntityProfileDraft(
   if (scalarCount(address) > LONG_DOC_LEDGER_LIMITS.documentAnchorProfileAddress) {
     return { ok: false, code: 'address_too_long', max: LONG_DOC_LEDGER_LIMITS.documentAnchorProfileAddress };
   }
-  const normalizedName = name.toLowerCase();
+  const normalizedName = entityProfileNameKey(name);
   const isEditing = editingIndex !== null && Number.isInteger(editingIndex) && editingIndex >= 0 && editingIndex < existing.length;
   for (let i = 0; i < existing.length; i += 1) {
     if (isEditing && i === editingIndex) continue;
-    if (existing[i]!.name.toLowerCase() === normalizedName) {
+    if (entityProfileNameKey(existing[i]!.name) === normalizedName) {
       return { ok: false, code: 'duplicate_name' };
     }
   }

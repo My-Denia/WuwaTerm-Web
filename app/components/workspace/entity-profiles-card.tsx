@@ -45,8 +45,8 @@ type Props = {
 };
 
 /**
- * Compact session-only card for manuscript character profiles (`long-doc-ledger-v1`, Core ADR 0026).
- * Up to 6 entries / 180 Unicode scalars, automatically cleared with the manuscript, zero browser storage.
+ * Compact card for manuscript character profiles (`long-doc-ledger-v1`, Core ADR 0026).
+ * Up to 6 entries / 180 Unicode scalars; saved with `.wuwaterm` (v7) workfiles, cleared when the manuscript is cleared or replaced, and never written to browser storage.
  */
 export function EntityProfilesCard({
   lang,

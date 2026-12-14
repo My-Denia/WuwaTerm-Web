@@ -88,7 +88,7 @@ This is the set the workbench already trims with (`UNICODE_EDGE_TRIM_RE` in
 ## Name identity
 
 Two profiles may not name the same character. "The same" is decided by one frozen
-**name key**, computed identically by every client and by Core:
+**name key**, computed identically by every manuscript reader and writer:
 
 1. Remove every leading and trailing edge blank.
 2. Replace every maximal run of edge blanks that remains with one U+0020.
