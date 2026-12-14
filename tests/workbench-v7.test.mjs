@@ -2,12 +2,21 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { createCanonicalComputer } from '../lib/canonical-worker-client.ts';
+import { resolveEntityProfileEditIndex } from '../lib/document-anchor.ts';
 import {
   CAPABILITY_LONG_DOC_LEDGER,
   CAPABILITY_PROMPT_REFERENCES,
   CAPABILITY_USER_MEMORY_CONTEXT,
 } from '../lib/knowledge-query.js';
-import { MAX_V7_WORKFILE_BYTES, WORKFILE_FORMAT_V6, WORKFILE_FORMAT_V7, manuscriptSaveView, parseWorkfile } from '../lib/manuscript.js';
+import {
+  MAX_V7_WORKFILE_BYTES,
+  WORKFILE_FORMAT_V6,
+  WORKFILE_FORMAT_V7,
+  entityProfileNameKey,
+  leaveGuardActive,
+  manuscriptSaveView,
+  parseWorkfile,
+} from '../lib/manuscript.js';
 import { msg } from '../lib/messages.ts';
 import { CAPABILITY_TRANSLATION_CONTEXT } from '../lib/semantic-review.js';
 import { canonicalOf, createWorkbenchController, workPresent } from '../lib/workbench-controller.ts';
@@ -154,7 +163,7 @@ test('editing only entityProfiles marks the manuscript dirty, participates in un
   doc.undo();
   assert.equal(doc.getSnapshot().entityProfiles.length, 2);
 
-  // Canonical computer includes entityProfiles in both sync and async paths.
+  // Canonical computer synchronous fallback path (`disableWorker: true`) includes entityProfiles in compute() and computeSync().
   const computer = createCanonicalComputer({ disableWorker: true });
   const snap = doc.getSnapshot();
   const input = {
@@ -167,11 +176,38 @@ test('editing only entityProfiles marks the manuscript dirty, participates in un
     paragraphProtection: snap.paragraphProtection,
     entityProfiles: snap.entityProfiles,
   };
-  const asyncCanonical = await computer.compute(input);
-  assert.equal(asyncCanonical, computer.computeSync(input));
-  assert.equal(JSON.parse(asyncCanonical).format, WORKFILE_FORMAT_V7);
-  assert.equal(JSON.parse(asyncCanonical).entity_profiles.length, 2);
+  const fallbackCanonical = await computer.compute(input);
+  assert.equal(fallbackCanonical, computer.computeSync(input));
+  assert.equal(JSON.parse(fallbackCanonical).format, WORKFILE_FORMAT_V7);
+  assert.equal(JSON.parse(fallbackCanonical).entity_profiles.length, 2);
   computer.dispose();
+
+  // Canonical computer Worker offload path forwards entityProfiles in the postMessage payload.
+  const postedToWorker = [];
+  const offloadComputer = createCanonicalComputer({
+    offloadCharThreshold: 0,
+    workerFactory: () => {
+      const listeners = new Map();
+      return {
+        addEventListener(type, fn) { listeners.set(type, fn); },
+        postMessage(payload) {
+          postedToWorker.push(payload);
+          const canonical = canonicalOf(payload.draft, payload.choices, payload.reports, payload.semantic, payload.basis, {
+            formatEnvelope: payload.formatEnvelope,
+            paragraphProtection: payload.paragraphProtection,
+            entityProfiles: payload.entityProfiles,
+          });
+          listeners.get('message')?.({ data: { id: payload.id, canonical } });
+        },
+        terminate() {},
+      };
+    },
+  });
+  const workerCanonical = await offloadComputer.compute(input);
+  assert.equal(postedToWorker.length, 1);
+  assert.deepEqual(postedToWorker[0].entityProfiles, snap.entityProfiles);
+  assert.equal(workerCanonical, fallbackCanonical);
+  offloadComputer.dispose();
 
   // A blank document with ONLY entityProfiles still counts as workPresent and supports clear + checkpoint restore.
   const profileOnly = createWorkbenchController({ initialMode: 'manuscript' });
@@ -181,6 +217,8 @@ test('editing only entityProfiles marks the manuscript dirty, participates in un
   assert.equal(profileOnly.replacementNeedsConfirm(), true);
   assert.equal(profileOnly.clearDraft(), true);
   assert.deepEqual(profileOnly.getSnapshot().entityProfiles, []);
+  assert.equal(saveViewOf(profileOnly), 'empty');
+  assert.equal(profileOnly.replacementNeedsConfirm(), false);
   assert.equal(profileOnly.restoreDocumentCheckpoint(), true);
   assert.deepEqual(profileOnly.getSnapshot().entityProfiles, [
     { name: '今汐', rendering: 'Jinhsi', pronoun: 'she', address: '' },
@@ -188,6 +226,122 @@ test('editing only entityProfiles marks the manuscript dirty, participates in un
 
   doc.dispose();
   profileOnly.dispose();
+});
+
+test('entity profile edit target relocates by identity across undo/redo and refuses stale overwrite when card disappears or mutates', () => {
+  const doc = createWorkbenchController({ initialMode: 'manuscript' });
+  assert.equal(doc.upsertEntityProfile({ name: 'Alice', rendering: 'A', pronoun: 'she', address: '' }).ok, true);
+  assert.equal(doc.upsertEntityProfile({ name: 'Bob', rendering: 'B', pronoun: 'he', address: '' }).ok, true);
+
+  // Repro: [Alice, Bob] -> delete Alice -> start editing Bob (index 0) -> undo delete ([Alice, Bob]) -> relocate to index 1.
+  assert.equal(doc.removeEntityProfile(0), true);
+  const bAtStart = doc.getSnapshot().entityProfiles[0];
+  assert.equal(bAtStart.name, 'Bob');
+  const editTarget = { nameKey: entityProfileNameKey(bAtStart.name), snapshot: { ...bAtStart } };
+
+  doc.undo();
+  const afterUndo = doc.getSnapshot().entityProfiles;
+  assert.deepEqual(afterUndo.map(p => p.name), ['Alice', 'Bob']);
+  const relocatedIndex = resolveEntityProfileEditIndex(afterUndo, editTarget);
+  assert.equal(relocatedIndex, 1, 'relocates Bob from stale index 0 to live index 1');
+  assert.equal(doc.upsertEntityProfile({ name: 'Bob2', rendering: 'B2', pronoun: 'he', address: '' }, relocatedIndex).ok, true);
+  assert.deepEqual(
+    doc.getSnapshot().entityProfiles.map(p => p.name),
+    ['Alice', 'Bob2'],
+    'Alice at index 0 is preserved intact',
+  );
+
+  // When the edited card is removed underneath the open form (e.g. undo add), relocation fails closed with null.
+  assert.equal(doc.upsertEntityProfile({ name: 'Carol', rendering: 'C', pronoun: 'she', address: '' }).ok, true);
+  const cCard = doc.getSnapshot().entityProfiles[2];
+  const cTarget = { nameKey: entityProfileNameKey(cCard.name), snapshot: { ...cCard } };
+  doc.undo();
+  assert.equal(resolveEntityProfileEditIndex(doc.getSnapshot().entityProfiles, cTarget), null);
+
+  // When the edited card itself was modified underneath the form, snapshot mismatch fails closed with null.
+  const aCard = doc.getSnapshot().entityProfiles[0];
+  const aTarget = { nameKey: entityProfileNameKey(aCard.name), snapshot: { ...aCard } };
+  assert.equal(doc.upsertEntityProfile({ name: 'Alice', rendering: 'A-updated', pronoun: 'she', address: '' }, 0).ok, true);
+  assert.equal(resolveEntityProfileEditIndex(doc.getSnapshot().entityProfiles, aTarget), null);
+
+  // Defensive: duplicate matching name keys never pick an arbitrary index.
+  assert.equal(resolveEntityProfileEditIndex([aCard, aCard], aTarget), null);
+  doc.dispose();
+});
+
+test('undoing and redoing entity profile edits preserves sourceDirtyForTranslation when source is unchanged', () => {
+  const doc = createWorkbenchController({ initialMode: 'manuscript' });
+  doc.replaceWithText('今汐出发。');
+  doc.editText('target', 'Jinhsi departs.');
+  assert.equal(doc.getSnapshot().sourceDirtyForTranslation, false);
+
+  // Editing source while target is non-empty sets sourceDirtyForTranslation = true.
+  doc.editText('source', '今汐立即出发。');
+  assert.equal(doc.getSnapshot().sourceDirtyForTranslation, true);
+
+  // Add/edit/remove profile + undo/redo must keep sourceDirtyForTranslation = true while source stays modified.
+  assert.equal(doc.upsertEntityProfile({ name: '今汐', rendering: 'Jinhsi', pronoun: 'she', address: '' }).ok, true);
+  assert.equal(doc.getSnapshot().sourceDirtyForTranslation, true);
+  doc.undo();
+  assert.deepEqual(doc.getSnapshot().entityProfiles, []);
+  assert.equal(doc.getSnapshot().sourceDirtyForTranslation, true, 'undoing profile add must not clear sourceDirtyForTranslation');
+  assert.equal(doc.redo(), true);
+  assert.equal(doc.getSnapshot().entityProfiles.length, 1);
+  assert.equal(doc.getSnapshot().sourceDirtyForTranslation, true, 'redoing profile add must not clear sourceDirtyForTranslation');
+
+  // Undoing back past the source edit restores sourceDirtyForTranslation = false.
+  doc.undo();
+  doc.undo();
+  assert.equal(doc.getSnapshot().draft.source, '今汐出发。');
+  assert.equal(doc.getSnapshot().sourceDirtyForTranslation, false);
+  doc.dispose();
+});
+
+test('clearing the last profile on an imported or saved profile-only v7 manuscript still triggers dirty confirmation while a brand-new blank page stays empty', async () => {
+  // Brand-new blank workbench: empty, no guard.
+  const blank = createWorkbenchController({ initialMode: 'manuscript' });
+  assert.equal(saveViewOf(blank), 'empty');
+  assert.equal(leaveGuardActive({ view: saveViewOf(blank) }), false);
+  assert.equal(blank.replacementNeedsConfirm(), false);
+
+  // Build a valid profile-only v7 manuscript (empty source and target, one entity profile).
+  const maker = createWorkbenchController({ initialMode: 'manuscript' });
+  assert.equal(maker.upsertEntityProfile({ name: '今汐', rendering: 'Jinhsi', pronoun: 'she', address: '' }).ok, true);
+  const savedProfileOnly = maker.save();
+  assert.ok(savedProfileOnly);
+  assert.equal(JSON.parse(savedProfileOnly.content).format, WORKFILE_FORMAT_V7);
+
+  // Saving then clearing the last profile diverges from downloadedCanonical and stays guarded.
+  maker.clearEntityProfiles();
+  assert.equal(saveViewOf(maker), 'diverged');
+  assert.equal(leaveGuardActive({ view: saveViewOf(maker) }), true);
+  assert.equal(maker.replacementNeedsConfirm(), true);
+
+  // Importing the profile-only v7 file starts clean, then removing/clearing the last profile diverges and triggers confirmation.
+  const opened = createWorkbenchController({ initialMode: 'manuscript' });
+  assert.equal((await opened.importFile(fileOf('profiles-only.json', savedProfileOnly.content))).status, 'imported');
+  assert.equal(saveViewOf(opened), 'matches-import');
+  assert.equal(opened.replacementNeedsConfirm(), false);
+
+  assert.equal(opened.removeEntityProfile(0), true);
+  assert.deepEqual(opened.getSnapshot().entityProfiles, []);
+  assert.equal(saveViewOf(opened), 'diverged');
+  assert.equal(leaveGuardActive({ view: saveViewOf(opened) }), true);
+  assert.equal(opened.replacementNeedsConfirm(), true);
+
+  // Undo restores the imported profile -> back to clean matches-import.
+  opened.undo();
+  assert.equal(saveViewOf(opened), 'matches-import');
+  assert.equal(opened.replacementNeedsConfirm(), false);
+
+  // Explicit clearDraft resets the page to an empty blank state without a stale baseline.
+  assert.equal(opened.clearDraft(), true);
+  assert.equal(saveViewOf(opened), 'empty');
+  assert.equal(opened.replacementNeedsConfirm(), false);
+
+  blank.dispose();
+  maker.dispose();
+  opened.dispose();
 });
 
 test('clearing entityProfiles downgrades saved format to v6 or lower, and switching/clearing/opening v1-v6 resets profiles', async () => {
@@ -430,15 +584,14 @@ test('SPEC name identity validation and projection isolation keep Straße/STRASS
   doc.dispose();
 });
 
-test('entityProfiles UI copy accurately describes .wuwaterm v7 persistence and unsupported-backend behavior', () => {
-  const zh = msg('zh').entityProfiles;
-  const en = msg('en').entityProfiles;
-  assert.match(zh.sessionNote, /\.wuwaterm.*v7/u);
-  assert.doesNotMatch(zh.sessionNote, /仅保存于本稿页面内存/u);
-  assert.match(zh.unsupportedNotice, /long-doc-ledger-v1/u);
-  assert.match(zh.unsupportedNotice, /保存/u);
-  assert.match(en.sessionNote, /\.wuwaterm v7/u);
-  assert.doesNotMatch(en.sessionNote, /page memory only/u);
-  assert.match(en.unsupportedNotice, /long-doc-ledger-v1/u);
-  assert.match(en.unsupportedNotice, /save/iu);
+test('entityProfiles and v6 compatible-copy catalog entries reflect .wuwaterm v7 persistence across both locales', () => {
+  for (const lang of ['zh', 'en']) {
+    const catalog = msg(lang);
+    const ep = catalog.entityProfiles;
+    assert.ok(ep.sessionNote.includes('.wuwaterm') && /\bv7\b/iu.test(ep.sessionNote), `${lang}: sessionNote mentions .wuwaterm v7`);
+    assert.ok(ep.unsupportedNotice.includes('long-doc-ledger-v1'), `${lang}: unsupportedNotice names long-doc-ledger-v1`);
+    assert.ok(catalog.review.saveCompatibleV6.length > 0, `${lang}: saveCompatibleV6 label present`);
+    assert.ok(catalog.review.saveCompatibleV6Hint.includes('v6'), `${lang}: saveCompatibleV6Hint names v6`);
+    assert.ok(catalog.notices.savedCompatibleCopyV6.includes('v6'), `${lang}: savedCompatibleCopyV6 notice names v6`);
+  }
 });

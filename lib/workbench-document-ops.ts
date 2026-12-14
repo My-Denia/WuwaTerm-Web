@@ -509,16 +509,19 @@ export function undoStep(host: WorkbenchHost): void {
     && state.lastAutoPropagate.undoSerial === last.serial;
   const cp = state.documentCheckpoint;
   const clearCheckpoint = !!(last.replacedDocument && cp && cp.entry.serial !== undefined && cp.entry.serial === last.serial);
-  const { draft, choices, imported, reports, semantic, alignmentInvalidations, structuredFormat, formatEnvelope, paragraphProtection, entityProfiles, untouchedMachineTargetSegments } = state;
+  const { draft, choices, imported, reports, semantic, alignmentInvalidations, structuredFormat, formatEnvelope, paragraphProtection, entityProfiles, untouchedMachineTargetSegments, sourceDirtyForTranslation } = state;
   const redoEntry: UndoEntry = {
     draft, choices, imported, semantic, serial: last.serial, invalidations: alignmentInvalidations,
     formatEnvelope: formatEnvelope ?? null, paragraphProtection: paragraphProtection ? [...paragraphProtection] : [],
     entityProfiles: entityProfiles.map(profile => ({ ...profile })),
     untouchedMachineTargetSegments: [...untouchedMachineTargetSegments],
+    sourceDirtyForTranslation,
     ...(last.replacedDocument ? { reports, replacedDocument: true, structuredFormat } : {}),
     ...(clearCheckpoint && cp ? { checkpoint: cp } : {}),
   };
   host.rt.future = [...host.rt.future.slice(-(MAX_UNDO - 1)), redoEntry];
+  const restoredSourceDirty = last.sourceDirtyForTranslation
+    ?? (last.draft.source === draft.source && last.draft.target === draft.target ? sourceDirtyForTranslation : false);
   const basePatch: Partial<WorkbenchSnapshot> = {
     draft: last.draft,
     choices: last.choices,
@@ -529,7 +532,7 @@ export function undoStep(host: WorkbenchHost): void {
     paragraphProtection: last.paragraphProtection ? [...last.paragraphProtection] : [],
     entityProfiles: last.entityProfiles ? last.entityProfiles.map(profile => ({ ...profile })) : [],
     untouchedMachineTargetSegments: last.untouchedMachineTargetSegments ? [...last.untouchedMachineTargetSegments] : [],
-    sourceDirtyForTranslation: false,
+    sourceDirtyForTranslation: restoredSourceDirty,
     ...(clearCheckpoint ? { documentCheckpoint: null } : {}),
     ...(last.reports ? { reports: last.reports } : {}),
     ...(last.replacedDocument ? { structuredFormat: last.structuredFormat ?? null } : {}),
@@ -546,14 +549,17 @@ export function redoStep(host: WorkbenchHost): boolean {
   const step = host.rt.future.at(-1);
   if (!step) return false;
   host.rt.future = host.rt.future.slice(0, -1);
-  const { draft, choices, imported, reports, semantic, history, alignmentInvalidations, structuredFormat, formatEnvelope, paragraphProtection, entityProfiles, untouchedMachineTargetSegments } = host.getState();
+  const { draft, choices, imported, reports, semantic, history, alignmentInvalidations, structuredFormat, formatEnvelope, paragraphProtection, entityProfiles, untouchedMachineTargetSegments, sourceDirtyForTranslation } = host.getState();
   const back: UndoEntry = {
     draft, choices, imported, semantic, serial: step.serial, invalidations: alignmentInvalidations,
     formatEnvelope: formatEnvelope ?? null, paragraphProtection: paragraphProtection ? [...paragraphProtection] : [],
     entityProfiles: entityProfiles.map(profile => ({ ...profile })),
     untouchedMachineTargetSegments: [...untouchedMachineTargetSegments],
+    sourceDirtyForTranslation,
     ...(step.replacedDocument ? { reports, replacedDocument: true, structuredFormat } : {}),
   };
+  const restoredSourceDirty = step.sourceDirtyForTranslation
+    ?? (step.draft.source === draft.source && step.draft.target === draft.target ? sourceDirtyForTranslation : false);
   applyStep(host, {
     draft: step.draft,
     choices: step.choices,
@@ -564,7 +570,7 @@ export function redoStep(host: WorkbenchHost): boolean {
     paragraphProtection: step.paragraphProtection ? [...step.paragraphProtection] : [],
     entityProfiles: step.entityProfiles ? step.entityProfiles.map(profile => ({ ...profile })) : [],
     untouchedMachineTargetSegments: step.untouchedMachineTargetSegments ? [...step.untouchedMachineTargetSegments] : [],
-    sourceDirtyForTranslation: false,
+    sourceDirtyForTranslation: restoredSourceDirty,
     ...(step.reports ? { reports: step.reports } : {}),
     ...(step.replacedDocument ? { structuredFormat: step.structuredFormat ?? null } : {}),
     ...(step.checkpoint ? { documentCheckpoint: { ...step.checkpoint, entry: back } } : {}),

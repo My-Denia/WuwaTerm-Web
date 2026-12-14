@@ -264,6 +264,41 @@ export function totalEntityProfileScalars(profiles: readonly EntityProfile[]): n
   return total;
 }
 
+export type EntityProfileEditTarget = {
+  /** Frozen SPEC name key (`entityProfileNameKey(profile.name)`) of the card when editing began. */
+  nameKey: string;
+  /** Exact snapshot of the card when editing began; prevents overwriting a card altered by undo/redo. */
+  snapshot: EntityProfile;
+};
+
+export function sameEntityProfile(a: EntityProfile, b: EntityProfile): boolean {
+  return a.name === b.name
+    && a.rendering === b.rendering
+    && a.pronoun === b.pronoun
+    && a.address === b.address;
+}
+
+/**
+ * Relocates an active edit target in `profiles` by its frozen SPEC name key and original snapshot.
+ * Returns the live array index only when exactly one entry matches both identity and snapshot;
+ * returns `null` if the card was deleted, altered underneath the form, or cannot be uniquely matched.
+ */
+export function resolveEntityProfileEditIndex(
+  profiles: readonly EntityProfile[],
+  target: EntityProfileEditTarget | null,
+): number | null {
+  if (!target) return null;
+  let matchIndex: number | null = null;
+  for (let i = 0; i < profiles.length; i += 1) {
+    const entry = profiles[i]!;
+    if (entityProfileNameKey(entry.name) !== target.nameKey) continue;
+    if (!sameEntityProfile(entry, target.snapshot)) return null;
+    if (matchIndex !== null) return null;
+    matchIndex = i;
+  }
+  return matchIndex;
+}
+
 /**
  * Normalizes entity profiles for `.wuwaterm` v7 serialization: trims SPEC edge blanks on text
  * fields and rebuilds the exact four keys without dropping or deduplicating entries (so the

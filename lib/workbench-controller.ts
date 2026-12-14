@@ -8,6 +8,7 @@ import type {
   OfficialTermIndex,
 } from './consistency-lqa.ts';
 import {
+  sameEntityProfile,
   validateEntityProfileDraft,
   type EntityProfile,
   type EntityProfileValidationErrorCode,
@@ -493,6 +494,8 @@ export class WorkbenchController {
       formatEnvelope: null,
       paragraphProtection: [],
       entityProfiles: [],
+      importedCanonical: null,
+      downloadedCanonical: null,
       untouchedMachineTargetSegments: [],
       ...nextPatch,
       phase: 'idle',
@@ -532,7 +535,7 @@ export class WorkbenchController {
     this.rt.composition = null;
     this.rt.future = [];
     const serial = ++this.rt.historySerial;
-    const { draft, choices, imported, semantic, history, alignmentInvalidations: invalidations, formatEnvelope, paragraphProtection, entityProfiles, untouchedMachineTargetSegments } = this.state;
+    const { draft, choices, imported, semantic, history, alignmentInvalidations: invalidations, formatEnvelope, paragraphProtection, entityProfiles, untouchedMachineTargetSegments, sourceDirtyForTranslation } = this.state;
     return {
       serial,
       history: [...history.slice(-(MAX_UNDO - 1)), {
@@ -546,6 +549,7 @@ export class WorkbenchController {
         paragraphProtection: paragraphProtection ? [...paragraphProtection] : [],
         entityProfiles: entityProfiles.map(profile => ({ ...profile })),
         untouchedMachineTargetSegments: [...untouchedMachineTargetSegments],
+        sourceDirtyForTranslation,
       }],
     };
   }
@@ -555,7 +559,7 @@ export class WorkbenchController {
     this.rt.composition = null;
     this.rt.future = [];
     const serial = ++this.rt.historySerial;
-    const { draft, choices, imported, reports, semantic, history, documentCheckpoint, alignmentInvalidations: invalidations, structuredFormat, formatEnvelope, paragraphProtection, entityProfiles, untouchedMachineTargetSegments } = this.state;
+    const { draft, choices, imported, reports, semantic, history, documentCheckpoint, alignmentInvalidations: invalidations, structuredFormat, formatEnvelope, paragraphProtection, entityProfiles, untouchedMachineTargetSegments, sourceDirtyForTranslation } = this.state;
     const saved: UndoEntry = {
       draft,
       choices,
@@ -570,6 +574,7 @@ export class WorkbenchController {
       paragraphProtection: paragraphProtection ? [...paragraphProtection] : [],
       entityProfiles: entityProfiles.map(profile => ({ ...profile })),
       untouchedMachineTargetSegments: [...untouchedMachineTargetSegments],
+      sourceDirtyForTranslation,
     };
     const nextHistory = [...history.slice(-(MAX_UNDO - 1)), saved];
     const checkpoint = kind && workPresent(draft, choices, reports, semantic, paragraphProtection, formatEnvelope, entityProfiles)
@@ -740,16 +745,8 @@ export class WorkbenchController {
     const validated = validateEntityProfileDraft(input, existing, editingIndex);
     if (!validated.ok) return validated;
     const isEditing = editingIndex !== null && Number.isInteger(editingIndex) && editingIndex >= 0 && editingIndex < existing.length;
-    if (isEditing) {
-      const current = existing[editingIndex]!;
-      if (
-        current.name === validated.profile.name
-        && current.rendering === validated.profile.rendering
-        && current.pronoun === validated.profile.pronoun
-        && current.address === validated.profile.address
-      ) {
-        return { ok: true, profiles: existing, totalScalars: validated.totalScalars };
-      }
+    if (isEditing && sameEntityProfile(existing[editingIndex]!, validated.profile)) {
+      return { ok: true, profiles: existing, totalScalars: validated.totalScalars };
     }
     const { history } = this.pushUndo();
     const next = isEditing
