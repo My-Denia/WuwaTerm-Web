@@ -5,6 +5,7 @@
 // Transparently falls back to synchronous canonicalOf() in Node/test/SSR or on
 // async Worker error, preserving exact canonical results for in-flight requests.
 // Zero React imports.
+import type { EntityProfile } from './document-anchor.ts';
 import { canonicalOf } from './workbench-store.ts';
 import type { Choice, Draft, FormatEnvelopeV6, ParagraphProtectionEntry, SemanticState, SessionBasis, Snapshot } from './workbench-model.ts';
 
@@ -16,9 +17,10 @@ export type CanonicalInput = {
   reports: Snapshot[];
   semantic: SemanticState;
   basis: SessionBasis;
-  /** The v6 skeleton and protection, when the document holds them. */
+  /** The v6 skeleton/protection and v7 character profiles, when the document holds them. */
   formatEnvelope?: FormatEnvelopeV6 | null;
   paragraphProtection?: readonly ParagraphProtectionEntry[];
+  entityProfiles?: readonly EntityProfile[];
 };
 
 export type CanonicalComputer = {
@@ -58,6 +60,7 @@ function runSync(input: CanonicalInput): string | null {
   return canonicalOf(input.draft, input.choices, input.reports, input.semantic, input.basis, {
     formatEnvelope: input.formatEnvelope ?? null,
     paragraphProtection: input.paragraphProtection ?? [],
+    entityProfiles: input.entityProfiles ?? [],
   });
 }
 
@@ -140,6 +143,7 @@ export function createCanonicalComputer(options: CanonicalComputerOptions = {}):
             basis: input.basis,
             formatEnvelope: input.formatEnvelope ?? null,
             paragraphProtection: input.paragraphProtection ?? [],
+            entityProfiles: input.entityProfiles ?? [],
           });
         } catch {
           pending.delete(id);

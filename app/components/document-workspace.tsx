@@ -95,7 +95,7 @@ export function DocumentWorkspace() {
     draft, choices, imported, reports, semantic, basis, capabilities,
     phase, translating, notice, error, importedCanonical, downloadedCanonical,
     run, pairTranslating, generation, inFlight, workspaceMode, autoDirection,
-    formatEnvelope, paragraphProtection,
+    formatEnvelope, paragraphProtection, entityProfiles,
   } = snapshot;
   const { source, target, direction, alignments } = draft;
   const quick = workspaceMode === 'quick';
@@ -240,8 +240,8 @@ export function DocumentWorkspace() {
     [latest, choices],
   );
   const holdsWork = useMemo(
-    () => workPresent(draft, choices, reports, semantic, paragraphProtection, formatEnvelope),
-    [draft, choices, reports, semantic, paragraphProtection, formatEnvelope],
+    () => workPresent(draft, choices, reports, semantic, paragraphProtection, formatEnvelope, entityProfiles),
+    [draft, choices, reports, semantic, paragraphProtection, formatEnvelope, entityProfiles],
   );
   const semanticRunActive = isRunActive(run, pairTranslating);
   const checkInFlight = phase === 'loading' || translating || semanticRunActive;
@@ -410,7 +410,7 @@ export function DocumentWorkspace() {
   const segmentRowsStale = !isSegmentRowSnapshotCurrent(snapshot, segmentRowStamp);
 
   const { saveView, guard, setPendingLeaveUrl, leaveDialog, stayLeaveButton, leaveAnyway } = useCanonicalAndLeaveGuard({
-    holdsWork, draft, choices, reports, semantic, basis, formatEnvelope, paragraphProtection,
+    holdsWork, draft, choices, reports, semantic, basis, formatEnvelope, paragraphProtection, entityProfiles,
     importedCanonical, downloadedCanonical, resetSignal: snapshot.resetSignal, checkInFlight,
   });
 
@@ -729,7 +729,7 @@ export function DocumentWorkspace() {
           onEditSide={editSide} onCopyTranslation={() => void copyTranslation()} onAddAlignment={addAlignment}
           onImportFile={file => void importFile(file)}
           onClearDraft={() => { if (doc.clearDraft()) sourceEditor.current?.focus(); }}
-          onSave={save} onSaveCompatible={() => { const out = doc.saveCompatibleCopy(); if (out) downloadFile(out.filename, out.content, out.mimeType); }} onResolveConflictsAndSave={resolveConflictsAndSave} onExportProseTxt={exportProseTxt}
+          onSave={save} onSaveCompatible={target => { const out = doc.saveCompatibleCopy(target ? { target } : undefined); if (out) downloadFile(out.filename, out.content, out.mimeType); }} onResolveConflictsAndSave={resolveConflictsAndSave} onExportProseTxt={exportProseTxt}
           onExportTxt={() => { const out = doc.exportTxt(); downloadFile(out.filename, out.content, out.mimeType); }}
           onExportStructured={bilingual => {
             void doc.exportStructured({ bilingual }).then(out => {

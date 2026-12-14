@@ -1,3 +1,4 @@
+import type { EntityProfile } from './document-anchor.ts';
 import type { StructuredFormatEnvelope } from './structured-formats.ts';
 import type {
   ChoiceKind,
@@ -80,7 +81,7 @@ export type Choice = {
 };
 export type Resolution = { mention_id: string; choice: ChoiceKind; candidate_id?: string };
 export type Snapshot = Draft & { report: Report; trusted: boolean; resolutions: Resolution[] | null };
-export type Undo = { draft: Draft; choices: Choice[]; imported: Choice[]; reports?: Snapshot[]; semantic: SemanticState; serial?: number; replacedDocument?: boolean; structuredFormat?: StructuredFormatEnvelope | null; formatEnvelope?: FormatEnvelopeV6 | null; paragraphProtection?: ParagraphProtectionEntry[]; untouchedMachineTargetSegments?: number[] };
+export type Undo = { draft: Draft; choices: Choice[]; imported: Choice[]; reports?: Snapshot[]; semantic: SemanticState; serial?: number; replacedDocument?: boolean; structuredFormat?: StructuredFormatEnvelope | null; formatEnvelope?: FormatEnvelopeV6 | null; paragraphProtection?: ParagraphProtectionEntry[]; entityProfiles?: EntityProfile[]; untouchedMachineTargetSegments?: number[]; sourceDirtyForTranslation?: boolean; importedCanonical?: string | null; downloadedCanonical?: string | null };
 export type AutoPropagateFeedback = {
   undoSerial: number | null;
   sourceSegmentIndex: number;
@@ -198,6 +199,7 @@ export type TargetRevisionResult =
   | { status: 'stale' }
   | { status: 'invalid'; error?: string };
 
+export type CompatibleCopyTarget = 'v5' | 'v6';
 export type ExportArtifact = { filename: string; content: string; mimeType: string };
 export type ImportFileLike = { name: string; size: number; arrayBuffer: () => Promise<ArrayBuffer> };
 export type PendingWorkfile = {
@@ -209,6 +211,7 @@ export type PendingWorkfile = {
   structuredFormat: StructuredFormatEnvelope | null;
   formatEnvelope: FormatEnvelopeV6 | null;
   paragraphProtection: ParagraphProtectionEntry[];
+  entityProfiles: EntityProfile[];
   notice: string | null;
 };
 export type PendingStructuredImport = {

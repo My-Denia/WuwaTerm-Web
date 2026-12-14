@@ -7,7 +7,7 @@ import type { TmActiveSegment } from '../../../lib/tm-segment';
 import type { UiLanguage } from '../../../lib/ui-language';
 import type { WorkbenchController, WorkbenchSnapshot } from '../../../lib/workbench-controller';
 import { translationRequestFlags } from '../../../lib/workbench-store';
-import type { ScalarOffset } from '../../../lib/workbench-model';
+import type { CompatibleCopyTarget, ScalarOffset } from '../../../lib/workbench-model';
 import { EditorSurfaceAdapter, type EditorEdit, type EditorHighlight, type EditorSurfaceHandle } from '../editor-surface';
 import type { TermbaseExternalFeedback } from '../my-terms';
 import { PromptReferencesPanel, RetrievalModeControl } from '../prompt-references-panel';
@@ -65,7 +65,7 @@ type Props = {
   onImportFile: (file?: File) => void;
   onClearDraft: () => void;
   onSave: () => void;
-  onSaveCompatible: () => void;
+  onSaveCompatible: (target?: CompatibleCopyTarget) => void;
   onResolveConflictsAndSave: () => void;
   onExportProseTxt: () => void;
   onExportTxt: () => void;
@@ -463,8 +463,11 @@ export function WorkspaceEditorPane({
         <div className="draft-primary-actions">
           <button type="button" className="secondary-button" onClick={onClearDraft} disabled={!holdsWork}>{m.review.clearDraft}</button>
           <button type="button" className="secondary-button" onClick={onSave}>{m.review.save}</button>
-          {(snapshot.formatEnvelope || snapshot.paragraphProtection.length > 0) && (
-            <button type="button" className="secondary-button" onClick={onSaveCompatible} title={m.review.saveCompatibleHint}>{m.review.saveCompatible}</button>
+          {snapshot.entityProfiles.length > 0 && (snapshot.formatEnvelope || snapshot.paragraphProtection.length > 0) && (
+            <button type="button" className="secondary-button" onClick={() => onSaveCompatible('v6')} title={m.review.saveCompatibleV6Hint}>{m.review.saveCompatibleV6}</button>
+          )}
+          {(snapshot.formatEnvelope || snapshot.paragraphProtection.length > 0 || snapshot.entityProfiles.length > 0) && (
+            <button type="button" className="secondary-button" onClick={() => onSaveCompatible('v5')} title={m.review.saveCompatibleHint}>{m.review.saveCompatible}</button>
           )}
           <button type="button" className="secondary-button" onClick={() => fileBox.current?.click()}>{m.review.import}</button>
           {documentCheckpoint && <button type="button" className="secondary-button" onClick={() => doc.restoreDocumentCheckpoint()}>{m.review.restoreCheckpoint}</button>}

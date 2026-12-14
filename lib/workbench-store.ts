@@ -1,11 +1,12 @@
 // Shared store types, constants, pure manuscript helpers, and internal host
 // contract for the WuwaTerm workbench controller submodules. Zero React imports.
-import type {
-  DocumentAnchorRenderingAuthority,
-  DocumentAnchorRenderingPayload,
-  EntityProfile,
-  EstablishedRenderingAccumulator,
-  EstablishedRenderingPromptRef,
+import {
+  normalizeEntityProfilesForSave,
+  type DocumentAnchorRenderingAuthority,
+  type DocumentAnchorRenderingPayload,
+  type EntityProfile,
+  type EstablishedRenderingAccumulator,
+  type EstablishedRenderingPromptRef,
 } from './document-anchor.ts';
 import {
   CAPABILITY_KNOWLEDGE_RETRIEVAL,
@@ -221,8 +222,8 @@ export type WorkbenchSnapshot = {
   /** Session-only feedback for the most recent auto-propagation check/batch, carrying its optional single-step undo serial. */
   lastAutoPropagate: AutoPropagateFeedback | null;
   /**
-   * Session-only character profiles for `long-doc-ledger-v1` (Core ADR 0026): at most 6 entries / 180 scalars.
-   * Automatically cleared when the manuscript is cleared or replaced; never persisted to manuscripts or browser storage.
+   * Character profiles for `long-doc-ledger-v1` (Core ADR 0026): at most 6 entries / 180 scalars.
+   * Persisted in `.wuwaterm` v7 workfiles, cleared when the manuscript is cleared or replaced, and never written to browser storage.
    */
   entityProfiles: readonly EntityProfile[];
 };
@@ -493,6 +494,12 @@ export function cleanSnapshot(snapshot: Snapshot) {
   return { source, target, direction, alignments, report, ...(snapshot.resolutions === null ? {} : { resolutions: snapshot.resolutions }) };
 }
 
+export type WorkfileExtras = {
+  formatEnvelope?: FormatEnvelopeV6 | null;
+  paragraphProtection?: readonly ParagraphProtectionEntry[];
+  entityProfiles?: readonly EntityProfile[];
+};
+
 /**
  * The manuscript payload: the v1/v2 parts and, for long-mode term review, the v3 parts (manuscript-v3 SPEC "Writing").
  * `basis` is the session basis, so a record whose result another live response superseded is written stale.
@@ -504,7 +511,7 @@ export function manuscriptBody(
   nextReports: Snapshot[],
   semantic: SemanticState,
   basis: SessionBasis,
-  extras: { formatEnvelope?: FormatEnvelopeV6 | null; paragraphProtection?: readonly ParagraphProtectionEntry[] } = {},
+  extras: WorkfileExtras = {},
 ) {
   const parts = workfileParts(semantic.long, nextDraft, { basis });
   const base = {
@@ -516,14 +523,16 @@ export function manuscriptBody(
     ...(extras.formatEnvelope ? { format_envelope: extras.formatEnvelope } : {}),
     // Anchored the same way for the leave guard and for a save, so the two can never disagree.
     ...(extras.paragraphProtection?.length ? { paragraph_protection: paragraphProtectionForSave(extras.paragraphProtection, nextDraft.target) } : {}),
+    // Trimmed before handing to the v7 container writer; empty profiles keep v6 or lower.
+    ...(extras.entityProfiles?.length ? { entity_profiles: normalizeEntityProfilesForSave(extras.entityProfiles) } : {}),
   };
   return semanticWorkfileParts(base, semantic);
 }
 
 /**
  * Whether the workbench holds work that replacing the manuscript would lose: the texts, alignments, choices and reports,
- * semantic decisions and results, and the long-mode records, choices and choice history. One predicate for the save
- * state, clearing and a received draft, so they cannot disagree.
+ * semantic decisions and results, v6 envelope/protection, v7 character profiles, and the long-mode records, choices and
+ * choice history. One predicate for the save state, clearing and a received draft, so they cannot disagree.
  */
 export function workPresent(
   draft: Draft,
@@ -532,12 +541,14 @@ export function workPresent(
   semantic: SemanticState,
   protection: readonly ParagraphProtectionEntry[] = [],
   envelope: FormatEnvelopeV6 | null = null,
+  entityProfiles: readonly EntityProfile[] = [],
 ): boolean {
   return recoverableWorkPresent({ ...draft, choices, reports })
     || semantic.decisions.length > 0
     || semantic.results.length > 0
     || protection.length > 0
     || envelope !== null
+    || entityProfiles.length > 0
     || longHoldsWork(semantic.long);
 }
 
@@ -547,7 +558,7 @@ export function canonicalOf(
   nextReports: Snapshot[],
   semantic: SemanticState,
   basis: SessionBasis,
-  extras: { formatEnvelope?: FormatEnvelopeV6 | null; paragraphProtection?: readonly ParagraphProtectionEntry[] } = {},
+  extras: WorkfileExtras = {},
 ): string | null {
   try { return canonicalManuscript(manuscriptBody(nextDraft, nextChoices, nextReports, semantic, basis, extras)); } catch { return null; }
 }

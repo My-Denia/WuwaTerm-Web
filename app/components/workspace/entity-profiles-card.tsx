@@ -2,8 +2,10 @@
 
 import { FormEvent, useState } from 'react';
 import {
+  resolveEntityProfileEditIndex,
   totalEntityProfileScalars,
   type EntityProfile,
+  type EntityProfileEditTarget,
   type EntityProfilePronoun,
   type EntityProfileValidationErrorCode,
 } from '../../../lib/document-anchor';
@@ -11,6 +13,7 @@ import {
   DOCUMENT_ANCHOR_ENTITY_PROFILE_PRONOUNS,
   LONG_DOC_LEDGER_LIMITS,
 } from '../../../lib/knowledge-query.js';
+import { entityProfileNameKey } from '../../../lib/manuscript.js';
 import { fill, msg } from '../../../lib/messages';
 import type { UiLanguage } from '../../../lib/ui-language';
 
@@ -45,8 +48,8 @@ type Props = {
 };
 
 /**
- * Compact session-only card for manuscript character profiles (`long-doc-ledger-v1`, Core ADR 0026).
- * Up to 6 entries / 180 Unicode scalars, automatically cleared with the manuscript, zero browser storage.
+ * Compact card for manuscript character profiles (`long-doc-ledger-v1`, Core ADR 0026).
+ * Up to 6 entries / 180 Unicode scalars; saved with `.wuwaterm` (v7) workfiles, cleared when the manuscript is cleared or replaced, and never written to browser storage.
  */
 export function EntityProfilesCard({
   lang,
@@ -62,38 +65,61 @@ export function EntityProfilesCard({
   const ep = m.entityProfiles;
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<ProfileDraft>(BLANK_DRAFT);
-  const [editingIndex, setEditingIndex] = useState<number | null>(null);
+  const [editingTarget, setEditingTarget] = useState<EntityProfileEditTarget | null>(null);
   const [feedback, setFeedback] = useState<Feedback>(null);
   const [resetSeen, setResetSeen] = useState(resetSignal);
+  const [profilesSeen, setProfilesSeen] = useState(profiles);
 
+  let activeTarget = editingTarget;
   if (resetSeen !== resetSignal) {
     setResetSeen(resetSignal);
+    setProfilesSeen(profiles);
     setDraft(BLANK_DRAFT);
-    setEditingIndex(null);
+    setEditingTarget(null);
     setFeedback(null);
+    activeTarget = null;
+  } else if (profilesSeen !== profiles) {
+    setProfilesSeen(profiles);
+    if (activeTarget !== null && resolveEntityProfileEditIndex(profiles, activeTarget) === null) {
+      setEditingTarget(null);
+      setDraft(BLANK_DRAFT);
+      setFeedback(null);
+      activeTarget = null;
+    }
   }
 
+  const resolvedEditingIndex = activeTarget !== null ? resolveEntityProfileEditIndex(profiles, activeTarget) : null;
   const usedScalars = totalEntityProfileScalars(profiles);
-  const atLimit = editingIndex === null && profiles.length >= LONG_DOC_LEDGER_LIMITS.documentAnchorEntityProfiles;
-  const editingProfile = editingIndex !== null ? profiles[editingIndex] ?? null : null;
+  const atLimit = resolvedEditingIndex === null && profiles.length >= LONG_DOC_LEDGER_LIMITS.documentAnchorEntityProfiles;
+  const editingProfile = resolvedEditingIndex !== null ? profiles[resolvedEditingIndex] ?? null : null;
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    const result = onUpsert(draft, editingIndex);
+    const liveIndex = activeTarget !== null ? resolveEntityProfileEditIndex(profiles, activeTarget) : null;
+    if (activeTarget !== null && liveIndex === null) {
+      setEditingTarget(null);
+      setDraft(BLANK_DRAFT);
+      setFeedback(null);
+      return;
+    }
+    const result = onUpsert(draft, liveIndex);
     if (!result.ok) {
       const template = ep.errors[result.code] ?? ep.errors.invalid_chars;
       setFeedback({ kind: 'error', text: fill(template, { max: result.max ?? 0 }) });
       return;
     }
-    setFeedback({ kind: 'notice', text: editingIndex === null ? ep.notices.added : ep.notices.updated });
-    setEditingIndex(null);
+    setFeedback({ kind: 'notice', text: liveIndex === null ? ep.notices.added : ep.notices.updated });
+    setEditingTarget(null);
     setDraft(BLANK_DRAFT);
   }
 
   function startEdit(index: number) {
     const target = profiles[index];
     if (!target) return;
-    setEditingIndex(index);
+    setEditingTarget({
+      nameKey: entityProfileNameKey(target.name),
+      snapshot: { ...target },
+    });
     setDraft({
       name: target.name,
       rendering: target.rendering,
@@ -104,25 +130,24 @@ export function EntityProfilesCard({
   }
 
   function cancelEdit() {
-    setEditingIndex(null);
+    setEditingTarget(null);
     setDraft(BLANK_DRAFT);
     setFeedback(null);
   }
 
   function handleRemove(index: number) {
+    const removingCurrent = resolvedEditingIndex === index;
     if (!onRemove(index)) return;
-    if (editingIndex === index) {
-      setEditingIndex(null);
+    if (removingCurrent) {
+      setEditingTarget(null);
       setDraft(BLANK_DRAFT);
-    } else if (editingIndex !== null && index < editingIndex) {
-      setEditingIndex(editingIndex - 1);
     }
     setFeedback({ kind: 'notice', text: ep.notices.removed });
   }
 
   function handleClear() {
     onClear();
-    setEditingIndex(null);
+    setEditingTarget(null);
     setDraft(BLANK_DRAFT);
     setFeedback({ kind: 'notice', text: ep.notices.cleared });
   }
@@ -182,7 +207,7 @@ export function EntityProfilesCard({
               if (profile.address) {
                 metaParts.push(fill(ep.metaAddress, { address: profile.address }));
               }
-              return <li key={`${profile.name.toLowerCase()}:${index}`}>
+              return <li key={entityProfileNameKey(profile.name)}>
                 <div className="term-pair">
                   <strong>{profile.name}</strong>
                   {profile.rendering && <span>{profile.rendering}</span>}
@@ -254,8 +279,8 @@ export function EntityProfilesCard({
           </div>
         </div>
         <div className="my-terms-actions">
-          <button type="submit" disabled={atLimit}>{editingIndex === null ? ep.add : ep.update}</button>
-          {editingIndex !== null && (
+          <button type="submit" disabled={atLimit}>{resolvedEditingIndex === null ? ep.add : ep.update}</button>
+          {resolvedEditingIndex !== null && (
             <button type="button" className="secondary-button" onClick={cancelEdit}>{ep.cancelEdit}</button>
           )}
         </div>

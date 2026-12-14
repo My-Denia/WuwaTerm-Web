@@ -8,6 +8,7 @@ import type {
   OfficialTermIndex,
 } from './consistency-lqa.ts';
 import {
+  sameEntityProfile,
   validateEntityProfileDraft,
   type EntityProfile,
   type EntityProfileValidationErrorCode,
@@ -89,7 +90,7 @@ import {
   type AutoPropagateResult,
 } from './workbench-long-ops.ts';
 import type {
-  Candidate, DocumentCheckpoint, Draft, ErrorState, ExportArtifact, Finding,
+  Candidate, CompatibleCopyTarget, DocumentCheckpoint, Draft, ErrorState, ExportArtifact, Finding,
   ImportFileLike, ImportOutcome, LongCtx, LongState, NoticeState, Pair, PairView,
   ParagraphCut, PendingStructuredImport, PendingWorkfile, PromptReferenceCall, PromptReferenceEntryKind,
   PromptReferenceItem, PromptReferenceRecord, PromptReferencesData, Region, RunItem,
@@ -492,6 +493,9 @@ export class WorkbenchController {
       structuredFormat: null,
       formatEnvelope: null,
       paragraphProtection: [],
+      entityProfiles: [],
+      importedCanonical: null,
+      downloadedCanonical: null,
       untouchedMachineTargetSegments: [],
       ...nextPatch,
       phase: 'idle',
@@ -515,7 +519,6 @@ export class WorkbenchController {
       tmPreparing: false,
       documentPromptReference: null,
       segmentPromptReferences: {},
-      entityProfiles: [],
     });
     this.rt.structureAbort?.abort();
     this.rt.structureAbort = null;
@@ -532,7 +535,7 @@ export class WorkbenchController {
     this.rt.composition = null;
     this.rt.future = [];
     const serial = ++this.rt.historySerial;
-    const { draft, choices, imported, semantic, history, alignmentInvalidations: invalidations, formatEnvelope, paragraphProtection, untouchedMachineTargetSegments } = this.state;
+    const { draft, choices, imported, semantic, history, alignmentInvalidations: invalidations, formatEnvelope, paragraphProtection, entityProfiles, untouchedMachineTargetSegments, sourceDirtyForTranslation } = this.state;
     return {
       serial,
       history: [...history.slice(-(MAX_UNDO - 1)), {
@@ -544,7 +547,9 @@ export class WorkbenchController {
         invalidations,
         formatEnvelope: formatEnvelope ?? null,
         paragraphProtection: paragraphProtection ? [...paragraphProtection] : [],
+        entityProfiles: entityProfiles.map(profile => ({ ...profile })),
         untouchedMachineTargetSegments: [...untouchedMachineTargetSegments],
+        sourceDirtyForTranslation,
       }],
     };
   }
@@ -554,7 +559,7 @@ export class WorkbenchController {
     this.rt.composition = null;
     this.rt.future = [];
     const serial = ++this.rt.historySerial;
-    const { draft, choices, imported, reports, semantic, history, documentCheckpoint, alignmentInvalidations: invalidations, structuredFormat, formatEnvelope, paragraphProtection, untouchedMachineTargetSegments } = this.state;
+    const { draft, choices, imported, reports, semantic, history, documentCheckpoint, alignmentInvalidations: invalidations, structuredFormat, formatEnvelope, paragraphProtection, entityProfiles, untouchedMachineTargetSegments, sourceDirtyForTranslation, importedCanonical, downloadedCanonical } = this.state;
     const saved: UndoEntry = {
       draft,
       choices,
@@ -567,10 +572,14 @@ export class WorkbenchController {
       structuredFormat,
       formatEnvelope: formatEnvelope ?? null,
       paragraphProtection: paragraphProtection ? [...paragraphProtection] : [],
+      entityProfiles: entityProfiles.map(profile => ({ ...profile })),
       untouchedMachineTargetSegments: [...untouchedMachineTargetSegments],
+      sourceDirtyForTranslation,
+      importedCanonical,
+      downloadedCanonical,
     };
     const nextHistory = [...history.slice(-(MAX_UNDO - 1)), saved];
-    const checkpoint = kind && workPresent(draft, choices, reports, semantic, paragraphProtection, formatEnvelope)
+    const checkpoint = kind && workPresent(draft, choices, reports, semantic, paragraphProtection, formatEnvelope, entityProfiles)
       ? { entry: saved, kind, createdAt: this.clock.now() }
       : documentCheckpoint;
     return { history: nextHistory, checkpoint };
@@ -738,23 +747,29 @@ export class WorkbenchController {
     const validated = validateEntityProfileDraft(input, existing, editingIndex);
     if (!validated.ok) return validated;
     const isEditing = editingIndex !== null && Number.isInteger(editingIndex) && editingIndex >= 0 && editingIndex < existing.length;
+    if (isEditing && sameEntityProfile(existing[editingIndex]!, validated.profile)) {
+      return { ok: true, profiles: existing, totalScalars: validated.totalScalars };
+    }
+    const { history } = this.pushUndo();
     const next = isEditing
       ? existing.map((item, idx) => (idx === editingIndex ? validated.profile : item))
       : [...existing, validated.profile];
-    this.setState({ entityProfiles: next });
+    this.setState({ history, entityProfiles: next });
     return { ok: true, profiles: next, totalScalars: validated.totalScalars };
   }
 
   removeEntityProfile(index: number): boolean {
     const existing = this.state.entityProfiles;
     if (!Number.isInteger(index) || index < 0 || index >= existing.length) return false;
-    this.setState({ entityProfiles: existing.filter((_, idx) => idx !== index) });
+    const { history } = this.pushUndo();
+    this.setState({ history, entityProfiles: existing.filter((_, idx) => idx !== index) });
     return true;
   }
 
   clearEntityProfiles(): void {
     if (this.state.entityProfiles.length === 0) return;
-    this.setState({ entityProfiles: [] });
+    const { history } = this.pushUndo();
+    this.setState({ history, entityProfiles: [] });
   }
 
   private restoreUserMemoryPreference = (event?: StorageEvent): void => {
@@ -965,7 +980,7 @@ export class WorkbenchController {
   replacementNeedsConfirm(): boolean { return ioShouldConfirmImport(this.host); }
   importFile(file?: ImportFileLike): Promise<ImportOutcome> { return ioImportFile(this.host, file); }
   save(): ExportArtifact | null { return ioSaveWorkfile(this.host); }
-  saveCompatibleCopy(): ExportArtifact | null { return ioSaveCompatibleCopy(this.host); }
+  saveCompatibleCopy(options?: { target?: CompatibleCopyTarget }): ExportArtifact | null { return ioSaveCompatibleCopy(this.host, options); }
   recordConfirmedTargetProtection(segmentIndex: number, sourceText: string): boolean {
     return longRecordConfirmedTargetProtection(this.host, segmentIndex, sourceText);
   }
