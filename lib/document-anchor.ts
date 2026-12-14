@@ -9,6 +9,7 @@ import {
   LIST_MARKER_RE,
   PURE_NUMBER_OR_PUNCT_RE,
   SENTENCE_PUNCT_RE,
+  buildSurfaceRegExp,
   cleanControlText,
   clipScalars,
   extractHeadingSpan,
@@ -44,6 +45,8 @@ export type EstablishedRenderingSegment = {
   promptReferences?: readonly EstablishedRenderingPromptRef[] | null;
 };
 
+export const ESTABLISHED_RENDERINGS_POOL_LIMIT = 256;
+
 export type ExtractEstablishedRenderingsOptions = {
   direction: 'en' | 'zh';
   /** Explicit human-confirmed renderings that take priority (first-wins). */
@@ -54,6 +57,26 @@ export type ExtractEstablishedRenderingsOptions = {
   maxPairs?: number;
   /** Optional total scalar budget, clamped to `USER_MEMORY_CONTEXT_LIMITS.documentAnchorTotal` (420). */
   maxTotalScalars?: number;
+  /** Optional document-level pool cap (defaults to `ESTABLISHED_RENDERINGS_POOL_LIMIT`, 256). */
+  poolLimit?: number;
+};
+
+export type EstablishedRenderingAccumulatorOptions = {
+  direction: 'en' | 'zh';
+  explicit?: readonly DocumentAnchorRenderingPayload[];
+  poolLimit?: number;
+};
+
+export type EstablishedRenderingProjectionOptions = {
+  currentSource?: string;
+  maxPairs?: number;
+  maxTotalScalars?: number;
+};
+
+export type EstablishedRenderingAccumulator = {
+  addSegment(segment: EstablishedRenderingSegment): void;
+  project(options?: EstablishedRenderingProjectionOptions): DocumentAnchorRenderingPayload[];
+  poolSize(): number;
 };
 
 const ANCHOR_SEGMENT_WINDOW = 8;
@@ -585,39 +608,35 @@ function extractSegmentCandidates(
   return out;
 }
 
+type PoolEntry = {
+  source: string;
+  target: string;
+  pairScalars: number;
+  orderIndex: number;
+  lastSeenSeq: number;
+  surfaceRe: RegExp | null;
+};
+
 /**
- * Pure, deterministic incremental extraction of `document_anchor.established_renderings` from
- * earlier completed/confirmed segments (and optional explicit human choices).
+ * Stateful O(1)-per-segment accumulator for `document_anchor.established_renderings`.
  *
- * Enforces first-wins deduplication by normalized source surface so an established rendering from
- * an earlier segment cannot drift later, and strictly caps output to at most 6 pairs, <= 60 scalars
- * per side, and <= 420 total scalars.
+ * Maintains a bounded document pool (up to `poolLimit`, default 256) with first-wins
+ * deduplication and per-entry recency tracking, then projects at most 6 pairs / 420 total
+ * scalars for a target segment (prioritizing pairs matching `currentSource`, then most
+ * recently appeared entries).
  */
-export function extractEstablishedRenderings(
-  segments: readonly EstablishedRenderingSegment[],
-  options: ExtractEstablishedRenderingsOptions,
-): DocumentAnchorRenderingPayload[] {
-  const maxPairs = Math.max(
-    0,
-    Math.min(
-      USER_MEMORY_CONTEXT_LIMITS.documentAnchorEstablishedRenderings,
-      Math.trunc(options.maxPairs ?? USER_MEMORY_CONTEXT_LIMITS.documentAnchorEstablishedRenderings),
-    ),
-  );
-  const maxTotal = Math.max(
-    0,
-    Math.min(
-      USER_MEMORY_CONTEXT_LIMITS.documentAnchorTotal,
-      Math.trunc(options.maxTotalScalars ?? USER_MEMORY_CONTEXT_LIMITS.documentAnchorTotal),
-    ),
-  );
-  if (maxPairs === 0 || maxTotal === 0) return [];
-
+export function createEstablishedRenderingAccumulator(
+  options: EstablishedRenderingAccumulatorOptions,
+): EstablishedRenderingAccumulator {
   const maxSide = USER_MEMORY_CONTEXT_LIMITS.documentAnchorRenderingSide;
-  const deduped: DocumentAnchorRenderingPayload[] = [];
+  const poolLimit = Math.max(0, Math.trunc(options.poolLimit ?? ESTABLISHED_RENDERINGS_POOL_LIMIT));
+  const entries: PoolEntry[] = [];
+  const entriesByKey = new Map<string, PoolEntry>();
   const seenSources = new Map<string, string>();
+  let totalPoolScalars = 0;
+  let seq = 0;
 
-  const pushPair = (rawSource: string, rawTarget: string, clipOversize: boolean) => {
+  const pushPair = (rawSource: string, rawTarget: string, clipOversize: boolean, seenSeq: number) => {
     const cleanedSource = cleanControlText(rawSource).trim();
     const cleanedTarget = cleanControlText(rawTarget).trim();
     if (!cleanedSource || !cleanedTarget) return;
@@ -628,38 +647,125 @@ export function extractEstablishedRenderings(
     const target = clipScalars(cleanedTarget, maxSide).trim();
     if (!source || !target) return;
     const key = source.toLowerCase();
-    if (seenSources.has(key)) return;
+    const existing = entriesByKey.get(key);
+    if (existing) {
+      if (seenSeq > existing.lastSeenSeq) existing.lastSeenSeq = seenSeq;
+      return;
+    }
+    if (entries.length >= poolLimit) return;
+    const pairScalars = scalarCount(source) + scalarCount(target);
+    const entry: PoolEntry = {
+      source,
+      target,
+      pairScalars,
+      orderIndex: entries.length,
+      lastSeenSeq: seenSeq,
+      surfaceRe: null,
+    };
     seenSources.set(key, target);
-    deduped.push({ source, target });
+    entriesByKey.set(key, entry);
+    entries.push(entry);
+    totalPoolScalars += pairScalars;
   };
 
   if (options.explicit) {
     for (const item of options.explicit) {
-      pushPair(item.source, item.target, true);
+      pushPair(item.source, item.target, true, 0);
     }
   }
 
+  return {
+    addSegment(segment: EstablishedRenderingSegment): void {
+      const sourceText = cleanControlText(segment.source ?? '');
+      const targetText = cleanControlText(segment.target ?? '');
+      if (!sourceText.trim() || !targetText.trim()) return;
+      seq += 1;
+      for (const entry of entries) {
+        if (entry.lastSeenSeq === seq) continue;
+        entry.surfaceRe ??= buildSurfaceRegExp(entry.source, false);
+        if (entry.surfaceRe.test(sourceText)) {
+          entry.lastSeenSeq = seq;
+        }
+      }
+      for (const item of extractSegmentCandidates(segment, options.direction, seenSources)) {
+        pushPair(item.source, item.target, false, seq);
+      }
+    },
+
+    project(proj: EstablishedRenderingProjectionOptions = {}): DocumentAnchorRenderingPayload[] {
+      const maxPairs = Math.max(
+        0,
+        Math.min(
+          USER_MEMORY_CONTEXT_LIMITS.documentAnchorEstablishedRenderings,
+          Math.trunc(proj.maxPairs ?? USER_MEMORY_CONTEXT_LIMITS.documentAnchorEstablishedRenderings),
+        ),
+      );
+      const maxTotal = Math.max(
+        0,
+        Math.min(
+          USER_MEMORY_CONTEXT_LIMITS.documentAnchorTotal,
+          Math.trunc(proj.maxTotalScalars ?? USER_MEMORY_CONTEXT_LIMITS.documentAnchorTotal),
+        ),
+      );
+      if (maxPairs === 0 || maxTotal === 0 || entries.length === 0) return [];
+
+      let ordered: readonly PoolEntry[] = entries;
+      if (proj.currentSource && (entries.length > maxPairs || totalPoolScalars > maxTotal)) {
+        const currentSource = proj.currentSource;
+        const hits: PoolEntry[] = [];
+        const misses: PoolEntry[] = [];
+        for (const entry of entries) {
+          entry.surfaceRe ??= buildSurfaceRegExp(entry.source, false);
+          if (entry.surfaceRe.test(currentSource)) {
+            hits.push(entry);
+          } else {
+            misses.push(entry);
+          }
+        }
+        misses.sort((a, b) => (b.lastSeenSeq - a.lastSeenSeq) || (b.orderIndex - a.orderIndex));
+        ordered = [...hits, ...misses];
+      }
+
+      const out: DocumentAnchorRenderingPayload[] = [];
+      let usedScalars = 0;
+      for (const pair of ordered) {
+        if (out.length >= maxPairs) break;
+        if (usedScalars + pair.pairScalars > maxTotal) continue;
+        out.push({ source: pair.source, target: pair.target });
+        usedScalars += pair.pairScalars;
+      }
+      return out;
+    },
+
+    poolSize(): number {
+      return entries.length;
+    },
+  };
+}
+
+/**
+ * Pure, deterministic extraction of `document_anchor.established_renderings` from
+ * earlier completed/confirmed segments (and optional explicit human choices).
+ *
+ * Enforces first-wins deduplication by normalized source surface inside a bounded
+ * document pool (default 256 pairs), and strictly caps projected output to at most
+ * 6 pairs, <= 60 scalars per side, and <= 420 total scalars.
+ */
+export function extractEstablishedRenderings(
+  segments: readonly EstablishedRenderingSegment[],
+  options: ExtractEstablishedRenderingsOptions,
+): DocumentAnchorRenderingPayload[] {
+  const acc = createEstablishedRenderingAccumulator({
+    direction: options.direction,
+    explicit: options.explicit,
+    poolLimit: options.poolLimit,
+  });
   for (const segment of segments) {
-    for (const item of extractSegmentCandidates(segment, options.direction, seenSources)) {
-      pushPair(item.source, item.target, false);
-    }
+    acc.addSegment(segment);
   }
-
-  const ordered = options.currentSource && deduped.length > maxPairs
-    ? [
-        ...deduped.filter(pair => surfaceMatchInText(options.currentSource!, pair.source) !== null),
-        ...deduped.filter(pair => surfaceMatchInText(options.currentSource!, pair.source) === null),
-      ]
-    : deduped;
-
-  const out: DocumentAnchorRenderingPayload[] = [];
-  let usedScalars = 0;
-  for (const pair of ordered) {
-    if (out.length >= maxPairs) break;
-    const pairLen = scalarCount(pair.source) + scalarCount(pair.target);
-    if (usedScalars + pairLen > maxTotal) continue;
-    out.push(pair);
-    usedScalars += pairLen;
-  }
-  return out;
+  return acc.project({
+    currentSource: options.currentSource,
+    maxPairs: options.maxPairs,
+    maxTotalScalars: options.maxTotalScalars,
+  });
 }

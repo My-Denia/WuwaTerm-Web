@@ -4,6 +4,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  ESTABLISHED_RENDERINGS_POOL_LIMIT,
+  createEstablishedRenderingAccumulator,
   extractDocumentAnchor,
   extractEstablishedRenderings,
 } from '../lib/document-anchor.ts';
@@ -589,4 +591,182 @@ test('WorkbenchController incrementally propagates document_anchor.established_r
     assert.equal(posted[1].context.document_anchor?.established_renderings, undefined);
     ctrl.dispose();
   }
+});
+
+test('incremental accumulator matches full-scan extraction, harvests past 6-8 pairs up to 256, and prioritizes current-segment hits plus recency', () => {
+  const segments = Array.from({ length: 20 }, (_, i) => {
+    const extra = i === 18 ? '角色0再次现身。' : '';
+    return {
+      source: `角色${i}：我们前往《地点${i}》。${extra}`,
+      target: `Role ${i}: We head to "Place ${i}".${i === 18 ? ' Role 0 appears again.' : ''}`,
+    };
+  });
+
+  const acc = createEstablishedRenderingAccumulator({ direction: 'en' });
+  for (let i = 0; i < segments.length; i += 1) {
+    acc.addSegment(segments[i]);
+    const currentSource = `本段提到角色2与地点17。`;
+    assert.deepEqual(
+      acc.project({ currentSource }),
+      extractEstablishedRenderings(segments.slice(0, i + 1), { direction: 'en', currentSource }),
+      `incremental vs full-scan mismatch at segment ${i}`,
+    );
+    assert.deepEqual(
+      acc.project(),
+      extractEstablishedRenderings(segments.slice(0, i + 1), { direction: 'en' }),
+      `default projection mismatch at segment ${i}`,
+    );
+  }
+
+  // Pool retains all 40 harvested pairs across 20 segments (never truncates at 6-8),
+  // while projection strictly obeys the 6-pair / 420-scalar wire contract.
+  assert.equal(acc.poolSize(), 40);
+  const projected = acc.project({ currentSource: '本段提到角色2与地点17。' });
+  assert.equal(projected.length, 6);
+  // Hits on currentSource come first, followed by most recently appeared entries
+  // (segment 19, and segment 18 where 角色0 re-appeared), never stale segment 1 entries.
+  assert.deepEqual(projected.map(p => p.source), [
+    '角色2',
+    '地点17',
+    '地点19',
+    '角色19',
+    '地点18',
+    '角色18',
+  ]);
+
+  // Recency refresh brings an early protagonist re-mentioned in segment 18 ahead of dormant mid-manuscript terms.
+  const withoutLateHits = acc.project({ currentSource: '纯叙述段落。' });
+  assert.deepEqual(withoutLateHits.map(p => p.source), [
+    '地点19',
+    '角色19',
+    '地点18',
+    '角色18',
+    '角色0',
+    '地点17',
+  ]);
+
+  // Pool cap enforces ESTABLISHED_RENDERINGS_POOL_LIMIT (256) cleanly without throwing or overflowing.
+  const bigAcc = createEstablishedRenderingAccumulator({ direction: 'en' });
+  for (let i = 0; i < ESTABLISHED_RENDERINGS_POOL_LIMIT + 20; i += 1) {
+    bigAcc.addSegment({
+      source: `《专名${i}》出现。`,
+      target: `"Entity ${i}" appears.`,
+    });
+  }
+  assert.equal(bigAcc.poolSize(), ESTABLISHED_RENDERINGS_POOL_LIMIT);
+  assert.equal(
+    bigAcc.project({ currentSource: '本段提到专名12与专名255。' }).map(p => p.source)[0],
+    '专名12',
+  );
+  assert.equal(
+    bigAcc.project({ currentSource: '本段提到专名12与专名255。' }).map(p => p.source)[1],
+    '专名255',
+  );
+});
+
+test('WorkbenchController harvests late-segment terms across long runs and invalidates incremental cache when an earlier segment is edited', async () => {
+  const pad = '甲'.repeat(1_050);
+  const posted = [];
+  const segSources = Array.from({ length: 12 }, (_, i) => (
+    i === 11
+      ? `角色0与《星炬学院》在尾段会合。${pad}`
+      : i === 10
+        ? `角色10：我们抵达《星炬学院》。${pad}`
+        : `角色${i}：前往《地点${i}》。${pad}`
+  ));
+
+  const ctrl = createWorkbenchController({
+    initialCapabilities: [
+      CAPABILITY_TRANSLATION_CONTEXT,
+      CAPABILITY_USER_MEMORY_CONTEXT,
+      CAPABILITY_PROMPT_REFERENCES,
+    ],
+    initialMode: 'manuscript',
+    post: async (_path, body) => {
+      const idx = posted.length;
+      posted.push(body);
+      let text = `Role ${idx}: Heading to "Place ${idx}".`;
+      let refs = [];
+      if (idx === 0) {
+        text = 'Hsin: Heading to "Black Shores".';
+        refs = [{ kind: 'dictionary_reference', source: '角色0', zh: '角色0', en: 'Hsin' }];
+      } else if (idx === 10) {
+        text = 'Role 10: We arrived at "Starlight Academy".';
+      } else if (idx === 11) {
+        text = 'Hsin met at "Starlight Academy".';
+      } else if (idx === 12) {
+        text = 'Xin met at "Starlight Academy".';
+      }
+      const reply = {
+        kind: 'llm',
+        text,
+        direction: 'en',
+        dictionary_miss: false,
+        request_id: `req-long-${idx}`,
+        prompt_references: promptRefsPayload(refs),
+      };
+      return { response: json(reply), value: reply };
+    },
+  });
+
+  ctrl.edit({ source: segSources.join('\n\n'), target: '', direction: 'en', alignments: null });
+  await ctrl.startTranslateRun();
+  await waitRunDone(ctrl);
+
+  assert.equal(posted.length, 12);
+  // Segment 11 (after >8 segments and >20 established pairs) still harvests segment 10's
+  // `星炬学院 -> Starlight Academy` and prioritizes both current-segment hits in document_anchor.
+  const seg11Anchor = posted[11].context.document_anchor;
+  assert.ok(seg11Anchor);
+  assert.equal(validTranslationContext(posted[11].context), true);
+  assert.equal(seg11Anchor.established_renderings.length, 6);
+  assert.deepEqual(seg11Anchor.established_renderings.slice(0, 2), [
+    { source: '角色0', target: 'Hsin' },
+    { source: '星炬学院', target: 'Starlight Academy' },
+  ]);
+
+  // Now simulate explicit alignments (as after reviewing a manuscript) and edit segment 0's translation.
+  const paraSources = segSources.map((s) => s);
+  const paraTargets = posted.map((_, idx) => (
+    idx === 0
+      ? 'Hsin: Heading to "Black Shores".'
+      : idx === 10
+        ? 'Role 10: We arrived at "Starlight Academy".'
+        : idx === 11
+          ? 'Hsin met at "Starlight Academy".'
+          : `Role ${idx}: Heading to "Place ${idx}".`
+  ));
+  let srcCursor = 0;
+  let tgtCursor = 0;
+  const fullSource = paraSources.join('\n\n');
+  const fullTarget = paraTargets.join('\n\n');
+  const alignments = paraSources.map((s, idx) => {
+    const t = paraTargets[idx];
+    const sLen = Array.from(s).length;
+    const tLen = Array.from(t).length;
+    const entry = {
+      source: { start: srcCursor, end: srcCursor + sLen, text: s },
+      target: { start: tgtCursor, end: tgtCursor + tLen, text: t },
+    };
+    srcCursor += sLen + 2;
+    tgtCursor += tLen + 2;
+    return entry;
+  });
+  ctrl.edit({ source: fullSource, target: fullTarget, direction: 'en', alignments });
+
+  // User revises segment 0's rendering (`Hsin` -> `Xin`). Re-translating segment 11 must invalidate
+  // the incremental cache and emit `角色0 -> Xin` instead of the stale `Hsin`.
+  const revised = ctrl.reviseSegmentText(0, 'Hsin: Heading to "Black Shores".', 'Xin: Heading to "Black Shores".');
+  assert.equal(revised.applied, true);
+
+  await ctrl.translatePair(11);
+  assert.equal(posted.length, 13);
+  const retranslatedAnchor = posted[12].context.document_anchor;
+  assert.ok(retranslatedAnchor);
+  assert.equal(validTranslationContext(posted[12].context), true);
+  assert.deepEqual(retranslatedAnchor.established_renderings.slice(0, 2), [
+    { source: '角色0', target: 'Xin' },
+    { source: '星炬学院', target: 'Starlight Academy' },
+  ]);
+  ctrl.dispose();
 });

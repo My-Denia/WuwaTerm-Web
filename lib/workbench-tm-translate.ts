@@ -1,9 +1,10 @@
 // Segmented translation planning, incremental TM auto-reuse (ADR 0023),
 // and per-pair translation for WorkbenchController. Zero React imports.
 import {
+  createEstablishedRenderingAccumulator,
   extractDocumentAnchor,
-  extractEstablishedRenderings,
   type DocumentAnchorRenderingPayload,
+  type EstablishedRenderingPromptRef,
   type EstablishedRenderingSegment,
 } from './document-anchor.ts';
 import { CAPABILITY_PROMPT_REFERENCES } from './knowledge-query.js';
@@ -221,6 +222,139 @@ function promptRefsForSegment(
   return null;
 }
 
+function sameExplicitRenderings(
+  a: readonly DocumentAnchorRenderingPayload[],
+  b: readonly DocumentAnchorRenderingPayload[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i]!.source !== b[i]!.source || a[i]!.target !== b[i]!.target) return false;
+  }
+  return true;
+}
+
+function samePromptRefs(
+  a: readonly PromptReferenceItem[] | readonly EstablishedRenderingPromptRef[] | null | undefined,
+  b: readonly EstablishedRenderingPromptRef[] | null | undefined,
+): boolean {
+  if (a === b) return true;
+  const aLen = a?.length ?? 0;
+  const bLen = b?.length ?? 0;
+  if (aLen === 0 && bLen === 0) return true;
+  if (!a || !b || aLen !== bLen) return false;
+  for (let i = 0; i < aLen; i += 1) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (x.kind !== y.kind || x.source !== y.source || x.zh !== y.zh || x.en !== y.en) return false;
+  }
+  return true;
+}
+
+/**
+ * Incrementally maintains the document-level established-rendering accumulator across
+ * sequential translation steps, reusing the verified prefix and rebuilding whenever an
+ * earlier segment, prompt reference, or explicit choice changes.
+ */
+function projectIncrementalEstablishedRenderings(
+  host: WorkbenchHost,
+  options: {
+    direction: 'en' | 'zh';
+    explicit?: readonly DocumentAnchorRenderingPayload[];
+    segments: readonly EstablishedRenderingSegment[];
+    currentSource: string;
+  },
+): DocumentAnchorRenderingPayload[] {
+  const explicit = options.explicit ?? [];
+  const segments = options.segments;
+  if (explicit.length === 0 && segments.length === 0) return [];
+
+  let cache = host.rt.establishedRenderingsCache;
+  let matchLen = 0;
+  if (
+    cache
+    && cache.direction === options.direction
+    && sameExplicitRenderings(cache.explicit, explicit)
+    && segments.length >= cache.segments.length
+  ) {
+    while (matchLen < cache.segments.length) {
+      const prev = cache.segments[matchLen]!;
+      const curr = segments[matchLen]!;
+      if (
+        prev.source !== curr.source
+        || prev.target !== curr.target
+        || !samePromptRefs(curr.promptReferences, prev.promptReferences)
+      ) {
+        break;
+      }
+      matchLen += 1;
+    }
+    if (matchLen < cache.segments.length) {
+      cache = null;
+    }
+  } else {
+    cache = null;
+  }
+
+  if (!cache) {
+    cache = {
+      direction: options.direction,
+      explicit: explicit.map(pair => ({ source: pair.source, target: pair.target })),
+      segments: [],
+      accumulator: createEstablishedRenderingAccumulator({
+        direction: options.direction,
+        explicit,
+      }),
+    };
+    matchLen = 0;
+  }
+
+  for (let i = matchLen; i < segments.length; i += 1) {
+    const seg = segments[i]!;
+    cache.accumulator.addSegment(seg);
+    cache.segments.push({
+      source: seg.source,
+      target: seg.target,
+      promptReferences: seg.promptReferences ? [...seg.promptReferences] : null,
+    });
+  }
+
+  host.rt.establishedRenderingsCache = cache;
+  return cache.accumulator.project({ currentSource: options.currentSource });
+}
+
+function cachedBlankDocSegments(plan: TranslateRunPlan, sc: string[]): string[] {
+  if (plan.cachedBlankSegments) return plan.cachedBlankSegments;
+  const docSegments = plan.steps.map(s => (s.kind === 'blank' ? slice(sc, s.segment.core_start, s.segment.core_end) : ''));
+  plan.cachedBlankSegments = docSegments;
+  return docSegments;
+}
+
+function cachedPartialDocSegments(plan: TranslateRunPlan, sc: string[], tailSc: string[]): {
+  prefixSegments: string[];
+  prefixTargetSegments: string[];
+  tailSegments: string[];
+} {
+  if (plan.cachedPartialSegments) return plan.cachedPartialSegments;
+  const prefixSegments = paragraphRanges(sc)
+    .filter(([, end]) => end <= plan.tailStart)
+    .map(([start, end]) => {
+      const [cs, ce] = core(sc, start, end);
+      return slice(sc, cs, ce);
+    });
+  const baseTc = chars(plan.base);
+  const prefixTargetSegments = paragraphRanges(baseTc).map(([start, end]) => {
+    const [cs, ce] = core(baseTc, start, end);
+    return slice(baseTc, cs, ce);
+  });
+  const tailSegments = plan.steps.map(s => (
+    s.kind === 'partial_tail' ? slice(tailSc, s.segment.core_start, s.segment.core_end) : ''
+  ));
+  const cached = { prefixSegments, prefixTargetSegments, tailSegments };
+  plan.cachedPartialSegments = cached;
+  return cached;
+}
+
 function collectEstablishedRenderings(
   host: WorkbenchHost,
   draft: Draft,
@@ -271,9 +405,10 @@ function collectEstablishedRenderings(
       });
     }
   }
-  return extractEstablishedRenderings(completed, {
+  return projectIncrementalEstablishedRenderings(host, {
     direction: draft.direction,
     explicit,
+    segments: completed,
     currentSource,
   });
 }
@@ -355,7 +490,7 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
     if (contextOn) {
       const userMemory = userMemoryContextOn
         ? (() => {
-            const docSegments = plan.steps.map(s => (s.kind === 'blank' ? slice(sc, s.segment.core_start, s.segment.core_end) : ''));
+            const docSegments = cachedBlankDocSegments(plan, sc);
             let establishedRenderings: DocumentAnchorRenderingPayload[] = [];
             if (state.usePrecedents && item.index > 0) {
               const completed: EstablishedRenderingSegment[] = [];
@@ -370,8 +505,9 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
                     ?? promptRefsForSegment(host, state.segmentPromptReferences, i, segSource, plan.direction),
                 });
               }
-              establishedRenderings = extractEstablishedRenderings(completed, {
+              establishedRenderings = projectIncrementalEstablishedRenderings(host, {
                 direction: plan.direction,
+                segments: completed,
                 currentSource: coreText,
               });
             }
@@ -410,23 +546,10 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
     if (contextOn) {
       const userMemory = userMemoryContextOn
         ? (() => {
-            const prefixSegments = paragraphRanges(sc)
-              .filter(([, end]) => end <= plan.tailStart)
-              .map(([start, end]) => {
-                const [cs, ce] = core(sc, start, end);
-                return slice(sc, cs, ce);
-              });
-            const tailSegments = plan.steps.map(s => (
-              s.kind === 'partial_tail' ? slice(tailSc, s.segment.core_start, s.segment.core_end) : ''
-            ));
+            const { prefixSegments, prefixTargetSegments, tailSegments } = cachedPartialDocSegments(plan, sc, tailSc);
             let establishedRenderings: DocumentAnchorRenderingPayload[] = [];
             if (state.usePrecedents) {
               const completed: EstablishedRenderingSegment[] = [];
-              const baseTc = chars(plan.base);
-              const prefixTargetSegments = paragraphRanges(baseTc).map(([start, end]) => {
-                const [cs, ce] = core(baseTc, start, end);
-                return slice(baseTc, cs, ce);
-              });
               const prefixPairCount = Math.min(prefixSegments.length, prefixTargetSegments.length);
               for (let i = 0; i < prefixPairCount; i += 1) {
                 const segSource = prefixSegments[i] ?? '';
@@ -449,8 +572,9 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
                     ?? promptRefsForSegment(host, state.segmentPromptReferences, prefixSegments.length + j, segSource, plan.direction),
                 });
               }
-              establishedRenderings = extractEstablishedRenderings(completed, {
+              establishedRenderings = projectIncrementalEstablishedRenderings(host, {
                 direction: plan.direction,
+                segments: completed,
                 currentSource: coreText,
               });
             }
