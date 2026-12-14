@@ -45,10 +45,16 @@ import {
   verifyTargetedRepairIdentity,
 } from './targeted-review.js';
 import { emptyStructure, structurePlan } from './structure-layer.ts';
+import type { TmEntry } from './translation-memory.ts';
+import {
+  applyAutoPropagateToDraft,
+  remapManualTargetParagraphs,
+  type AutoPropagateSkippedSegment,
+} from './workbench-segment-filter.ts';
 import { scalarOffset } from './workbench-model.ts';
 import type {
   Decision, Draft, ParagraphCut, Region, SemanticDecisionCommand, SemanticDecisionResult,
-  SemanticState, Span, TermCandidateRef, TermFindingRef, TermOccurrenceAction,
+  SemanticState, Span, Splice, TermCandidateRef, TermFindingRef, TermOccurrenceAction,
 } from './workbench-model.ts';
 import { chars, slice, sliceEquals, type WorkbenchHost } from './workbench-store.ts';
 import { runFailure } from './workbench-transport.ts';
@@ -324,27 +330,31 @@ export async function applySemanticDecision(host: WorkbenchHost, command: Semant
   const nextDraft = nextTarget === null || remap === null
     ? undefined
     : { ...startDraft, target: nextTarget, alignments: remap.alignments };
+  const targetSplice = nextTarget === null
+    ? null
+    : {
+        start: scalarOffset(spliceStart),
+        oldEnd: scalarOffset(spliceEnd),
+        newEnd: scalarOffset(spliceStart + appliedLen),
+      };
+  const nextManuallyEdited = nextDraft !== undefined && targetSplice !== null
+    ? remapManualTargetParagraphs(startDraft.target, nextDraft.target, nowSnap.manuallyEditedSegments, {
+        splice: targetSplice,
+        markTouchedAsManual: true,
+      })
+    : nowSnap.manuallyEditedSegments;
   let allHandled = false;
   const serial = host.commit({
     draft: nextDraft,
     invalidated: remap?.invalidated,
-    ...(nextTarget === null
-      ? {}
-      : {
-          splices: {
-            target: {
-              start: scalarOffset(spliceStart),
-              oldEnd: scalarOffset(spliceEnd),
-              newEnd: scalarOffset(spliceStart + appliedLen),
-            },
-          },
-        }),
+    ...(targetSplice === null ? {} : { splices: { target: targetSplice } }),
     semantic: cur => (upsertDecision(cur, decision, placed.id) as SemanticState) ?? cur,
     extraPatch: (nextSemantic, committedSerial) => {
       allHandled = !nextSemantic.placed.some(p => !isHandled((issueStatus(nextSemantic, p) as { status: string }).status) && !p.stale);
       return {
         notice: allHandled ? 'sem:allHandled' : `sem:${command.kind}`,
         lastSemanticAction: committedSerial === null ? null : { placedId: placed.id, marker: committedSerial, kind: command.kind },
+        manuallyEditedSegments: nextManuallyEdited,
       };
     },
   });
@@ -413,17 +423,22 @@ export function applyTermOccurrenceAction(host: WorkbenchHost, action: TermOccur
       if (out.target === undefined) return false;
       const remap = remapForSplice(d.alignments, 'target', d.source, out.target, action.docTarget.start, action.docTarget.end,
         chars(replacement).length);
+      const targetSplice = {
+        start: action.docTarget.start,
+        oldEnd: action.docTarget.end,
+        newEnd: out.span.end,
+      };
+      const nextDraft = { ...d, target: out.target, alignments: remap.alignments };
+      const nextManuallyEdited = remapManualTargetParagraphs(d.target, nextDraft.target, host.getState().manuallyEditedSegments, {
+        splice: targetSplice,
+        markTouchedAsManual: true,
+      });
       host.commit({
-        draft: { ...d, target: out.target, alignments: remap.alignments },
+        draft: nextDraft,
         invalidated: remap.invalidated,
-        splices: {
-          target: {
-            start: action.docTarget.start,
-            oldEnd: action.docTarget.end,
-            newEnd: out.span.end,
-          },
-        },
+        splices: { target: targetSplice },
         notice: 'sem:longTargetReplaced',
+        extraPatch: () => ({ manuallyEditedSegments: nextManuallyEdited }),
       });
       return true;
     }
@@ -464,17 +479,22 @@ export function reviseSegmentText(host: WorkbenchHost, index: number, expectedBa
   }
   const remap = remapForSplice(d.alignments, 'target', d.source, out.target, item.range.target_start, item.range.target_end,
     chars(nextText).length);
+  const targetSplice = {
+    start: item.range.target_start,
+    oldEnd: item.range.target_end,
+    newEnd: scalarOffset(item.range.target_start + chars(nextText).length),
+  };
+  const nextDraft = { ...d, target: out.target, alignments: remap.alignments };
+  const nextManuallyEdited = remapManualTargetParagraphs(d.target, nextDraft.target, host.getState().manuallyEditedSegments, {
+    splice: targetSplice,
+    markTouchedAsManual: true,
+  });
   host.commit({
-    draft: { ...d, target: out.target, alignments: remap.alignments },
+    draft: nextDraft,
     invalidated: remap.invalidated,
-    splices: {
-      target: {
-        start: item.range.target_start,
-        oldEnd: item.range.target_end,
-        newEnd: scalarOffset(item.range.target_start + chars(nextText).length),
-      },
-    },
+    splices: { target: targetSplice },
     notice: 'sem:longSegmentRevised',
+    extraPatch: () => ({ manuallyEditedSegments: nextManuallyEdited }),
   });
   return { applied: true };
 }
@@ -507,52 +527,89 @@ export function selectLongSegment(host: WorkbenchHost, index: number | null): vo
 
 export function splitParagraphs(host: WorkbenchHost, cuts: ParagraphCut[]): boolean {
   if (cuts.length === 0) return false;
-  const d = host.getState().draft;
+  const state = host.getState();
+  const d = state.draft;
   let next: Draft = { ...d };
-  let firstSplice = null;
+  let firstSplice: Splice | null = null;
+  let targetSplice: Splice | null = null;
+  let targetCutCount = 0;
   for (const cut of cuts) {
     const updated = insertParagraphBreak(next[cut.side], cut.offset);
     if (!updated) return false;
     if (cuts.length === 1) firstSplice = updated.splice;
+    if (cut.side === 'target') {
+      targetCutCount += 1;
+      targetSplice = targetCutCount === 1 ? updated.splice : null;
+    }
     next = { ...next, [cut.side]: updated.text };
   }
+  const nextManuallyEdited = next.target !== d.target
+    ? remapManualTargetParagraphs(d.target, next.target, state.manuallyEditedSegments, {
+        splice: targetSplice,
+        markTouchedAsManual: true,
+      })
+    : state.manuallyEditedSegments;
   host.commit({
     draft: { ...next, alignments: d.alignments === null ? null : [] },
     ...(cuts.length === 1 && firstSplice ? { splices: { [cuts[0].side]: firstSplice } } : {}),
     notice: 'sem:split',
+    extraPatch: () => ({ manuallyEditedSegments: nextManuallyEdited }),
   });
   return true;
 }
 
 export function mergeParagraphsAt(host: WorkbenchHost, side: 'source' | 'target', gapStart: number, gapEnd: number): boolean {
-  const d = host.getState().draft;
+  const state = host.getState();
+  const d = state.draft;
   const merged = mergeParagraphs(d[side], gapStart, gapEnd);
   if (!merged) return false;
+  const nextTarget = side === 'target' ? merged.text : d.target;
+  const nextManuallyEdited = side === 'target'
+    ? remapManualTargetParagraphs(d.target, nextTarget, state.manuallyEditedSegments, {
+        splice: merged.splice,
+        markTouchedAsManual: true,
+      })
+    : state.manuallyEditedSegments;
   host.commit({
     draft: { ...d, [side]: merged.text, alignments: d.alignments === null ? null : [] },
     ...(merged.splice ? { splices: { [side]: merged.splice } } : {}),
     notice: 'sem:merged',
+    extraPatch: () => ({ manuallyEditedSegments: nextManuallyEdited }),
   });
   return true;
 }
 
 export function convertLinesToParagraphs(host: WorkbenchHost, scope?: { side: 'source' | 'target'; region?: Region }): boolean {
-  const d = host.getState().draft;
+  const state = host.getState();
+  const d = state.draft;
   if (!scope) {
     const s1 = linesToParagraphs(d.source);
     const t1 = linesToParagraphs(d.target);
     if (!s1 && !t1) return false;
+    const nextTarget = t1?.text ?? d.target;
+    const nextManuallyEdited = t1
+      ? remapManualTargetParagraphs(d.target, nextTarget, state.manuallyEditedSegments, {
+          markTouchedAsManual: true,
+        })
+      : state.manuallyEditedSegments;
     host.commit({
-      draft: { ...d, source: s1?.text ?? d.source, target: t1?.text ?? d.target, alignments: d.alignments === null ? null : [] },
+      draft: { ...d, source: s1?.text ?? d.source, target: nextTarget, alignments: d.alignments === null ? null : [] },
       notice: 'sem:lines',
+      extraPatch: () => ({ manuallyEditedSegments: nextManuallyEdited }),
     });
     return true;
   }
   const converted = linesToParagraphs(d[scope.side], scope.region ?? null);
   if (!converted) return false;
+  const nextManuallyEdited = scope.side === 'target'
+    ? remapManualTargetParagraphs(d.target, converted.text, state.manuallyEditedSegments, {
+        markTouchedAsManual: true,
+      })
+    : state.manuallyEditedSegments;
   host.commit({
     draft: { ...d, [scope.side]: converted.text, alignments: d.alignments === null ? null : [] },
     notice: 'sem:lines',
+    extraPatch: () => ({ manuallyEditedSegments: nextManuallyEdited }),
   });
   return true;
 }
@@ -602,11 +659,16 @@ export function propagateConsistencyFix(
     };
   }
 
+  const nextManuallyEdited = remapManualTargetParagraphs(state.draft.target, applied.draft.target, state.manuallyEditedSegments, {
+    splice: applied.singleSplice,
+    markTouchedAsManual: true,
+  });
   host.commit({
     draft: applied.draft,
     invalidated: applied.invalidated,
     ...(applied.singleSplice ? { splices: { target: applied.singleSplice } } : {}),
     notice: 'consistencyPropagated',
+    extraPatch: () => ({ manuallyEditedSegments: nextManuallyEdited }),
   });
 
   return {
@@ -614,5 +676,82 @@ export function propagateConsistencyFix(
     skipped: plan.skippedSegments.length,
     appliedSegments: applied.appliedSegments,
     skippedSegments: plan.skippedSegments,
+  };
+}
+
+export type AutoPropagateResult = {
+  applied: number;
+  skippedEdited: number;
+  skippedConfirmed: number;
+  skippedUnaligned: number;
+  appliedSegments: number[];
+  skippedSegments: AutoPropagateSkippedSegment[];
+  undoSerial: number | null;
+};
+
+/**
+ * Safely propagates a confirmed segment translation to identical-source segments in the current draft
+ * that have neither been manually edited nor already confirmed/locked, as a single atomic undo step
+ * (never coalesced with typing transactions).
+ */
+export function autoPropagateConfirmedSegment(
+  host: WorkbenchHost,
+  input: {
+    segmentIndex: number;
+    sourceText: string;
+    targetText: string;
+    tmEntries?: readonly TmEntry[];
+  },
+): AutoPropagateResult {
+  const state = host.getState();
+  const outcome = applyAutoPropagateToDraft({
+    draft: state.draft,
+    sourceSegmentIndex: input.segmentIndex,
+    sourceText: input.sourceText,
+    targetText: input.targetText,
+    tmEntries: input.tmEntries ?? host.currentTmEntries(),
+    manuallyEditedSegments: state.manuallyEditedSegments,
+    semantic: state.semantic,
+  });
+
+  if (outcome.applied === 0) {
+    return {
+      applied: 0,
+      skippedEdited: outcome.skippedEdited,
+      skippedConfirmed: outcome.skippedConfirmed,
+      skippedUnaligned: outcome.skippedUnaligned,
+      appliedSegments: [],
+      skippedSegments: outcome.skippedSegments,
+      undoSerial: null,
+    };
+  }
+
+  const serial = host.commit({
+    draft: outcome.draft,
+    invalidated: outcome.invalidated,
+    ...(outcome.singleSplice ? { splices: { target: outcome.singleSplice } } : {}),
+    notice: 'autoPropagated',
+    remember: true,
+    extraPatch: (_nextSemantic, committedSerial) => ({
+      manuallyEditedSegments: outcome.nextManuallyEditedSegments,
+      lastAutoPropagate: committedSerial === null ? null : {
+        undoSerial: committedSerial,
+        sourceSegmentIndex: input.segmentIndex,
+        applied: outcome.applied,
+        skippedEdited: outcome.skippedEdited,
+        skippedConfirmed: outcome.skippedConfirmed,
+        appliedSegments: outcome.appliedSegments,
+      },
+    }),
+  });
+
+  return {
+    applied: outcome.applied,
+    skippedEdited: outcome.skippedEdited,
+    skippedConfirmed: outcome.skippedConfirmed,
+    skippedUnaligned: outcome.skippedUnaligned,
+    appliedSegments: outcome.appliedSegments,
+    skippedSegments: outcome.skippedSegments,
+    undoSerial: serial,
   };
 }

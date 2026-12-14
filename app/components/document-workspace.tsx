@@ -28,6 +28,7 @@ import { resolveTmAutoReuseBasisFromRuntime, tmDisplayMatchBasis } from '../../l
 import { semanticSegmentViews } from '../../lib/semantic-state.js';
 import { semanticMsg } from '../../lib/semantic-messages';
 import { createWorkbenchController, isRunActive, snapshotMatchesDocument, workPresent } from '../../lib/workbench-controller';
+import { buildSegmentStatusRows, isSegmentRowSnapshotCurrent, type SegmentRowSnapshotStamp, type SegmentStatusRow } from '../../lib/workbench-segment-filter';
 import { scalarOffset, type Finding, type PairView, type PendingStructuredImport, type PendingWorkfile, type Resolution, type ScalarOffset, type Span } from '../../lib/workbench-model';
 import {
   INITIAL_CONCORDANCE_PERSISTED,
@@ -58,6 +59,8 @@ const EMPTY_LAYER2 = { listed: 0, pending: 0, high: 0, medium: 0, low: 0, covere
 const EMPTY_FINDINGS: Finding[] = [];
 const EMPTY_RECONCILED: ReturnType<typeof reconcileChoices> = [];
 const EMPTY_READY: Resolution[] = [];
+const EMPTY_PAIR_VIEWS: PairView[] = [];
+const EMPTY_SEGMENT_STATUS_ROWS: SegmentStatusRow[] = [];
 
 /**
  * The one document workspace. A single controller holds the draft, history, reports and semantic state; quick translation
@@ -262,7 +265,11 @@ export function DocumentWorkspace() {
     longDocument,
     activeSemanticId,
     segmentPromptReferences: snapshot.segmentPromptReferences,
-  }), [draft, snapshot.structure, semantic, basis, reviewFeatures, current, judged, latest, longDocument, activeSemanticId, snapshot.segmentPromptReferences]);
+    manuallyEditedSegments: snapshot.manuallyEditedSegments,
+    documentEpoch: snapshot.documentEpoch,
+    sourceRevision: snapshot.sourceRevision,
+    targetRevision: snapshot.targetRevision,
+  }), [draft, snapshot.structure, semantic, basis, reviewFeatures, current, judged, latest, longDocument, activeSemanticId, snapshot.segmentPromptReferences, snapshot.manuallyEditedSegments, snapshot.documentEpoch, snapshot.sourceRevision, snapshot.targetRevision]);
   const deferred = useDeferredValue(deferredInput);
   const layer1 = useMemo(
     () => (quick ? EMPTY_LAYER1 : structureViews(deferred.draft, deferred.structure)),
@@ -279,16 +286,53 @@ export function DocumentWorkspace() {
         })),
     [quick, deferred.draft, deferred.segmentPromptReferences, termbase.termbaseEntries, knownOfficialTerms],
   );
-  const layer2 = useMemo(() => {
-    if (quick || deferred.semantic.placed.length === 0) return EMPTY_LAYER2;
-    const views = (semanticSegmentViews(
+  const deferredPairViews = useMemo(() => {
+    if (quick) return EMPTY_PAIR_VIEWS;
+    if (
+      deferred.semantic.placed.length === 0
+      && deferred.semantic.results.length === 0
+      && deferred.semantic.long.records.length === 0
+      && !deferred.longDocument
+    ) {
+      return EMPTY_PAIR_VIEWS;
+    }
+    return (semanticSegmentViews(
       deferred.draft,
       { results: deferred.semantic.results, long: deferred.semantic.long },
       deferred.basis,
       deferred.reviewFeatures,
     ) as { items: PairView[] }).items;
-    return layerTwoCounts(layerTwoRows(deferred.semantic, views, layer1));
-  }, [quick, deferred.draft, deferred.semantic, deferred.basis, deferred.reviewFeatures, layer1]);
+  }, [quick, deferred.draft, deferred.semantic, deferred.basis, deferred.reviewFeatures, deferred.longDocument]);
+  const layer2 = useMemo(() => {
+    if (quick || deferred.semantic.placed.length === 0) return EMPTY_LAYER2;
+    return layerTwoCounts(layerTwoRows(deferred.semantic, deferredPairViews, layer1));
+  }, [quick, deferred.semantic, deferredPairViews, layer1]);
+  const segmentStatusRows = useMemo(
+    () => (quick
+      ? EMPTY_SEGMENT_STATUS_ROWS
+      : buildSegmentStatusRows({
+          draft: deferred.draft,
+          layer1,
+          consistencyScan,
+          latestReport: deferred.latest,
+          semantic: deferred.semantic,
+          pairViews: deferredPairViews,
+          tmEntries: tm.tmEntries,
+          manuallyEditedSegments: deferred.manuallyEditedSegments,
+        })),
+    [quick, deferred.draft, layer1, consistencyScan, deferred.latest, deferred.semantic, deferredPairViews, tm.tmEntries, deferred.manuallyEditedSegments],
+  );
+  const segmentRowStamp = useMemo<SegmentRowSnapshotStamp>(
+    () => ({
+      documentEpoch: deferred.documentEpoch,
+      sourceRevision: deferred.sourceRevision,
+      targetRevision: deferred.targetRevision,
+      direction: deferred.draft.direction,
+      alignments: deferred.draft.alignments,
+    }),
+    [deferred.documentEpoch, deferred.sourceRevision, deferred.targetRevision, deferred.draft.direction, deferred.draft.alignments],
+  );
+  const segmentRowsStale = !isSegmentRowSnapshotCurrent(snapshot, segmentRowStamp);
 
   const { saveView, guard, setPendingLeaveUrl, leaveDialog, stayLeaveButton, leaveAnyway } = useCanonicalAndLeaveGuard({
     holdsWork, draft, choices, reports, semantic, basis, importedCanonical, downloadedCanonical,
@@ -533,6 +577,9 @@ export function DocumentWorkspace() {
     getDocumentEpoch: tm.getDocumentEpoch,
     getTermPromoteContext: tm.getTermPromoteContext,
     onConfirmedTmBaseline: tm.recordConfirmedTmBaseline,
+    onConfirmedTmSegment: tm.handleConfirmedSegment,
+    autoPropagateOnConfirm: snapshot.autoPropagateOnConfirm,
+    onAutoPropagateOnConfirmChange: enabled => doc.setAutoPropagateOnConfirm(enabled),
     onPromoteTerm: termbase.promoteToTermbase,
   };
 
@@ -621,7 +668,11 @@ export function DocumentWorkspace() {
           readyCount={ready.length} structureOn={structureOn} semanticOn={semanticOn}
           layer1Summary={layer1Summary} consistencyScan={consistencyScan} layer2={layer2} termTotal={termTotal} ambiguousTotal={ambiguousTotal}
           styleOn={styleOn} onStyleChange={setStyleOn} onJumpTo={jumpTo} termTrack={termTrack}
-          onPromoteToTermbase={termbase.promoteToTermbase} onActiveSemanticChange={setActiveSemanticId} tools={sharedTools}
+          onPromoteToTermbase={termbase.promoteToTermbase} onActiveSemanticChange={setActiveSemanticId}
+          segmentStatusRows={segmentStatusRows} segmentRowStamp={segmentRowStamp} segmentRowsStale={segmentRowsStale}
+          tmBatchBusy={tm.tmBatchBusy}
+          onConfirmSegment={tm.confirmSegment} onBatchConfirmSegments={tm.batchConfirmSegments}
+          tools={sharedTools}
         />}
       </div>
       {quick && <WorkspaceQuickSide tools={sharedTools} />}

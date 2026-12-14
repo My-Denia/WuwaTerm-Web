@@ -13,6 +13,7 @@ import type { TmDirection, TmEntry } from '../../../lib/translation-memory';
 import type { UiLanguage } from '../../../lib/ui-language';
 import type { WorkbenchController, WorkbenchSnapshot } from '../../../lib/workbench-controller';
 import type { Span } from '../../../lib/workbench-model';
+import type { SegmentRowSnapshotStamp, SegmentStatusRow } from '../../../lib/workbench-segment-filter';
 import {
   ConcordancePanel,
   type ConcordancePersisted,
@@ -25,6 +26,7 @@ import { MyTerms, type MyTermsPersisted, type TermbaseDraftSeed, type TermbaseEx
 import { QuickTermLookup, type QuickTermLookupPersisted, type QuickTermLookupRequestManager } from '../quick-term-lookup';
 import { ConsistencyLqaLayer, StructureLayer, StyleLayer, TargetedReviewLayer } from '../review-layers';
 import { SemanticWorkbench } from '../semantic-workbench';
+import { SegmentFilterBar } from './segment-filter-bar';
 
 export type SharedToolsProps = {
   source: string;
@@ -78,6 +80,15 @@ export type SharedToolsProps = {
     promptReferences: readonly TmLexicalTermReference[];
   };
   onConfirmedTmBaseline: (direction: TmDirection, sourceText: string, targetText: string, expectedEpoch?: number) => void;
+  onConfirmedTmSegment: (info: {
+    segmentIndex: number;
+    sourceText: string;
+    targetText: string;
+    entries: readonly TmEntry[];
+    expectedEpoch: number;
+  }) => void;
+  autoPropagateOnConfirm: boolean;
+  onAutoPropagateOnConfirmChange: (enabled: boolean) => void;
   onPromoteTerm: (candidate: {
     source: string;
     target: string;
@@ -156,6 +167,9 @@ function MemoryPanel({ tools }: { tools: SharedToolsProps }) {
     getDocumentEpoch={tools.getDocumentEpoch}
     getTermPromoteContext={tools.getTermPromoteContext}
     onConfirmedBaseline={tools.onConfirmedTmBaseline}
+    onConfirmedSegment={tools.onConfirmedTmSegment}
+    autoPropagateOnConfirm={tools.autoPropagateOnConfirm}
+    onAutoPropagateOnConfirmChange={tools.onAutoPropagateOnConfirmChange}
     onPromoteTerm={tools.onPromoteTerm}
   />;
 }
@@ -209,6 +223,21 @@ type InspectorProps = {
   termTrack: (longTerms: ReactNode) => ReactNode;
   onPromoteToTermbase: (item: { source: string; target: string; direction?: TermbaseDirection }) => void;
   onActiveSemanticChange: (id: string | null) => void;
+  segmentStatusRows: readonly SegmentStatusRow[];
+  segmentRowStamp: SegmentRowSnapshotStamp;
+  segmentRowsStale: boolean;
+  tmBatchBusy: boolean;
+  onConfirmSegment: (
+    row: SegmentStatusRow,
+    stamp: SegmentRowSnapshotStamp,
+  ) => Promise<{ ok: true; status: 'added' | 'updated' } | { ok: false; error: string }>;
+  onBatchConfirmSegments: (
+    rows: readonly SegmentStatusRow[],
+    stamp: SegmentRowSnapshotStamp,
+  ) => Promise<{
+    confirmedCount: number;
+    stoppedError: 'list_full' | 'list_too_large' | 'storage_error' | 'stale_snapshot' | null;
+  }>;
   tools: SharedToolsProps;
 };
 
@@ -235,6 +264,12 @@ export function WorkspaceInspector({
   termTrack,
   onPromoteToTermbase,
   onActiveSemanticChange,
+  segmentStatusRows,
+  segmentRowStamp,
+  segmentRowsStale,
+  tmBatchBusy,
+  onConfirmSegment,
+  onBatchConfirmSegments,
   tools,
 }: InspectorProps) {
   const m = msg(lang);
@@ -292,6 +327,24 @@ export function WorkspaceInspector({
       className="inspector-panel"
       hidden={inspectorTab !== 'review'}
     >
+      {segmentStatusRows.length > 1 && (
+        <SegmentFilterBar
+          lang={lang}
+          rows={segmentStatusRows}
+          snapshotStamp={segmentRowStamp}
+          stale={segmentRowsStale}
+          activeSegmentIndex={tools.activeTmSegment.index}
+          resetSignal={snapshot.resetSignal}
+          autoPropagateOnConfirm={tools.autoPropagateOnConfirm}
+          onAutoPropagateOnConfirmChange={tools.onAutoPropagateOnConfirmChange}
+          tmBusy={tmBatchBusy}
+          tmStorageUnavailable={tools.selfHosted && tools.tmStorageState !== 'ready'}
+          onJumpTo={onJumpTo}
+          onSelectSegment={tools.onSelectTmSegment}
+          onConfirmSegment={onConfirmSegment}
+          onBatchConfirm={onBatchConfirmSegments}
+        />
+      )}
       {choices.length > 0 && <div className="choice-records"><h3>{fill(m.review.choiceHeader, { ready: readyCount, pending: choices.length - readyCount })}</h3>
         {choices.map((choice, i) => {
           const canConfirm = reconciled[i].status === 'pending' && reconciled[i].code !== 'duplicate_position' && doc.canConfirmChoice(i);

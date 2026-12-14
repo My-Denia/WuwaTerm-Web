@@ -23,6 +23,7 @@ import { reconfigureCsvColumns } from './structured-formats.ts';
 import { spliceOccurrence } from './target-revision.js';
 import { inferDirection } from './termbase.ts';
 import { applySegmentSuggestionResult, segmentParagraphs, type TmApplySegmentResult } from './tm-segment.ts';
+import { remapManualTargetParagraphs } from './workbench-segment-filter.ts';
 import { buildUserMemoryContext } from './workbench-tm-translate.ts';
 import { scalarOffset } from './workbench-model.ts';
 import type {
@@ -62,6 +63,11 @@ export function editDraft(host: WorkbenchHost, next: Draft, message: NoticeState
   host.rt.docAbort = null;
   host.rt.docGeneration += 1;
   const nextSemantic = mapSemanticEdit(state.semantic, before, next) as SemanticState;
+  const nextManuallyEdited = next.target !== before.target
+    ? remapManualTargetParagraphs(before.target, next.target, state.manuallyEditedSegments, {
+        markTouchedAsManual: true,
+      })
+    : state.manuallyEditedSegments;
   host.setState({
     history,
     phase: 'idle',
@@ -71,6 +77,7 @@ export function editDraft(host: WorkbenchHost, next: Draft, message: NoticeState
     inFlight: false,
     draft: next,
     semantic: nextSemantic,
+    manuallyEditedSegments: nextManuallyEdited,
     alignmentInvalidations: [],
     notice: message,
     tmReceipt: null,
@@ -148,6 +155,12 @@ export function editText(
   host.rt.composition = composing
     ? (open ? { ...open, mapped: nextSemantic } : { side, base: before, invalidations: baseInvalidations, semantic: state.semantic, mapped: nextSemantic })
     : null;
+  const nextManuallyEdited = side === 'target'
+    ? remapManualTargetParagraphs(before.target, next.target, state.manuallyEditedSegments, {
+        splice,
+        markTouchedAsManual: true,
+      })
+    : state.manuallyEditedSegments;
   host.setState({
     history,
     phase: 'idle',
@@ -157,6 +170,7 @@ export function editText(
     inFlight: false,
     draft: next,
     semantic: nextSemantic,
+    manuallyEditedSegments: nextManuallyEdited,
     alignmentInvalidations: appendInvalidations(baseInvalidations, remap.invalidated),
     sourceDirtyForTranslation,
     notice: message,
@@ -229,6 +243,10 @@ export function applyMemorySuggestion(host: WorkbenchHost, activeIndex: number, 
     targetText: suggestionText,
     promptReferences: null,
   });
+  const nextManuallyEdited = remapManualTargetParagraphs(draft.target, nextDraft.target, state.manuallyEditedSegments, {
+    splice: outcome.splice,
+    markTouchedAsManual: true,
+  });
   host.commit({
     draft: nextDraft,
     ...(outcome.splice ? { splices: { target: outcome.splice } } : {}),
@@ -236,7 +254,7 @@ export function applyMemorySuggestion(host: WorkbenchHost, activeIndex: number, 
     notice: message,
     remember: true,
     extraPatch: () => {
-      if (!recordPromptRef) return { tmReceipt: null };
+      if (!recordPromptRef) return { tmReceipt: null, manuallyEditedSegments: nextManuallyEdited };
       const segRecord: PromptReferenceRecord = {
         scope: 'segment',
         segmentIndex: activeIndex,
@@ -251,6 +269,7 @@ export function applyMemorySuggestion(host: WorkbenchHost, activeIndex: number, 
       };
       const patch: Partial<WorkbenchSnapshot> = {
         tmReceipt: null,
+        manuallyEditedSegments: nextManuallyEdited,
         segmentPromptReferences: {
           ...host.getState().segmentPromptReferences,
           [activeIndex]: segRecord,
@@ -384,13 +403,18 @@ function commitTargetSplice(host: WorkbenchHost, nextTarget: string, spliceStart
   host.rt.docAbort?.abort();
   host.rt.docAbort = null;
   host.rt.docGeneration += 1;
+  const targetSplice = {
+    start: scalarOffset(spliceStart),
+    oldEnd: scalarOffset(spliceEnd),
+    newEnd: scalarOffset(spliceStart + replacementLength),
+  };
   const nextSemantic = mapSemanticEdit(state.semantic, draft, next, {
-    target: {
-      start: scalarOffset(spliceStart),
-      oldEnd: scalarOffset(spliceEnd),
-      newEnd: scalarOffset(spliceStart + replacementLength),
-    },
+    target: targetSplice,
   }) as SemanticState;
+  const nextManuallyEdited = remapManualTargetParagraphs(draft.target, next.target, state.manuallyEditedSegments, {
+    splice: targetSplice,
+    markTouchedAsManual: true,
+  });
   host.setState({
     history,
     phase: 'idle',
@@ -400,6 +424,7 @@ function commitTargetSplice(host: WorkbenchHost, nextTarget: string, spliceStart
     inFlight: false,
     draft: next,
     semantic: nextSemantic,
+    manuallyEditedSegments: nextManuallyEdited,
     alignmentInvalidations: appendInvalidations(state.alignmentInvalidations, remap.invalidated),
     sourceDirtyForTranslation: false,
     notice: message,
@@ -475,11 +500,13 @@ export function undoStep(host: WorkbenchHost): void {
   const nextHistory = state.history.slice(0, -1);
   const notice = last.reports ? 'undoWithReports' : 'undoLocal';
   const clearLastSemantic = state.lastSemanticAction?.marker === last.serial;
+  const clearLastAutoPropagate = state.lastAutoPropagate?.undoSerial === last.serial;
   const cp = state.documentCheckpoint;
   const clearCheckpoint = !!(last.replacedDocument && cp && cp.entry.serial !== undefined && cp.entry.serial === last.serial);
-  const { draft, choices, imported, reports, semantic, alignmentInvalidations, structuredFormat } = state;
+  const { draft, choices, imported, reports, semantic, alignmentInvalidations, structuredFormat, manuallyEditedSegments } = state;
   const redoEntry: UndoEntry = {
     draft, choices, imported, semantic, serial: last.serial, invalidations: alignmentInvalidations,
+    manuallyEditedSegments: [...manuallyEditedSegments],
     ...(last.replacedDocument ? { reports, replacedDocument: true, structuredFormat } : {}),
     ...(clearCheckpoint && cp ? { checkpoint: cp } : {}),
   };
@@ -490,11 +517,13 @@ export function undoStep(host: WorkbenchHost): void {
     imported: last.imported,
     history: nextHistory,
     alignmentInvalidations: invalidationsOf(last),
+    manuallyEditedSegments: last.manuallyEditedSegments ? [...last.manuallyEditedSegments] : [],
     sourceDirtyForTranslation: false,
     ...(clearCheckpoint ? { documentCheckpoint: null } : {}),
     ...(last.reports ? { reports: last.reports } : {}),
     ...(last.replacedDocument ? { structuredFormat: last.structuredFormat ?? null } : {}),
     ...(clearLastSemantic ? { lastSemanticAction: null } : {}),
+    ...(clearLastAutoPropagate ? { lastAutoPropagate: null } : {}),
     notice,
   };
   applyStep(host, basePatch, last);
@@ -506,9 +535,10 @@ export function redoStep(host: WorkbenchHost): boolean {
   const step = host.rt.future.at(-1);
   if (!step) return false;
   host.rt.future = host.rt.future.slice(0, -1);
-  const { draft, choices, imported, reports, semantic, history, alignmentInvalidations, structuredFormat } = host.getState();
+  const { draft, choices, imported, reports, semantic, history, alignmentInvalidations, structuredFormat, manuallyEditedSegments } = host.getState();
   const back: UndoEntry = {
     draft, choices, imported, semantic, serial: step.serial, invalidations: alignmentInvalidations,
+    manuallyEditedSegments: [...manuallyEditedSegments],
     ...(step.replacedDocument ? { reports, replacedDocument: true, structuredFormat } : {}),
   };
   applyStep(host, {
@@ -517,6 +547,7 @@ export function redoStep(host: WorkbenchHost): boolean {
     imported: step.imported,
     history: [...history.slice(-(MAX_UNDO - 1)), back],
     alignmentInvalidations: invalidationsOf(step),
+    manuallyEditedSegments: step.manuallyEditedSegments ? [...step.manuallyEditedSegments] : [],
     sourceDirtyForTranslation: false,
     ...(step.reports ? { reports: step.reports } : {}),
     ...(step.replacedDocument ? { structuredFormat: step.structuredFormat ?? null } : {}),
@@ -538,6 +569,7 @@ export function restoreDocumentCheckpoint(host: WorkbenchHost): boolean {
     ...(restored.reports ? { reports: restored.reports } : {}),
     structuredFormat: restored.structuredFormat ?? null,
     alignmentInvalidations: invalidationsOf(restored),
+    manuallyEditedSegments: restored.manuallyEditedSegments ? [...restored.manuallyEditedSegments] : [],
     history,
     documentCheckpoint: null,
     importedCanonical: null,
@@ -871,6 +903,7 @@ export async function translateInReviewDocument(host: WorkbenchHost, options: { 
       history,
       draft: translatedDraft,
       semantic: nextSemantic,
+      manuallyEditedSegments: [],
       translating: false,
       inFlight: false,
       sourceDirtyForTranslation: false,

@@ -140,8 +140,12 @@ export function WorkspaceEditorPane({
   const {
     draft, choices, reports, history, documentCheckpoint,
     phase, translating, sourceDirtyForTranslation, notice, error,
-    autoDirection, lastTranslation, redoCount, structuredFormat,
+    autoDirection, lastTranslation, redoCount, structuredFormat, lastAutoPropagate,
   } = snapshot;
+  const canUndoAutoPropagate = lastAutoPropagate !== null && doc.canUndoLast(lastAutoPropagate.undoSerial);
+  const autoPropagateSkipped = lastAutoPropagate
+    ? lastAutoPropagate.skippedEdited + lastAutoPropagate.skippedConfirmed
+    : 0;
   const structuredPillText = structuredFormat
     ? fill(
       structuredFormat.kind === 'srt'
@@ -493,6 +497,44 @@ export function WorkspaceEditorPane({
       )}
     </>}
     {termbaseFeedback && <p className={termbaseFeedback.kind === 'error' ? 'termbase-promote-status termbase-promote-error' : 'termbase-promote-status'} role={termbaseFeedback.kind === 'error' ? 'alert' : 'status'}>{termbaseFeedback.text}</p>}
+    {lastAutoPropagate && (
+      <div
+        className="auto-propagate-banner"
+        role="status"
+        aria-live="polite"
+        data-testid="auto-propagate-banner"
+        data-applied={lastAutoPropagate.applied}
+      >
+        <span className="auto-propagate-text">
+          {autoPropagateSkipped > 0
+            ? fill(m.segmentFilter.propagatedBannerSkipped, {
+                n: lastAutoPropagate.applied,
+                skipped: autoPropagateSkipped,
+              })
+            : fill(m.segmentFilter.propagatedBanner, { n: lastAutoPropagate.applied })}
+        </span>
+        <div className="auto-propagate-actions">
+          {canUndoAutoPropagate && (
+            <button
+              type="button"
+              className="secondary-button auto-propagate-undo-btn"
+              data-testid="auto-propagate-undo-btn"
+              onClick={() => doc.undo()}
+            >
+              {m.segmentFilter.propagatedUndo}
+            </button>
+          )}
+          <button
+            type="button"
+            className="text-button auto-propagate-dismiss-btn"
+            aria-label={m.segmentFilter.propagatedDismiss}
+            onClick={() => doc.dismissAutoPropagateFeedback()}
+          >
+            {m.segmentFilter.propagatedDismiss}
+          </button>
+        </div>
+      </div>
+    )}
     {notice && <p className="notice-state" role="status">{noticeText}</p>}
     {!quick && alignments !== null && alignments.length === 0 && <div className="alignment-recovery" role="region" aria-label={m.review.alignmentRecoveryAria}>
       <p>{m.review.alignmentEmptyPrompt}</p>
