@@ -91,8 +91,11 @@ export function useTermbaseWorkspace(options: {
         direction: outcome.direction,
         kind: outcome.kind,
         note: candidate.note ?? '',
+        feedback: {
+          kind: 'notice',
+          text: outcome.source || outcome.target ? m.termbase.notices.prefilled : m.termbase.notices.selectHint,
+        },
       });
-      emitTermbaseFeedback('notice', outcome.source || outcome.target ? m.termbase.notices.prefilled : m.termbase.notices.selectHint);
       return outcome;
     }
     const fieldName = outcome.field === 'target' ? m.termbase.fieldTarget
@@ -125,11 +128,23 @@ export function useTermbaseWorkspace(options: {
     if (!trimmed) return;
     const m = msg(lang);
     const targetDirection: TermbaseDirection = item.sourceLang === 'zh' ? 'en' : 'zh';
+    const scalarCount = Array.from(trimmed).length;
+    const feedback = scalarCount > TERMBASE_LIMITS.source.max
+      ? {
+          kind: 'error' as const,
+          text: fill(m.termbase.errors.prefillSourceTooLong, {
+            field: m.termbase.fieldSource,
+            current: scalarCount,
+            max: TERMBASE_LIMITS.source.max,
+          }),
+        }
+      : { kind: 'notice' as const, text: m.termbase.notices.prefilled };
     termbaseSeq.current += 1;
     const seedKey = termbaseSeq.current;
     setTermbaseOpen(true);
     if (!quick) onOpenTermsInspector();
     // Never silently truncate a >120-scalar query; preserve the full text and tell the user to shorten it manually.
+    // Attach feedback to the seed so MyTerms only displays it after the seed is applied (protecting unsaved drafts).
     setTermbaseDraftSeed({
       key: seedKey,
       source: trimmed,
@@ -137,18 +152,9 @@ export function useTermbaseWorkspace(options: {
       direction: targetDirection,
       kind: 'community_term',
       note: '',
+      feedback,
     });
-    const scalarCount = Array.from(trimmed).length;
-    if (scalarCount > TERMBASE_LIMITS.source.max) {
-      emitTermbaseFeedback('error', fill(m.termbase.errors.prefillSourceTooLong, {
-        field: m.termbase.fieldSource,
-        current: scalarCount,
-        max: TERMBASE_LIMITS.source.max,
-      }));
-    } else {
-      emitTermbaseFeedback('notice', m.termbase.notices.prefilled);
-    }
-  }, [lang, quick, onOpenTermsInspector, emitTermbaseFeedback]);
+  }, [lang, quick, onOpenTermsInspector]);
 
   return {
     termbaseEntries,

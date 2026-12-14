@@ -240,26 +240,26 @@ test('non-exact candidates and 0-match misses show conclusion first and support 
   const traffic = await openWithCapabilities(page, {
     capabilities: ['localized-terms-v1', 'localized-terms-candidates-v1'],
     localizedReply: (route, { q, sourceLang }) => {
-      if (q === '音' && !replyExactOnRetry) {
+      if (q === '共鳴' && !replyExactOnRetry) {
         return route.fulfill({
           json: {
             query: q,
             source_lang: sourceLang,
             matches: [
-              { zh: '声骸', en: 'Echo', ja: '音骸', ko: '에코', category: 'item', match_kind: 'prefix' },
-              { zh: '异相声骸', en: 'Phantom Echo', ja: '異相音骸', ko: '이상 에코', category: 'item', match_kind: 'contains' },
+              { zh: '共鸣解放', en: 'Resonance Liberation', ja: '共鳴解放', ko: '공명 해방', category: 'skill', match_kind: 'prefix' },
+              { zh: '声骸共鸣', en: 'Echo Resonance', ja: '音骸共鳴', ko: '에코 공명', category: 'core_term', match_kind: 'contains' },
             ],
             request_id: 'req-cand-only',
           },
         });
       }
-      if (q === '音' && replyExactOnRetry) {
+      if (q === '共鳴' && replyExactOnRetry) {
         return route.fulfill({
           json: {
             query: q,
             source_lang: sourceLang,
             matches: [
-              { zh: '音', en: 'Sound', ja: '音', ko: '음', category: 'item', match_kind: 'exact' },
+              { zh: '共鸣', en: 'Resonance', ja: '共鳴', ko: '공명', category: 'core_term', match_kind: 'exact' },
             ],
             request_id: 'req-cand-retry-hit',
           },
@@ -276,9 +276,14 @@ test('non-exact candidates and 0-match misses show conclusion first and support 
     },
   });
 
+  // Seed a fresh bilingual result first so we can verify retrying from pending review clears stale bilingual results.
+  await page.locator('#term-query').fill('今汐');
+  await page.locator('.term-lookup').getByRole('button', { name: '查术语', exact: true }).click();
+  await expect(page.locator('.terms-results .term-result').first()).toContainText('Jinhsi');
+
   await page.getByTestId('term-mode-localized').click();
   await page.getByTestId('term-lang-ja').click();
-  await page.locator('#term-query').fill('音');
+  await page.locator('#term-query').fill('共鳴');
   await page.locator('.term-lookup').getByRole('button', { name: '查术语', exact: true }).click();
 
   // Candidates-only outcome: conclusion first, no automatic collection.
@@ -295,17 +300,23 @@ test('non-exact candidates and 0-match misses show conclusion first and support 
   await expect(page.getByTestId('localized-review-item')).toHaveCount(1);
   expect(await page.evaluate(() => window.localStorage.length)).toBe(0);
 
-  // Copy, re-query, and remove from pending review list.
+  // Copy, re-query, and verify switching back to bilingual mode does not show stale "今汐" results under "共鳴".
   const reviewItem = page.getByTestId('localized-review-item').first();
   await reviewItem.getByTestId('localized-review-copy').click();
-  await expect.poll(() => page.evaluate(() => window.__copiedTexts)).toEqual(['音']);
+  await expect.poll(() => page.evaluate(() => window.__copiedTexts)).toEqual(['共鳴']);
 
   replyExactOnRetry = true;
   await reviewItem.getByTestId('localized-review-retry').click();
   await expect(page.getByTestId('localized-conclusion')).toHaveAttribute('data-outcome', 'exact');
   expect(traffic.localized.length).toBe(2);
 
-  await reviewItem.getByTestId('localized-review-remove').click();
+  await page.getByTestId('term-mode-bilingual').click();
+  await expect(page.locator('#term-query')).toHaveValue('共鳴');
+  await expect(page.locator('.terms-results .term-result')).toHaveCount(0);
+  await expect(page.locator('.term-lookup .lookup-empty')).toBeVisible();
+
+  await page.getByTestId('term-mode-localized').click();
+  await page.getByTestId('localized-review-item').first().getByTestId('localized-review-remove').click();
   await expect(page.getByTestId('localized-review-queue')).toHaveCount(0);
 });
 
@@ -357,20 +368,39 @@ test('zh/en misses prefill My terms with right direction and refuse silent trunc
   await page.locator('.my-terms-form').getByRole('button', { name: '添加条目', exact: true }).click();
   await expect(page.getByTestId('my-terms-counts')).toContainText('1 条');
 
-  // 4. English miss maps to direction 'zh'.
+  // 4. English miss maps to direction 'zh', and unsaved target/note are protected when another prefill is requested.
   await page.getByTestId('term-lang-en').click();
   await page.locator('#term-query').fill('Custom Lore Term');
   await page.locator('.term-lookup').getByRole('button', { name: '查术语', exact: true }).click();
   await page.getByTestId('localized-add-my-term').click();
   await expect(page.locator('#my-terms-source')).toHaveValue('Custom Lore Term');
   await expect(page.locator('#my-terms-direction')).toHaveValue('zh');
+  await page.locator('#my-terms-target').fill('自定设定词');
+  await page.locator('#my-terms-note').fill('保留中的备注');
 
-  // 5. >120-character zh query is prefilled in full without silent truncation, shows alert, and blocks save until shortened.
+  // 5. >120-character zh query asks before overwriting unsaved draft; keeping preserves draft, replacing prefills in full without truncation.
   const longQuery = '长'.repeat(130);
   await page.getByTestId('term-lang-zh').click();
   await page.locator('#term-query').fill(longQuery);
   await page.locator('.term-lookup').getByRole('button', { name: '查术语', exact: true }).click();
   await page.getByTestId('localized-add-my-term').click();
+  await expect(page.getByTestId('my-terms-seed-confirm')).toBeVisible();
+  await expect(page.locator('#my-terms-source')).toHaveValue('Custom Lore Term');
+  await expect(page.locator('#my-terms-target')).toHaveValue('自定设定词');
+  await expect(page.locator('#my-terms-note')).toHaveValue('保留中的备注');
+
+  // Keeping current draft dismisses confirmation and preserves every field.
+  await page.getByTestId('my-terms-seed-keep').click();
+  await expect(page.getByTestId('my-terms-seed-confirm')).toHaveCount(0);
+  await expect(page.locator('#my-terms-source')).toHaveValue('Custom Lore Term');
+  await expect(page.locator('#my-terms-target')).toHaveValue('自定设定词');
+  await expect(page.locator('#my-terms-note')).toHaveValue('保留中的备注');
+
+  // Requesting again and confirming replacement applies the full 130-char query and surfaces the >120-char alert.
+  await page.getByTestId('localized-add-my-term').click();
+  await expect(page.getByTestId('my-terms-seed-confirm')).toBeVisible();
+  await page.getByTestId('my-terms-seed-replace').click();
+  await expect(page.getByTestId('my-terms-seed-confirm')).toHaveCount(0);
   await expect(page.locator('#my-terms-source')).toHaveValue(longQuery);
   await expect(page.locator('.my-terms .my-terms-error')).toContainText('130');
   await expect(page.locator('.my-terms .my-terms-error')).toContainText('120');
@@ -384,44 +414,82 @@ test('zh/en misses prefill My terms with right direction and refuse silent trunc
   await page.locator('#my-terms-source').fill('精简后的长词');
   await page.locator('.my-terms-form').getByRole('button', { name: '添加条目', exact: true }).click();
   await expect(page.getByTestId('my-terms-counts')).toContainText('2 条');
+
+  // 6. Active editing of an existing entry is also protected against silent overwrite.
+  await page.locator('.my-terms-list li').first().getByRole('button', { name: /编辑/ }).click();
+  await expect(page.locator('#my-terms-form-title')).toContainText('编辑条目');
+  await page.locator('#my-terms-note').fill('正在修订的备注');
+  await page.getByTestId('term-lang-zh').click();
+  await page.locator('#term-query').fill('待保护编辑词');
+  await page.locator('.term-lookup').getByRole('button', { name: '查术语', exact: true }).click();
+  await page.getByTestId('localized-add-my-term').click();
+  await expect(page.getByTestId('my-terms-seed-confirm')).toContainText('正在编辑条目');
+  await page.getByTestId('my-terms-seed-keep').click();
+  await expect(page.locator('#my-terms-form-title')).toContainText('编辑条目');
+  await expect(page.locator('#my-terms-note')).toHaveValue('正在修订的备注');
 });
 
 test('stale out-of-order miss response never overwrites a newer exact result', async ({ page }) => {
-  let releaseFirst;
-  const firstPending = new Promise(resolve => { releaseFirst = resolve; });
+  // Wrap fetch for the slow first request so we can deliver a real late 200 miss Response after request #2 settles
+  // and wait for an explicit completion signal (no arbitrary timeout sleeps, no swallowed route errors).
+  await page.addInitScript(() => {
+    const origFetch = window.fetch.bind(window);
+    let resolveStart;
+    let releaseSlow;
+    let resolveJsonRead;
+    window.__slowStarted = new Promise(resolve => { resolveStart = resolve; });
+    window.__slowJsonConsumed = new Promise(resolve => { resolveJsonRead = resolve; });
+    window.__slowReleased = false;
+    window.__releaseSlowResponse = () => {
+      window.__slowReleased = true;
+      releaseSlow();
+    };
+    window.fetch = (input, init) => {
+      const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const parsed = new URL(rawUrl, window.location.origin);
+      if (parsed.pathname === '/api/terms/localized' && parsed.searchParams.get('q') === '慢请求词') {
+        resolveStart();
+        return new Promise((resolve) => {
+          releaseSlow = () => {
+            const body = { query: '慢请求词', source_lang: 'zh', matches: [], request_id: 'req-slow-miss' };
+            const response = new Response(JSON.stringify(body), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+            const origJson = response.json.bind(response);
+            response.json = async () => {
+              const parsedBody = await origJson();
+              resolveJsonRead(true);
+              return parsedBody;
+            };
+            resolve(response);
+          };
+        });
+      }
+      return origFetch(input, init);
+    };
+  });
 
   await openWithCapabilities(page, {
     capabilities: ['localized-terms-v1', 'localized-terms-candidates-v1'],
-    localizedReply: async (route, { q, sourceLang }) => {
-      if (q === '慢请求词') {
-        await firstPending;
-        try {
-          await route.fulfill({
-            json: { query: q, source_lang: sourceLang, matches: [], request_id: 'req-slow-miss' },
-          });
-        } catch {
-          // Request was aborted by the client; ignore Playwright fulfill error on cancelled route.
-        }
-        return;
-      }
-      return route.fulfill({
-        json: {
-          query: q,
-          source_lang: sourceLang,
-          matches: [{ zh: '今汐', en: 'Jinhsi', ja: '今汐', ko: '금희', category: 'resonator', match_kind: 'exact' }],
-          request_id: 'req-fast-exact',
-        },
-      });
-    },
+    localizedReply: (route, { q, sourceLang }) => route.fulfill({
+      json: {
+        query: q,
+        source_lang: sourceLang,
+        matches: [{ zh: '今汐', en: 'Jinhsi', ja: '今汐', ko: '금희', category: 'resonator', match_kind: 'exact' }],
+        request_id: 'req-fast-exact',
+      },
+    }),
   });
 
   await page.getByTestId('term-mode-localized').click();
   await page.getByTestId('term-lang-zh').click();
   await page.locator('#term-query').fill('慢请求词');
   await page.locator('.term-lookup').getByRole('button', { name: '查术语', exact: true }).click();
+  await page.evaluate(() => window.__slowStarted);
   await expect(page.locator('.term-lookup [role="status"]')).toContainText('正在查询');
 
-  // Switch language to cancel the slow in-flight request, then switch back and submit a fast exact query.
+  // Supersede the slow in-flight request with a fast exact query.
   await page.getByTestId('term-lang-en').click();
   await page.getByTestId('term-lang-zh').click();
   await page.locator('#term-query').fill('今汐');
@@ -429,10 +497,16 @@ test('stale out-of-order miss response never overwrites a newer exact result', a
   await expect(page.getByTestId('localized-conclusion')).toHaveAttribute('data-outcome', 'exact');
   await expect(page.getByTestId('localized-term-result').first().locator('[data-lang="zh"] dd')).toHaveText('今汐');
 
-  // Now let the first slow miss resolve: it must not pollute or overwrite the exact result.
-  releaseFirst();
-  await page.waitForTimeout(150);
+  // Release the late 200 miss response and wait for its .json() + post-settlement paint frame.
+  const consumed = await page.evaluate(async () => {
+    window.__releaseSlowResponse();
+    const ok = await window.__slowJsonConsumed;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    return ok;
+  });
+  expect(consumed).toBe(true);
   await expect(page.getByTestId('localized-conclusion')).toHaveAttribute('data-outcome', 'exact');
+  await expect(page.getByTestId('localized-term-result').first().locator('[data-lang="zh"] dd')).toHaveText('今汐');
   await expect(page.getByTestId('localized-review-later')).toHaveCount(0);
 });
 

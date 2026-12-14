@@ -11,7 +11,7 @@ import { downloadFile } from '../../lib/download-file';
 import { fill, msg } from '../../lib/messages';
 import {
   MAX_TERMBASE_BYTES, MAX_TERMBASE_ENTRIES, MATCH_TEXT_LIMIT, TERMBASE_DIRECTION_VALUES, TERMBASE_FORMAT, TERMBASE_KIND_VALUES,
-  TermbaseError, matchTermbase, nextEntryId, parseTermbaseBytes, serializeTermbase, termbaseNow, validateTermbase,
+  TermbaseError, matchTermbase, nextEntryId, parseTermbaseBytes, serializeTermbase, shouldConfirmTermbaseDraftSeed, termbaseNow, validateTermbase,
 } from '../../lib/termbase';
 import type { Termbase, TermbaseDirection, TermbaseEntry, TermbaseKind } from '../../lib/termbase';
 import {
@@ -34,6 +34,8 @@ export type MyTermsPersisted = {
   editing: string | null;
   feedback: Feedback;
   pending: Termbase | null;
+  pendingSeed: TermbaseDraftSeed | null;
+  appliedSeed: { key: number; source: string; target: string } | null;
   seenSeed: number | null;
   seenFeedback: number | null;
 };
@@ -43,6 +45,8 @@ export const INITIAL_MY_TERMS_PERSISTED: MyTermsPersisted = {
   editing: null,
   feedback: null,
   pending: null,
+  pendingSeed: null,
+  appliedSeed: null,
   seenSeed: null,
   seenFeedback: null,
 };
@@ -54,6 +58,7 @@ export type TermbaseDraftSeed = {
   direction: TermbaseDirection;
   kind: TermbaseKind;
   note?: string;
+  feedback?: { kind: 'notice' | 'error'; text: string };
 };
 
 export type TermbaseExternalFeedback = {
@@ -101,15 +106,17 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
   const [localState, setLocalState] = useState<MyTermsPersisted>(INITIAL_MY_TERMS_PERSISTED);
   const state = persisted ?? localState;
   const setState = onPersistedChange ?? setLocalState;
-  const { draft, editing, feedback, pending, seenSeed, seenFeedback } = state;
+  const { draft, editing, feedback, pending, pendingSeed, appliedSeed, seenSeed, seenFeedback } = state;
   const setDraft = (next: Draft | ((prev: Draft) => Draft)) =>
     setState(prev => ({ ...prev, draft: typeof next === 'function' ? next(prev.draft) : next }));
-  const setEditing = (next: string | null) => setState(prev => ({ ...prev, editing: next }));
   const setFeedback = (next: Feedback) => setState(prev => ({ ...prev, feedback: next }));
   const setPending = (next: Termbase | null) => setState(prev => ({ ...prev, pending: next }));
   const fileBox = useRef<HTMLInputElement>(null);
   const sourceInput = useRef<HTMLInputElement>(null);
   const targetInput = useRef<HTMLInputElement>(null);
+  const keepSeedButton = useRef<HTMLButtonElement>(null);
+  const lastFocusedAppliedSeedRef = useRef<number | null>(null);
+  const lastFocusedPendingSeedRef = useRef<number | null>(null);
   const importAttemptRef = useRef(0);
   const entriesRef = useRef<TermbaseEntry[]>(entries);
   const mountedRef = useRef(true);
@@ -125,19 +132,32 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
 
   useEffect(() => {
     if (!draftSeed || draftSeed.key === seenSeed) return;
-    setState(prev => (prev.seenSeed === draftSeed.key ? prev : {
-      ...prev,
-      seenSeed: draftSeed.key,
-      editing: null,
-      draft: {
-        source: draftSeed.source,
-        target: draftSeed.target,
-        direction: draftSeed.direction,
-        kind: draftSeed.kind,
-        note: draftSeed.note ?? '',
-      },
-    }));
-  }, [draftSeed, seenSeed, setState]);
+    setState(prev => {
+      if (prev.seenSeed === draftSeed.key) return prev;
+      if (shouldConfirmTermbaseDraftSeed(prev.draft, prev.editing, draftSeed, direction)) {
+        return {
+          ...prev,
+          seenSeed: draftSeed.key,
+          pendingSeed: draftSeed,
+        };
+      }
+      return {
+        ...prev,
+        seenSeed: draftSeed.key,
+        editing: null,
+        pendingSeed: null,
+        appliedSeed: { key: draftSeed.key, source: draftSeed.source, target: draftSeed.target },
+        draft: {
+          source: draftSeed.source,
+          target: draftSeed.target,
+          direction: draftSeed.direction,
+          kind: draftSeed.kind,
+          note: draftSeed.note ?? '',
+        },
+        ...(draftSeed.feedback ? { feedback: draftSeed.feedback } : {}),
+      };
+    });
+  }, [draftSeed, seenSeed, direction, setState]);
 
   useEffect(() => {
     if (!externalFeedback || externalFeedback.key === seenFeedback) return;
@@ -149,12 +169,45 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
   }, [externalFeedback, seenFeedback, setState]);
 
   useEffect(() => {
-    if (!draftSeed || !open) return;
-    const sourceFitsLimit = scalars(draftSeed.source) <= TERMBASE_LIMITS.source.max;
-    const focusTarget = draftSeed.source && !draftSeed.target && sourceFitsLimit ? targetInput.current : sourceInput.current;
+    if (!appliedSeed || !open || lastFocusedAppliedSeedRef.current === appliedSeed.key) return;
+    lastFocusedAppliedSeedRef.current = appliedSeed.key;
+    const sourceFitsLimit = scalars(appliedSeed.source) <= TERMBASE_LIMITS.source.max;
+    const focusTarget = appliedSeed.source && !appliedSeed.target && sourceFitsLimit ? targetInput.current : sourceInput.current;
     focusTarget?.focus();
     focusTarget?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }, [draftSeed, open]);
+  }, [appliedSeed, open]);
+
+  useEffect(() => {
+    if (!pendingSeed || !open || lastFocusedPendingSeedRef.current === pendingSeed.key) return;
+    lastFocusedPendingSeedRef.current = pendingSeed.key;
+    keepSeedButton.current?.focus();
+    keepSeedButton.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [pendingSeed, open]);
+
+  function confirmReplaceSeed() {
+    setState(prev => {
+      if (!prev.pendingSeed) return prev;
+      const accepted = prev.pendingSeed;
+      return {
+        ...prev,
+        editing: null,
+        pendingSeed: null,
+        appliedSeed: { key: accepted.key, source: accepted.source, target: accepted.target },
+        draft: {
+          source: accepted.source,
+          target: accepted.target,
+          direction: accepted.direction,
+          kind: accepted.kind,
+          note: accepted.note ?? '',
+        },
+        ...(accepted.feedback ? { feedback: accepted.feedback } : {}),
+      };
+    });
+  }
+
+  function keepCurrentDraft() {
+    setState(prev => (prev.pendingSeed ? { ...prev, pendingSeed: null } : prev));
+  }
 
   const deferredSource = useDeferredValue(source);
   const found = useMemo(() => matchTermbase(entries, deferredSource, direction), [entries, deferredSource, direction]);
@@ -231,9 +284,7 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
   function applyImport(termbase: Termbase) {
     entriesRef.current = termbase.entries;
     setEntries(termbase.entries);
-    setEditing(null);
-    setDraft(BLANK);
-    setPending(null);
+    setState(prev => ({ ...prev, editing: null, draft: BLANK, pending: null, pendingSeed: null }));
     notice(fill(t.notices.imported, { n: termbase.entries.length }));
   }
 
@@ -242,9 +293,7 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
       const merged = mergeTermbaseEntries(entriesRef.current, termbase.entries);
       entriesRef.current = merged.entries;
       setEntries(merged.entries);
-      setEditing(null);
-      setDraft(BLANK);
-      setPending(null);
+      setState(prev => ({ ...prev, editing: null, draft: BLANK, pending: null, pendingSeed: null }));
       notice(fill(t.notices.merged, {
         added: merged.added,
         updated: merged.updated,
@@ -359,21 +408,21 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
     const validated = validateTermbase({ format: TERMBASE_FORMAT, schema_version: 1, updated_at: stamp, entries: next }).entries;
     entriesRef.current = validated;
     setEntries(validated);
-    notice(editing === null ? t.notices.added : t.notices.updated);
-    setEditing(null);
-    setDraft(BLANK);
+    setState(prev => ({ ...prev, editing: null, draft: BLANK, pendingSeed: null, feedback: { kind: 'notice', text: editing === null ? t.notices.added : t.notices.updated } }));
   }
 
   function startEdit(entry: TermbaseEntry) {
-    setEditing(entry.id);
-    setDraft({ source: entry.source, target: entry.target, direction: entry.direction, kind: entry.kind, note: entry.note });
-    setFeedback(null);
+    setState(prev => ({
+      ...prev,
+      editing: entry.id,
+      draft: { source: entry.source, target: entry.target, direction: entry.direction, kind: entry.kind, note: entry.note },
+      feedback: null,
+      pendingSeed: null,
+    }));
   }
 
   function cancelEdit() {
-    setEditing(null);
-    setDraft(BLANK);
-    setFeedback(null);
+    setState(prev => ({ ...prev, editing: null, draft: BLANK, feedback: null, pendingSeed: null }));
   }
 
   function remove(id: string) {
@@ -480,6 +529,23 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
 
       <form className="my-terms-form" onSubmit={submit} aria-labelledby="my-terms-form-title">
         <h3 id="my-terms-form-title">{editing === null ? t.addTitle : fill(t.editTitle, { id: editing })}</h3>
+        {pendingSeed && (
+          <div className="my-terms-confirm" role="group" aria-label={t.seedReplaceAria} data-testid="my-terms-seed-confirm">
+            <p>
+              {editing !== null
+                ? fill(t.seedReplaceEditingPrompt, { id: editing, source: pendingSeed.source })
+                : fill(t.seedReplaceDraftPrompt, { source: pendingSeed.source })}
+            </p>
+            <div className="my-terms-actions">
+              <button type="button" className="secondary-button" data-testid="my-terms-seed-replace" onClick={confirmReplaceSeed}>
+                {t.seedReplaceConfirm}
+              </button>
+              <button ref={keepSeedButton} type="button" className="secondary-button" data-testid="my-terms-seed-keep" onClick={keepCurrentDraft}>
+                {t.seedReplaceKeep}
+              </button>
+            </div>
+          </div>
+        )}
         <label htmlFor="my-terms-source">{t.fieldSource}</label>
         <input ref={sourceInput} id="my-terms-source" value={draft.source} autoComplete="off" onChange={e => setDraft({ ...draft, source: e.target.value })} />
         {renderOfficialCollision({ source: draft.source, direction: formDirection }, draftOfficialCollision)}

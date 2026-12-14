@@ -21,7 +21,36 @@ import {
   proxyLocalizedTermsRequest,
   proxyTermsRequest,
 } from '../lib/wuwaterm-proxy.js';
+import {
+  hasUnsavedTermbaseDraft,
+  shouldConfirmTermbaseDraftSeed,
+} from '../lib/termbase.ts';
+
 import { createPool, fixtureEnvironment } from './helpers/pool-fixture.mjs';
+
+test('termbase draft-seed guard protects unsaved edits and active entry editing without blocking blank forms', () => {
+  const blank = { source: '', target: '', direction: null, kind: 'community_term', note: '' };
+  const seedA = { source: '黑海岸新词', target: '', direction: 'en', kind: 'community_term', note: '' };
+  const seedB = { source: '另一个词', target: '', direction: 'en', kind: 'community_term', note: '' };
+
+  assert.equal(hasUnsavedTermbaseDraft(blank, null), false);
+  assert.equal(shouldConfirmTermbaseDraftSeed(blank, null, seedA, 'en'), false);
+
+  // Unsaved target or note or different source requires confirmation.
+  const withTarget = { ...blank, source: '黑海岸新词', target: 'Black Shores New Term', direction: 'en' };
+  assert.equal(hasUnsavedTermbaseDraft(withTarget, null), true);
+  assert.equal(shouldConfirmTermbaseDraftSeed(withTarget, null, seedB, 'en'), true);
+  assert.equal(shouldConfirmTermbaseDraftSeed({ ...blank, note: 'draft note' }, null, seedA, 'en'), true);
+
+  // Identical unedited seed does not prompt redundantly, while any different seed does.
+  const sameAsSeedA = { source: '黑海岸新词', target: '', direction: 'en', kind: 'community_term', note: '' };
+  assert.equal(shouldConfirmTermbaseDraftSeed(sameAsSeedA, null, seedA, 'en'), false);
+  assert.equal(shouldConfirmTermbaseDraftSeed(sameAsSeedA, null, seedB, 'en'), true);
+
+  // Active editing of an existing entry always requires confirmation even if fields match.
+  assert.equal(hasUnsavedTermbaseDraft(blank, 't1'), true);
+  assert.equal(shouldConfirmTermbaseDraftSeed(sameAsSeedA, 't1', seedA, 'en'), true);
+});
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), {
   status,

@@ -6,6 +6,7 @@ import {
   LOCALIZED_MATCH_KINDS,
   LOCALIZED_MATCH_MODES,
   LOCALIZED_SOURCE_LANGS,
+  filterExactLocalizedMatches,
   validLocalizedTermCandidatesBody,
   validLocalizedTermsBody,
 } from '../../lib/localized-terms.js';
@@ -92,6 +93,26 @@ function settleLocalizedLoading(state: LocalizedTermLookupState): LocalizedTermL
   return state.previous
     ? { kind: 'success', data: state.previous, matchMode: state.previousMode, stale: true }
     : { kind: 'idle' };
+}
+
+function invalidateBilingualForQueryChange(
+  currentTerms: QuickTermLookupState,
+  nextQuery: string,
+  preserveStale: boolean,
+): QuickTermLookupState {
+  const trimmed = nextQuery.trim();
+  if (!trimmed) return { kind: 'idle' };
+  if (currentTerms.kind === 'success') {
+    if (!preserveStale) {
+      return currentTerms.data.query === trimmed && !currentTerms.stale ? currentTerms : { kind: 'idle' };
+    }
+    return currentTerms.stale ? currentTerms : { kind: 'success', data: currentTerms.data, stale: true };
+  }
+  if (currentTerms.kind === 'loading') {
+    return preserveStale ? settleLoading(currentTerms) : { kind: 'idle' };
+  }
+  if (currentTerms.kind === 'error') return { kind: 'idle' };
+  return currentTerms;
 }
 
 function matchKindLabel(termsMsg: ReturnType<typeof msg>['terms'], kind: LocalizedMatchKind): string {
@@ -367,7 +388,13 @@ export function QuickTermLookup({
   }
 
   function retryPendingReview(item: PendingLocalizedReviewItem) {
-    updatePersisted({ mode: 'localized', sourceLang: item.sourceLang, query: item.query });
+    updatePersisted({
+      mode: 'localized',
+      sourceLang: item.sourceLang,
+      query: item.query,
+      terms: invalidateBilingualForQueryChange(persistedRef.current.terms, item.query, false),
+    });
+    if (termQuery) setBrowserQuery(null);
     void runLocalizedLookup(item.query, item.sourceLang);
   }
 
@@ -382,13 +409,7 @@ export function QuickTermLookup({
       setActiveController(null);
       updatePersisted({ query: value, terms: { kind: 'idle' }, localizedTerms: { kind: 'idle' } });
     } else {
-      const currentTerms = persistedRef.current.terms;
-      let nextTerms = currentTerms;
-      if (currentTerms.kind === 'success') {
-        if (!currentTerms.stale) nextTerms = { kind: 'success', data: currentTerms.data, stale: true };
-      } else if (currentTerms.kind === 'error') {
-        nextTerms = { kind: 'idle' };
-      }
+      const nextTerms = invalidateBilingualForQueryChange(persistedRef.current.terms, value, true);
       const currentLocalized = persistedRef.current.localizedTerms ?? { kind: 'idle' };
       let nextLocalized = currentLocalized;
       if (currentLocalized.kind === 'success') {
@@ -638,7 +659,7 @@ function LocalizedTermsView({
   const data = state.kind === 'loading' ? state.previous! : state.data;
   const matchMode = state.kind === 'loading' ? state.previousMode : state.matchMode;
   const stale = state.kind === 'loading' || Boolean(state.stale);
-  const exactCount = data.matches.filter(match => match.match_kind === undefined || match.match_kind === 'exact').length;
+  const exactCount = filterExactLocalizedMatches(data.matches)?.length ?? 0;
   const hasExact = exactCount > 0;
   const extraCount = data.matches.length - exactCount;
   const canRecordMiss = state.kind === 'success' && !state.stale && !hasExact;

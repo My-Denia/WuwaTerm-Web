@@ -192,6 +192,11 @@ const zh = {
     mergeConfirm: '合并导入',
     replaceConfirm: '替换',
     replaceKeep: '保留当前',
+    seedReplaceAria: '确认是否替换当前术语草稿',
+    seedReplaceDraftPrompt: '表单中还有未保存的草稿。要覆盖当前草稿并预填「{source}」吗？',
+    seedReplaceEditingPrompt: '当前正在编辑条目（{id}），尚未保存。要放弃当前编辑并预填「{source}」吗？',
+    seedReplaceConfirm: '替换当前草稿',
+    seedReplaceKeep: '保留当前草稿',
     importPreview: '待导入 {incoming} 条（新增 {added}，更新 {updated}，无变化 {unchanged}）。',
     importPreviewCollisions: '其中 {n} 条与已知官方术语重名（官方译名始终优先）。',
     notices: {
@@ -1463,6 +1468,11 @@ const en: typeof zh = {
     mergeConfirm: 'Merge import',
     replaceConfirm: 'Replace',
     replaceKeep: 'Keep current',
+    seedReplaceAria: 'Confirm replacing current term draft',
+    seedReplaceDraftPrompt: 'The form has an unsaved draft. Replace it and pre-fill “{source}”?',
+    seedReplaceEditingPrompt: 'You are editing entry ({id}) with unsaved changes. Discard it and pre-fill “{source}”?',
+    seedReplaceConfirm: 'Replace draft',
+    seedReplaceKeep: 'Keep current draft',
     importPreview: '{incoming} incoming ({added} new, {updated} updated, {unchanged} unchanged).',
     importPreviewCollisions: '{n} match known official terms (official renderings always take precedence).',
     notices: {
