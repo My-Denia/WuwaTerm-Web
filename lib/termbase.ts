@@ -298,6 +298,40 @@ export function nextEntryId(entries: readonly TermbaseEntry[]): string {
   }
 }
 
+export type TermbaseDraftFields = {
+  source: string;
+  target: string;
+  direction: TermbaseDirection | null;
+  kind: TermbaseKind;
+  note: string;
+};
+
+/** True when the personal termbase form holds unsaved user input or is actively editing an existing entry. */
+export function hasUnsavedTermbaseDraft(draft: TermbaseDraftFields, editing: string | null): boolean {
+  return editing !== null
+    || draft.source.trim().length > 0
+    || draft.target.trim().length > 0
+    || draft.note.trim().length > 0;
+}
+
+/** True when applying `seed` would overwrite unsaved form edits or cancel an active entry edit. */
+export function shouldConfirmTermbaseDraftSeed(
+  draft: TermbaseDraftFields,
+  editing: string | null,
+  seed: { source: string; target: string; direction: TermbaseDirection; kind: TermbaseKind; note?: string },
+  fallbackDirection: TermbaseDirection,
+): boolean {
+  if (editing !== null) return true;
+  if (!hasUnsavedTermbaseDraft(draft, null)) return false;
+  return !(
+    draft.source === seed.source
+    && draft.target === seed.target
+    && (draft.direction ?? fallbackDirection) === seed.direction
+    && draft.kind === seed.kind
+    && draft.note === (seed.note ?? '')
+  );
+}
+
 export type PromoteCandidate = {
   source: string;
   target: string;

@@ -2,7 +2,14 @@
 
 import { FormEvent, useEffect, useRef, useState } from 'react';
 import { categoryLabel, reasonLabel } from '../../lib/dictionary-labels';
-import { LOCALIZED_SOURCE_LANGS, validLocalizedTermsBody } from '../../lib/localized-terms.js';
+import {
+  LOCALIZED_MATCH_KINDS,
+  LOCALIZED_MATCH_MODES,
+  LOCALIZED_SOURCE_LANGS,
+  filterExactLocalizedMatches,
+  validLocalizedTermCandidatesBody,
+  validLocalizedTermsBody,
+} from '../../lib/localized-terms.js';
 import { fill, msg } from '../../lib/messages';
 import { useRuntimeStore } from '../../lib/runtime-provider';
 import { workbenchPath } from '../../lib/ui-runtime';
@@ -20,12 +27,15 @@ export type QuickTermLookupState =
 
 export type QuickTermLookupMode = 'bilingual' | 'localized';
 export type LocalizedSourceLang = (typeof LOCALIZED_SOURCE_LANGS)[number];
+export type LocalizedMatchMode = (typeof LOCALIZED_MATCH_MODES)[number];
+export type LocalizedMatchKind = (typeof LOCALIZED_MATCH_KINDS)[number];
 export type LocalizedTermMatch = {
   zh: string;
   en: string;
   ja: string | null;
   ko: string | null;
   category: string;
+  match_kind?: LocalizedMatchKind;
 };
 export type LocalizedTermsResult = {
   query: string;
@@ -35,9 +45,14 @@ export type LocalizedTermsResult = {
 };
 export type LocalizedTermLookupState =
   | { kind: 'idle' }
-  | { kind: 'loading'; previous?: LocalizedTermsResult }
-  | { kind: 'success'; data: LocalizedTermsResult; stale?: boolean }
+  | { kind: 'loading'; previous?: LocalizedTermsResult; previousMode?: LocalizedMatchMode }
+  | { kind: 'success'; data: LocalizedTermsResult; matchMode?: LocalizedMatchMode; stale?: boolean }
   | { kind: 'error'; error: Failure };
+
+export type PendingLocalizedReviewItem = {
+  sourceLang: LocalizedSourceLang;
+  query: string;
+};
 
 export type QuickTermLookupPersisted = {
   query: string;
@@ -46,6 +61,7 @@ export type QuickTermLookupPersisted = {
   mode?: QuickTermLookupMode;
   sourceLang?: LocalizedSourceLang;
   localizedTerms?: LocalizedTermLookupState;
+  pendingReview?: PendingLocalizedReviewItem[];
 };
 type State = QuickTermLookupState;
 
@@ -72,6 +88,39 @@ function settleLoading<T>(state: { kind: 'idle' } | { kind: 'loading'; previous?
   return state.previous ? { kind: 'success' as const, data: state.previous, stale: true } : { kind: 'idle' as const };
 }
 
+function settleLocalizedLoading(state: LocalizedTermLookupState): LocalizedTermLookupState {
+  if (state.kind !== 'loading') return state;
+  return state.previous
+    ? { kind: 'success', data: state.previous, matchMode: state.previousMode, stale: true }
+    : { kind: 'idle' };
+}
+
+function invalidateBilingualForQueryChange(
+  currentTerms: QuickTermLookupState,
+  nextQuery: string,
+  preserveStale: boolean,
+): QuickTermLookupState {
+  const trimmed = nextQuery.trim();
+  if (!trimmed) return { kind: 'idle' };
+  if (currentTerms.kind === 'success') {
+    if (!preserveStale) {
+      return currentTerms.data.query === trimmed && !currentTerms.stale ? currentTerms : { kind: 'idle' };
+    }
+    return currentTerms.stale ? currentTerms : { kind: 'success', data: currentTerms.data, stale: true };
+  }
+  if (currentTerms.kind === 'loading') {
+    return preserveStale ? settleLoading(currentTerms) : { kind: 'idle' };
+  }
+  if (currentTerms.kind === 'error') return { kind: 'idle' };
+  return currentTerms;
+}
+
+function matchKindLabel(termsMsg: ReturnType<typeof msg>['terms'], kind: LocalizedMatchKind): string {
+  if (kind === 'exact') return termsMsg.localizedMatchExact;
+  if (kind === 'prefix') return termsMsg.localizedMatchPrefix;
+  return termsMsg.localizedMatchContains;
+}
+
 /**
  * The official term lookup. It owns only its query and results; the document is the workspace's. In quick mode a match can
  * be appended to the source and a query without matches can become the source; in manuscript mode the panel folds away so
@@ -90,21 +139,25 @@ export function QuickTermLookup({
   quick,
   embedded = false,
   localizedTermsOn = false,
+  localizedTermsCandidatesOn = false,
   persisted,
   onPersistedChange,
   requestManager,
   onInsert,
   onUseQuery,
+  onSeedTermbase,
 }: {
   quick: boolean;
   embedded?: boolean;
   localizedTermsOn?: boolean;
+  localizedTermsCandidatesOn?: boolean;
   persisted?: QuickTermLookupPersisted;
   onPersistedChange?: (next: QuickTermLookupPersisted) => void;
   /** Optional parent-owned request manager so in-flight requests survive quick <-> manuscript layout switches. */
   requestManager?: QuickTermLookupRequestManager;
   onInsert: (text: string) => void;
   onUseQuery: (query: string) => void;
+  onSeedTermbase?: (item: { sourceLang: 'zh' | 'en'; query: string }) => void;
 }) {
   const { lang } = useUiLanguage();
   const m = msg(lang);
@@ -117,6 +170,7 @@ export function QuickTermLookup({
     mode: persisted?.mode ?? 'bilingual',
     sourceLang: persisted?.sourceLang ?? 'zh',
     localizedTerms: persisted?.localizedTerms ?? { kind: 'idle' },
+    pendingReview: persisted?.pendingReview ?? [],
   }));
   const current = persisted ?? localPersisted;
   const query = current.query;
@@ -124,6 +178,7 @@ export function QuickTermLookup({
   const mode: QuickTermLookupMode = current.mode ?? 'bilingual';
   const sourceLang: LocalizedSourceLang = current.sourceLang ?? 'zh';
   const localizedTerms: LocalizedTermLookupState = current.localizedTerms ?? { kind: 'idle' };
+  const pendingReview: PendingLocalizedReviewItem[] = current.pendingReview ?? [];
 
   const persistedRef = useRef<QuickTermLookupPersisted>({
     query,
@@ -132,6 +187,7 @@ export function QuickTermLookup({
     mode,
     sourceLang,
     localizedTerms,
+    pendingReview,
   });
   useEffect(() => {
     persistedRef.current = {
@@ -141,6 +197,7 @@ export function QuickTermLookup({
       mode: current.mode ?? 'bilingual',
       sourceLang: current.sourceLang ?? 'zh',
       localizedTerms: current.localizedTerms ?? { kind: 'idle' },
+      pendingReview: current.pendingReview ?? [],
     };
   }, [current]);
 
@@ -235,6 +292,7 @@ export function QuickTermLookup({
       });
       return;
     }
+    const wantCandidates = localizedTermsCandidatesOn;
     const controller = new AbortController();
     setActiveController(controller);
     const currentLocalized = persistedRef.current.localizedTerms ?? { kind: 'idle' };
@@ -243,14 +301,24 @@ export function QuickTermLookup({
       : currentLocalized.kind === 'loading'
         ? currentLocalized.previous
         : undefined;
-    updatePersisted({ localizedTerms: previous ? { kind: 'loading', previous } : { kind: 'loading' } });
+    const previousMode = currentLocalized.kind === 'success'
+      ? currentLocalized.matchMode
+      : currentLocalized.kind === 'loading'
+        ? currentLocalized.previousMode
+        : undefined;
+    updatePersisted({
+      localizedTerms: previous ? { kind: 'loading', previous, previousMode } : { kind: 'loading' },
+    });
     try {
-      const url = `${workbenchPath('/api/terms/localized')}?q=${encodeURIComponent(trimmed)}&source_lang=${encodeURIComponent(langCode)}`;
+      const url = `${workbenchPath('/api/terms/localized')}?q=${encodeURIComponent(trimmed)}&source_lang=${encodeURIComponent(langCode)}${wantCandidates ? '&match=candidates' : ''}`;
       const r = await fetch(url, { cache: 'no-store', signal: controller.signal });
       const v = await payload(r);
       if (controller.signal.aborted || !isCurrentController(controller)) return;
-      if (r.ok && validLocalizedTermsBody(v, { query: trimmed, sourceLang: langCode })) {
-        updatePersisted({ localizedTerms: { kind: 'success', data: v as LocalizedTermsResult } });
+      const expected = { query: trimmed, sourceLang: langCode };
+      if (r.ok && wantCandidates && validLocalizedTermCandidatesBody(v, expected)) {
+        updatePersisted({ localizedTerms: { kind: 'success', data: v as LocalizedTermsResult, matchMode: 'candidates' } });
+      } else if (r.ok && validLocalizedTermsBody(v, expected)) {
+        updatePersisted({ localizedTerms: { kind: 'success', data: v as LocalizedTermsResult, matchMode: 'exact' } });
       } else {
         const err: Failure = failure(v)
           ? v
@@ -286,21 +354,48 @@ export function QuickTermLookup({
     updatePersisted({
       mode: nextMode,
       terms: settleLoading(persistedRef.current.terms),
-      localizedTerms: settleLoading(persistedRef.current.localizedTerms ?? { kind: 'idle' }),
+      localizedTerms: settleLocalizedLoading(persistedRef.current.localizedTerms ?? { kind: 'idle' }),
     });
   }
 
   function selectSourceLang(nextLang: LocalizedSourceLang) {
     if (nextLang === sourceLang) return;
     setActiveController(null);
-    const prevLocalized = settleLoading(persistedRef.current.localizedTerms ?? { kind: 'idle' });
+    const prevLocalized = settleLocalizedLoading(persistedRef.current.localizedTerms ?? { kind: 'idle' });
     let nextLocalized: LocalizedTermLookupState = prevLocalized;
     if (prevLocalized.kind === 'success' && prevLocalized.data.source_lang !== nextLang && !prevLocalized.stale) {
-      nextLocalized = { kind: 'success', data: prevLocalized.data, stale: true };
+      nextLocalized = { kind: 'success', data: prevLocalized.data, matchMode: prevLocalized.matchMode, stale: true };
     } else if (prevLocalized.kind === 'error') {
       nextLocalized = { kind: 'idle' };
     }
     updatePersisted({ sourceLang: nextLang, localizedTerms: nextLocalized });
+  }
+
+  function addPendingReview(langCode: LocalizedSourceLang, rawQuery: string) {
+    const trimmed = rawQuery.trim();
+    if (!trimmed) return;
+    const existing = persistedRef.current.pendingReview ?? [];
+    if (existing.some(item => item.sourceLang === langCode && item.query === trimmed)) return;
+    updatePersisted({ pendingReview: [{ sourceLang: langCode, query: trimmed }, ...existing] });
+  }
+
+  function removePendingReview(langCode: LocalizedSourceLang, targetQuery: string) {
+    const existing = persistedRef.current.pendingReview ?? [];
+    const next = existing.filter(item => !(item.sourceLang === langCode && item.query === targetQuery));
+    if (next.length !== existing.length) {
+      updatePersisted({ pendingReview: next });
+    }
+  }
+
+  function retryPendingReview(item: PendingLocalizedReviewItem) {
+    updatePersisted({
+      mode: 'localized',
+      sourceLang: item.sourceLang,
+      query: item.query,
+      terms: invalidateBilingualForQueryChange(persistedRef.current.terms, item.query, false),
+    });
+    if (termQuery) setBrowserQuery(null);
+    void runLocalizedLookup(item.query, item.sourceLang);
   }
 
   function clearQuery() {
@@ -314,17 +409,18 @@ export function QuickTermLookup({
       setActiveController(null);
       updatePersisted({ query: value, terms: { kind: 'idle' }, localizedTerms: { kind: 'idle' } });
     } else {
-      const currentTerms = persistedRef.current.terms;
-      let nextTerms = currentTerms;
-      if (currentTerms.kind === 'success') {
-        if (!currentTerms.stale) nextTerms = { kind: 'success', data: currentTerms.data, stale: true };
-      } else if (currentTerms.kind === 'error') {
-        nextTerms = { kind: 'idle' };
-      }
+      const nextTerms = invalidateBilingualForQueryChange(persistedRef.current.terms, value, true);
       const currentLocalized = persistedRef.current.localizedTerms ?? { kind: 'idle' };
       let nextLocalized = currentLocalized;
       if (currentLocalized.kind === 'success') {
-        if (!currentLocalized.stale) nextLocalized = { kind: 'success', data: currentLocalized.data, stale: true };
+        if (!currentLocalized.stale) {
+          nextLocalized = {
+            kind: 'success',
+            data: currentLocalized.data,
+            matchMode: currentLocalized.matchMode,
+            stale: true,
+          };
+        }
       } else if (currentLocalized.kind === 'error') {
         nextLocalized = { kind: 'idle' };
       }
@@ -337,6 +433,7 @@ export function QuickTermLookup({
 
   const loading = mode === 'localized' ? localizedTerms.kind === 'loading' : terms.kind === 'loading';
   const showModeSwitch = localizedTermsOn || mode === 'localized';
+  const candidatesActive = localizedTermsOn && localizedTermsCandidatesOn;
   const shown = quick || embedded || open;
   return <section className={`term-lookup${embedded ? ' inspector-section' : ''}`} data-open={shown ? 'true' : 'false'} aria-labelledby="terms-title">
     <div className="lookup-heading">
@@ -360,7 +457,7 @@ export function QuickTermLookup({
             data-testid="term-mode-localized"
             onClick={() => selectMode('localized')}
           >
-            {m.terms.modeLocalized}
+            {candidatesActive ? m.terms.modeLocalizedCandidates : m.terms.modeLocalized}
           </button>
         </div>
       )}
@@ -383,15 +480,44 @@ export function QuickTermLookup({
         <label htmlFor="term-query" className="visually-hidden">{mode === 'localized' ? m.terms.localizedLabel : m.terms.label}</label>
         <div className="input-row">
           <div className="input-wrap">
-            <input id="term-query" value={query} onChange={e => change(e.target.value)} placeholder={mode === 'localized' ? m.terms.localizedPlaceholder : m.terms.placeholder} autoComplete="off" disabled={loading} />
+            <input
+              id="term-query"
+              value={query}
+              onChange={e => change(e.target.value)}
+              placeholder={mode === 'localized'
+                ? (candidatesActive ? m.terms.localizedCandidatesPlaceholder : m.terms.localizedPlaceholder)
+                : m.terms.placeholder}
+              autoComplete="off"
+              disabled={loading}
+            />
             {query && <button type="button" className="clear-input" aria-label={m.terms.clearQuery} onClick={clearQuery}>✕</button>}
           </div>
           <button type="submit" disabled={!query.trim() || Array.from(query.trim()).length > 200 || loading}>{loading ? m.terms.buttonLoading : m.terms.buttonIdle}</button>
         </div>
-        <p className="field-hint">{mode === 'localized' ? m.terms.localizedHint : m.terms.hint}</p>
+        <p className="field-hint">
+          {mode === 'localized'
+            ? (candidatesActive ? m.terms.localizedCandidatesHint : m.terms.localizedHint)
+            : m.terms.hint}
+        </p>
       </form>
       {mode === 'localized'
-        ? <LocalizedTermsView state={localizedTerms} />
+        ? <>
+          <LocalizedTermsView
+            state={localizedTerms}
+            pendingReview={pendingReview}
+            onAddPendingReview={addPendingReview}
+            onSeedTermbase={onSeedTermbase}
+          />
+          {pendingReview.length > 0 && (
+            <LocalizedPendingReviewList
+              items={pendingReview}
+              loading={loading}
+              onRetry={retryPendingReview}
+              onRemove={removePendingReview}
+              onSeedTermbase={onSeedTermbase}
+            />
+          )}
+        </>
         : <TermsView state={terms} quick={quick} onUseQuery={() => onUseQuery(query)} onInsert={onInsert} />}
     </div>
   </section>;
@@ -507,7 +633,17 @@ function TermsView({ state, quick, onUseQuery, onInsert }: { state: State; quick
   </div>;
 }
 
-function LocalizedTermsView({ state }: { state: LocalizedTermLookupState }) {
+function LocalizedTermsView({
+  state,
+  pendingReview,
+  onAddPendingReview,
+  onSeedTermbase,
+}: {
+  state: LocalizedTermLookupState;
+  pendingReview: readonly PendingLocalizedReviewItem[];
+  onAddPendingReview: (sourceLang: LocalizedSourceLang, query: string) => void;
+  onSeedTermbase?: (item: { sourceLang: 'zh' | 'en'; query: string }) => void;
+}) {
   const { lang } = useUiLanguage();
   const m = msg(lang);
   const activeScope = state.kind === 'success'
@@ -521,45 +657,170 @@ function LocalizedTermsView({ state }: { state: LocalizedTermLookupState }) {
   if (state.kind === 'loading' && !state.previous) return <p className="lookup-empty" role="status">{m.terms.loading}</p>;
   if (state.kind === 'error') return <FailureView value={state.error} />;
   const data = state.kind === 'loading' ? state.previous! : state.data;
+  const matchMode = state.kind === 'loading' ? state.previousMode : state.matchMode;
   const stale = state.kind === 'loading' || Boolean(state.stale);
-  if (!data.matches.length) {
-    return <div className={`lookup-empty${stale ? ' terms-results-stale' : ''}`} data-stale={stale ? 'true' : undefined}><p>{m.terms.localizedNoneFound}</p></div>;
-  }
+  const exactCount = filterExactLocalizedMatches(data.matches)?.length ?? 0;
+  const hasExact = exactCount > 0;
+  const extraCount = data.matches.length - exactCount;
+  const canRecordMiss = state.kind === 'success' && !state.stale && !hasExact;
+  const alreadyQueued = pendingReview.some(item => item.sourceLang === data.source_lang && item.query === data.query);
+  const canSeedTermbase = Boolean(onSeedTermbase) && (data.source_lang === 'zh' || data.source_lang === 'en');
+  const outcome = hasExact ? 'exact' : data.matches.length > 0 ? 'candidates_only' : 'empty';
+  const conclusionText = outcome === 'exact'
+    ? (extraCount > 0
+      ? fill(m.terms.localizedSummaryExactWithCandidates, { exact: exactCount, extra: extraCount })
+      : fill(m.terms.localizedSummaryExact, { n: exactCount }))
+    : outcome === 'candidates_only'
+      ? fill(m.terms.localizedCandidatesOnly, { query: data.query, n: data.matches.length })
+      : fill(matchMode === 'candidates' ? m.terms.localizedNoneFoundCandidates : m.terms.localizedNoneFoundQuery, { query: data.query });
+
   const chip = (key: string, text: string) => `chip-button ${isCopied(key, text) ? 'chip-copied' : ''}`;
   return <div className={`terms-results localized-terms-results${stale ? ' terms-results-stale' : ''}`} data-stale={stale ? 'true' : undefined} data-testid="localized-terms-results" aria-live="polite">
-    <p className="result-summary">{fill(m.terms.matchesFound, { n: data.matches.length })}</p>
+    {outcome === 'exact' ? (
+      <p className="result-summary" data-testid="localized-conclusion" data-outcome="exact">{conclusionText}</p>
+    ) : (
+      <div className="localized-conclusion" data-testid="localized-conclusion" data-outcome={outcome}>
+        <p>{conclusionText}</p>
+        {canRecordMiss && (
+          <div className="localized-miss-actions">
+            <button
+              type="button"
+              className={`chip-button${alreadyQueued ? ' chip-copied' : ''}`}
+              data-testid="localized-review-later"
+              disabled={alreadyQueued}
+              onClick={() => onAddPendingReview(data.source_lang, data.query)}
+            >
+              {alreadyQueued ? m.terms.reviewLaterAdded : m.terms.reviewLater}
+            </button>
+            {canSeedTermbase && (
+              <button
+                type="button"
+                className="chip-button"
+                data-testid="localized-add-my-term"
+                onClick={() => onSeedTermbase!({ sourceLang: data.source_lang as 'zh' | 'en', query: data.query })}
+              >
+                {m.terms.addToMyTerms}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    )}
     {copyFailed && <p className="lookup-copy-notice" role="status" data-testid="copy-failed-notice">{m.terms.copyFailed}</p>}
     {data.matches.map((match, i) => {
       const { ja, ko } = match;
       return <article className="term-result localized-term-result" key={i} data-testid="localized-term-result">
-      <div className="localized-term-meta">
-        <span className="localized-term-category">{m.terms.category}: {categoryLabel(lang, match.category)}</span>
-      </div>
-      <dl className="localized-term-rows">
-        {LOCALIZED_SOURCE_LANGS.map(code => {
-          const surface = match[code];
-          return (
-            <div className="localized-term-row" key={code} data-lang={code} data-active={data.source_lang === code ? 'true' : undefined}>
-              <dt className="localized-term-lang">{LOCALIZED_LANG_LABELS[code]}</dt>
-              <dd className={`localized-term-surface${surface === null ? ' localized-term-missing' : ''}`}>
-                {surface ?? m.terms.localizedMissing}
-              </dd>
-            </div>
-          );
-        })}
-      </dl>
-      <div className="term-actions">
-        <button type="button" className={chip(`${i}-zh`, match.zh)} onClick={() => void copyText(`${i}-zh`, match.zh)}>{isCopied(`${i}-zh`, match.zh) ? m.terms.copied : m.terms.copyZh}</button>
-        <button type="button" className={chip(`${i}-en`, match.en)} onClick={() => void copyText(`${i}-en`, match.en)}>{isCopied(`${i}-en`, match.en) ? m.terms.copied : m.terms.copyEn}</button>
-        {ja !== null && (
-          <button type="button" className={chip(`${i}-ja`, ja)} onClick={() => void copyText(`${i}-ja`, ja)}>{isCopied(`${i}-ja`, ja) ? m.terms.copied : m.terms.copyJa}</button>
-        )}
-        {ko !== null && (
-          <button type="button" className={chip(`${i}-ko`, ko)} onClick={() => void copyText(`${i}-ko`, ko)}>{isCopied(`${i}-ko`, ko) ? m.terms.copied : m.terms.copyKo}</button>
-        )}
-      </div>
-    </article>;
+        <div className="localized-term-meta">
+          {match.match_kind && (
+            <span
+              className="localized-match-badge"
+              data-match-kind={match.match_kind}
+              data-testid="localized-match-kind"
+            >
+              {matchKindLabel(m.terms, match.match_kind)}
+            </span>
+          )}
+          <span className="localized-term-category">{m.terms.category}: {categoryLabel(lang, match.category)}</span>
+        </div>
+        <dl className="localized-term-rows">
+          {LOCALIZED_SOURCE_LANGS.map(code => {
+            const surface = match[code];
+            return (
+              <div className="localized-term-row" key={code} data-lang={code} data-active={data.source_lang === code ? 'true' : undefined}>
+                <dt className="localized-term-lang">{LOCALIZED_LANG_LABELS[code]}</dt>
+                <dd className={`localized-term-surface${surface === null ? ' localized-term-missing' : ''}`}>
+                  {surface ?? m.terms.localizedMissing}
+                </dd>
+              </div>
+            );
+          })}
+        </dl>
+        <div className="term-actions">
+          <button type="button" className={chip(`${i}-zh`, match.zh)} onClick={() => void copyText(`${i}-zh`, match.zh)}>{isCopied(`${i}-zh`, match.zh) ? m.terms.copied : m.terms.copyZh}</button>
+          <button type="button" className={chip(`${i}-en`, match.en)} onClick={() => void copyText(`${i}-en`, match.en)}>{isCopied(`${i}-en`, match.en) ? m.terms.copied : m.terms.copyEn}</button>
+          {ja !== null && (
+            <button type="button" className={chip(`${i}-ja`, ja)} onClick={() => void copyText(`${i}-ja`, ja)}>{isCopied(`${i}-ja`, ja) ? m.terms.copied : m.terms.copyJa}</button>
+          )}
+          {ko !== null && (
+            <button type="button" className={chip(`${i}-ko`, ko)} onClick={() => void copyText(`${i}-ko`, ko)}>{isCopied(`${i}-ko`, ko) ? m.terms.copied : m.terms.copyKo}</button>
+          )}
+        </div>
+      </article>;
     })}
     <RequestId value={data.request_id} />
   </div>;
+}
+
+function LocalizedPendingReviewList({
+  items,
+  loading,
+  onRetry,
+  onRemove,
+  onSeedTermbase,
+}: {
+  items: readonly PendingLocalizedReviewItem[];
+  loading: boolean;
+  onRetry: (item: PendingLocalizedReviewItem) => void;
+  onRemove: (sourceLang: LocalizedSourceLang, query: string) => void;
+  onSeedTermbase?: (item: { sourceLang: 'zh' | 'en'; query: string }) => void;
+}) {
+  const { lang } = useUiLanguage();
+  const m = msg(lang);
+  const { copyText, isCopied, copyFailed } = useCopyFeedback(items);
+  const chip = (key: string, text: string) => `chip-button ${isCopied(key, text) ? 'chip-copied' : ''}`;
+
+  return <section className="localized-review-queue" data-testid="localized-review-queue" aria-labelledby="localized-review-title">
+    <h3 id="localized-review-title">{fill(m.terms.pendingReviewTitle, { n: items.length })}</h3>
+    <p className="field-hint localized-review-note" data-testid="localized-review-session-note">{m.terms.pendingReviewSessionNote}</p>
+    {copyFailed && <p className="lookup-copy-notice" role="status" data-testid="review-copy-failed-notice">{m.terms.copyFailed}</p>}
+    <ul className="localized-review-list">
+      {items.map((item) => {
+        const key = `${item.sourceLang}\u0000${item.query}`;
+        const canSeed = Boolean(onSeedTermbase) && (item.sourceLang === 'zh' || item.sourceLang === 'en');
+        return <li className="localized-review-item" key={key} data-testid="localized-review-item" data-lang={item.sourceLang}>
+          <div className="localized-review-item-head">
+            <span className="localized-review-lang">{LOCALIZED_LANG_LABELS[item.sourceLang]}</span>
+            <span className="localized-review-query">{item.query}</span>
+          </div>
+          <div className="term-actions">
+            <button
+              type="button"
+              className="chip-button"
+              data-testid="localized-review-retry"
+              disabled={loading}
+              onClick={() => onRetry(item)}
+            >
+              {m.terms.pendingReviewRetry}
+            </button>
+            <button
+              type="button"
+              className={chip(key, item.query)}
+              data-testid="localized-review-copy"
+              onClick={() => void copyText(key, item.query)}
+            >
+              {isCopied(key, item.query) ? m.terms.copied : m.terms.pendingReviewCopy}
+            </button>
+            {canSeed && (
+              <button
+                type="button"
+                className="chip-button"
+                data-testid="localized-review-add-term"
+                onClick={() => onSeedTermbase!({ sourceLang: item.sourceLang as 'zh' | 'en', query: item.query })}
+              >
+                {m.terms.addToMyTerms}
+              </button>
+            )}
+            <button
+              type="button"
+              className="chip-button"
+              data-testid="localized-review-remove"
+              onClick={() => onRemove(item.sourceLang, item.query)}
+            >
+              {m.terms.pendingReviewRemove}
+            </button>
+          </div>
+        </li>;
+      })}
+    </ul>
+  </section>;
 }

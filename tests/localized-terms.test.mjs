@@ -2,7 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   CAPABILITY_LOCALIZED_TERMS,
+  CAPABILITY_LOCALIZED_TERMS_CANDIDATES,
+  LOCALIZED_MATCH_KINDS,
   LOCALIZED_SOURCE_LANGS,
+  filterExactLocalizedMatches,
+  validLocalizedTermCandidatesBody,
   validLocalizedTermsBody,
 } from '../lib/localized-terms.js';
 import {
@@ -17,7 +21,36 @@ import {
   proxyLocalizedTermsRequest,
   proxyTermsRequest,
 } from '../lib/wuwaterm-proxy.js';
+import {
+  hasUnsavedTermbaseDraft,
+  shouldConfirmTermbaseDraftSeed,
+} from '../lib/termbase.ts';
+
 import { createPool, fixtureEnvironment } from './helpers/pool-fixture.mjs';
+
+test('termbase draft-seed guard protects unsaved edits and active entry editing without blocking blank forms', () => {
+  const blank = { source: '', target: '', direction: null, kind: 'community_term', note: '' };
+  const seedA = { source: '黑海岸新词', target: '', direction: 'en', kind: 'community_term', note: '' };
+  const seedB = { source: '另一个词', target: '', direction: 'en', kind: 'community_term', note: '' };
+
+  assert.equal(hasUnsavedTermbaseDraft(blank, null), false);
+  assert.equal(shouldConfirmTermbaseDraftSeed(blank, null, seedA, 'en'), false);
+
+  // Unsaved target or note or different source requires confirmation.
+  const withTarget = { ...blank, source: '黑海岸新词', target: 'Black Shores New Term', direction: 'en' };
+  assert.equal(hasUnsavedTermbaseDraft(withTarget, null), true);
+  assert.equal(shouldConfirmTermbaseDraftSeed(withTarget, null, seedB, 'en'), true);
+  assert.equal(shouldConfirmTermbaseDraftSeed({ ...blank, note: 'draft note' }, null, seedA, 'en'), true);
+
+  // Identical unedited seed does not prompt redundantly, while any different seed does.
+  const sameAsSeedA = { source: '黑海岸新词', target: '', direction: 'en', kind: 'community_term', note: '' };
+  assert.equal(shouldConfirmTermbaseDraftSeed(sameAsSeedA, null, seedA, 'en'), false);
+  assert.equal(shouldConfirmTermbaseDraftSeed(sameAsSeedA, null, seedB, 'en'), true);
+
+  // Active editing of an existing entry always requires confirmation even if fields match.
+  assert.equal(hasUnsavedTermbaseDraft(blank, 't1'), true);
+  assert.equal(shouldConfirmTermbaseDraftSeed(sameAsSeedA, 't1', seedA, 'en'), true);
+});
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), {
   status,
@@ -28,11 +61,18 @@ function resetSecondGate(DB) {
   DB.prepare('UPDATE shared_pool SET second_key = second_key - 5 WHERE id = 1').first();
 }
 
-test('capabilities projection preserves localized-terms-v1 and drops unknown names', async () => {
+test('capabilities projection preserves localized-terms-v1 and localized-terms-candidates-v1 and drops unknown names', async () => {
   assert.ok(KNOWN_CAPABILITIES.includes(CAPABILITY_LOCALIZED_TERMS));
+  assert.ok(KNOWN_CAPABILITIES.includes(CAPABILITY_LOCALIZED_TERMS_CANDIDATES));
   assert.deepEqual(
-    projectCapabilities({ capabilities: [CAPABILITY_LOCALIZED_TERMS, 'future-cap-v9'], request_id: 'req-cap' }),
-    { capabilities: [CAPABILITY_LOCALIZED_TERMS], request_id: 'req-cap' },
+    projectCapabilities({
+      capabilities: [CAPABILITY_LOCALIZED_TERMS, CAPABILITY_LOCALIZED_TERMS_CANDIDATES, 'future-cap-v9'],
+      request_id: 'req-cap',
+    }),
+    {
+      capabilities: [CAPABILITY_LOCALIZED_TERMS, CAPABILITY_LOCALIZED_TERMS_CANDIDATES],
+      request_id: 'req-cap',
+    },
   );
   const DB = createPool();
   try {
@@ -41,11 +81,18 @@ test('capabilities projection preserves localized-terms-v1 and drops unknown nam
       environment: env,
       fetchImpl: async (url) => {
         assert.equal(url.pathname, '/wuwaterm-api/v1/capabilities');
-        return json({ api_version: 'v1', capabilities: [CAPABILITY_LOCALIZED_TERMS, 'unknown-v1'], request_id: 'req-c1' });
+        return json({
+          api_version: 'v1',
+          capabilities: [CAPABILITY_LOCALIZED_TERMS, CAPABILITY_LOCALIZED_TERMS_CANDIDATES, 'unknown-v1'],
+          request_id: 'req-c1',
+        });
       },
     });
     assert.equal(res.status, 200);
-    assert.deepEqual(await res.json(), { capabilities: [CAPABILITY_LOCALIZED_TERMS], request_id: 'req-c1' });
+    assert.deepEqual(await res.json(), {
+      capabilities: [CAPABILITY_LOCALIZED_TERMS, CAPABILITY_LOCALIZED_TERMS_CANDIDATES],
+      request_id: 'req-c1',
+    });
   } finally {
     DB.close();
   }
@@ -61,6 +108,14 @@ test('parseLocalizedTermsRequest validates q, source_lang enum, and limit 1..5 s
   assert.deepEqual(
     parseLocalizedTermsRequest(new Request('https://site.test/api/terms/localized?q=%20%E4%BB%8A%E6%B1%90%20&source_lang=ja&limit=3')),
     { ok: true, query: ' 今汐 ', sourceLang: 'ja', limit: 3 },
+  );
+  assert.deepEqual(
+    parseLocalizedTermsRequest(new Request('https://site.test/api/terms/localized?q=%E9%9F%B3&source_lang=ja&match=exact')),
+    { ok: true, query: '音', sourceLang: 'ja', match: 'exact' },
+  );
+  assert.deepEqual(
+    parseLocalizedTermsRequest(new Request('https://site.test/api/terms/localized?q=%E9%9F%B3&source_lang=ja&limit=5&match=candidates')),
+    { ok: true, query: '音', sourceLang: 'ja', limit: 5, match: 'candidates' },
   );
   // 200 Unicode scalars (astral emoji) allowed; 201 rejected.
   assert.equal(
@@ -87,6 +142,10 @@ test('parseLocalizedTermsRequest validates q, source_lang enum, and limit 1..5 s
     'https://site.test/api/terms/localized?q=Jinhsi&source_lang=ja&limit=abc',
     'https://site.test/api/terms/localized?q=Jinhsi&source_lang=ja&limit=',
     'https://site.test/api/terms/localized?q=Jinhsi&source_lang=ja&limit=1&limit=2',
+    'https://site.test/api/terms/localized?q=Jinhsi&source_lang=ja&match=fuzzy',
+    'https://site.test/api/terms/localized?q=Jinhsi&source_lang=ja&match=EXACT',
+    'https://site.test/api/terms/localized?q=Jinhsi&source_lang=ja&match=',
+    'https://site.test/api/terms/localized?q=Jinhsi&source_lang=ja&match=exact&match=candidates',
   ]) {
     const res = parseLocalizedTermsRequest(new Request(badUrl));
     assert.equal(res.ok, false, badUrl);
@@ -379,4 +438,155 @@ test('proxyLocalizedTermsRequest returns 502 upstream_schema_mismatch on wrong q
   } finally {
     DB.close();
   }
+});
+
+test('proxyLocalizedTermsRequest forwards match=candidates only when Core advertises localized-terms-candidates-v1 and falls back to exact on older Core', async () => {
+  const DB = createPool();
+  try {
+    const env = fixtureEnvironment(DB);
+    let capabilities = [CAPABILITY_LOCALIZED_TERMS];
+    const upstreamCalls = [];
+    const fetchImpl = async (url) => {
+      const path = url.pathname.replace('/wuwaterm-api/', '');
+      if (path === 'v1/capabilities') {
+        return json({ api_version: 'v1', capabilities, request_id: 'req-caps' });
+      }
+      if (path === 'v1/terms/localized') {
+        const matchParam = url.searchParams.get('match');
+        upstreamCalls.push({ q: url.searchParams.get('q'), lang: url.searchParams.get('source_lang'), match: matchParam });
+        if (matchParam === 'candidates') {
+          return json({
+            query: url.searchParams.get('q'),
+            source_lang: url.searchParams.get('source_lang'),
+            matches: [
+              { zh: '声骸', en: 'Echo', ja: '音骸', ko: '에코', category: 'item', match_kind: 'exact' },
+              { zh: '声骸共鸣', en: 'Echo Resonance', ja: '音骸共鳴', ko: null, category: 'mechanic', match_kind: 'prefix' },
+              { zh: '共鸣音骸', en: 'Resonating Echo', ja: '共鳴音骸', ko: '공명 에코', category: 'item', match_kind: 'contains' },
+            ],
+            request_id: `req-cand-${upstreamCalls.length}`,
+          });
+        }
+        return json({
+          query: url.searchParams.get('q'),
+          source_lang: url.searchParams.get('source_lang'),
+          matches: [
+            { zh: '声骸', en: 'Echo', ja: '音骸', ko: '에코', category: 'item' },
+          ],
+          request_id: `req-exact-${upstreamCalls.length}`,
+        });
+      }
+      throw new Error(`unexpected path: ${path}`);
+    };
+
+    // Older Core with only localized-terms-v1: client asks for candidates, BFF falls back to exact (never sends match=candidates).
+    let clock = 1_700_000_000_000;
+    const fallbackRes = await proxyLocalizedTermsRequest({
+      environment: env,
+      query: '音骸',
+      sourceLang: 'ja',
+      match: 'candidates',
+      fetchImpl,
+      now: () => clock,
+    });
+    assert.equal(fallbackRes.status, 200);
+    assert.deepEqual(upstreamCalls[0], { q: '音骸', lang: 'ja', match: null });
+    assert.deepEqual(await fallbackRes.json(), {
+      query: '音骸',
+      source_lang: 'ja',
+      matches: [{ zh: '声骸', en: 'Echo', ja: '音骸', ko: '에코', category: 'item' }],
+      request_id: 'req-exact-1',
+    });
+
+    // Advance past capability cache TTL (300s) and advertise localized-terms-candidates-v1.
+    clock += 301_000;
+    capabilities = [CAPABILITY_LOCALIZED_TERMS, CAPABILITY_LOCALIZED_TERMS_CANDIDATES];
+    resetSecondGate(DB);
+    const candRes1 = await proxyLocalizedTermsRequest({
+      environment: env,
+      query: '音骸',
+      sourceLang: 'ja',
+      match: 'candidates',
+      fetchImpl,
+      now: () => clock,
+    });
+    assert.equal(candRes1.status, 200);
+    assert.deepEqual(upstreamCalls[1], { q: '音骸', lang: 'ja', match: 'candidates' });
+    const candBody1 = await candRes1.json();
+    assert.equal(candBody1.request_id, 'req-cand-2');
+    assert.deepEqual(candBody1.matches.map(m => m.match_kind), [...LOCALIZED_MATCH_KINDS]);
+
+    // Candidates are never cached: a second identical lookup hits Core again with a fresh request_id.
+    resetSecondGate(DB);
+    const candRes2 = await proxyLocalizedTermsRequest({
+      environment: env,
+      query: '音骸',
+      sourceLang: 'ja',
+      match: 'candidates',
+      fetchImpl,
+      now: () => clock,
+    });
+    assert.equal(candRes2.status, 200);
+    assert.equal((await candRes2.json()).request_id, 'req-cand-3');
+    assert.equal(upstreamCalls.length, 3);
+
+    // Explicit match=exact on a candidates-capable Core never sends match=candidates and stays strictly 5-key.
+    resetSecondGate(DB);
+    const exactRes = await proxyLocalizedTermsRequest({
+      environment: env,
+      query: '音骸',
+      sourceLang: 'ja',
+      match: 'exact',
+      fetchImpl,
+      now: () => clock,
+    });
+    assert.equal(exactRes.status, 200);
+    assert.deepEqual(upstreamCalls[3], { q: '音骸', lang: 'ja', match: null });
+    assert.equal(Object.hasOwn((await exactRes.json()).matches[0], 'match_kind'), false);
+
+    // Invalid match mode is rejected before touching capabilities or quota.
+    const badMatch = await proxyLocalizedTermsRequest({
+      environment: env,
+      query: '音骸',
+      sourceLang: 'ja',
+      match: /** @type {any} */ ('fuzzy'),
+      fetchImpl,
+      now: () => clock,
+    });
+    assert.equal(badMatch.status, 400);
+    assert.deepEqual(await badMatch.json(), { status: 'unavailable', reason: 'site_invalid_request' });
+  } finally {
+    DB.close();
+  }
+});
+
+test('strict exact and candidate validators stay disjoint on match_kind and filterExactLocalizedMatches isolates non-exact tiers', () => {
+  const exactMatch = { zh: '声骸', en: 'Echo', ja: '音骸', ko: '에코', category: 'item' };
+  const candExact = { ...exactMatch, match_kind: 'exact' };
+  const candPrefix = { zh: '声骸共鸣', en: 'Echo Resonance', ja: '音骸共鳴', ko: null, category: 'mechanic', match_kind: 'prefix' };
+  const candContains = { zh: '共鸣音骸', en: 'Resonating Echo', ja: '共鳴音骸', ko: '공명 에코', category: 'item', match_kind: 'contains' };
+
+  // Exact validator forbids match_kind (even null or 'exact').
+  assert.equal(validLocalizedTermsBody({ query: '音骸', source_lang: 'ja', matches: [exactMatch], request_id: 'r1' }), true);
+  assert.equal(validLocalizedTermsBody({ query: '音骸', source_lang: 'ja', matches: [candExact], request_id: 'r1' }), false);
+  assert.equal(validLocalizedTermsBody({ query: '音骸', source_lang: 'ja', matches: [{ ...exactMatch, match_kind: null }], request_id: 'r1' }), false);
+
+  // Candidate validator requires match_kind in exact|prefix|contains and forbids unknown kinds or extra keys.
+  assert.equal(validLocalizedTermCandidatesBody({
+    query: '音骸', source_lang: 'ja', matches: [candExact, candPrefix, candContains], request_id: 'r2',
+  }, { query: '音骸', sourceLang: 'ja', limit: 5 }), true);
+  assert.equal(validLocalizedTermCandidatesBody({
+    query: '音骸', source_lang: 'ja', matches: [exactMatch], request_id: 'r2',
+  }, { query: '音骸', sourceLang: 'ja', limit: 5 }), false);
+  assert.equal(validLocalizedTermCandidatesBody({
+    query: '音骸', source_lang: 'ja', matches: [{ ...exactMatch, match_kind: 'fuzzy' }], request_id: 'r2',
+  }, { query: '音骸', sourceLang: 'ja', limit: 5 }), false);
+  assert.equal(validLocalizedTermCandidatesBody({
+    query: '音骸', source_lang: 'ja', matches: [{ ...candExact, extra: true }], request_id: 'r2',
+  }, { query: '音骸', sourceLang: 'ja', limit: 5 }), false);
+
+  // Official-term conflict index isolation: only exact hits pass through.
+  assert.deepEqual(filterExactLocalizedMatches([exactMatch]), [exactMatch]);
+  assert.deepEqual(filterExactLocalizedMatches([candExact, candPrefix, candContains]), [candExact]);
+  assert.equal(filterExactLocalizedMatches([candPrefix, candContains]), null);
+  assert.equal(filterExactLocalizedMatches([]), null);
 });

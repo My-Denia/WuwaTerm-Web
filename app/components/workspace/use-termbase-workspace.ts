@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { TERMBASE_LIMITS } from '../../../lib/generated/termbase-contract';
 import { fill, msg } from '../../../lib/messages';
 import {
   inferDirection,
@@ -90,8 +91,11 @@ export function useTermbaseWorkspace(options: {
         direction: outcome.direction,
         kind: outcome.kind,
         note: candidate.note ?? '',
+        feedback: {
+          kind: 'notice',
+          text: outcome.source || outcome.target ? m.termbase.notices.prefilled : m.termbase.notices.selectHint,
+        },
       });
-      emitTermbaseFeedback('notice', outcome.source || outcome.target ? m.termbase.notices.prefilled : m.termbase.notices.selectHint);
       return outcome;
     }
     const fieldName = outcome.field === 'target' ? m.termbase.fieldTarget
@@ -117,6 +121,41 @@ export function useTermbaseWorkspace(options: {
     });
   }, [promoteToTermbase, effectiveTermbaseDirection]);
 
+  const seedLocalizedTermbaseDraft = useCallback((item: { sourceLang: 'zh' | 'en'; query: string }) => {
+    // Hard isolation (ADR 0021 / ADR 0028): only Chinese or English surfaces may prefill wuwaterm-termbase-v1.
+    if (item.sourceLang !== 'zh' && item.sourceLang !== 'en') return;
+    const trimmed = item.query.trim();
+    if (!trimmed) return;
+    const m = msg(lang);
+    const targetDirection: TermbaseDirection = item.sourceLang === 'zh' ? 'en' : 'zh';
+    const scalarCount = Array.from(trimmed).length;
+    const feedback = scalarCount > TERMBASE_LIMITS.source.max
+      ? {
+          kind: 'error' as const,
+          text: fill(m.termbase.errors.prefillSourceTooLong, {
+            field: m.termbase.fieldSource,
+            current: scalarCount,
+            max: TERMBASE_LIMITS.source.max,
+          }),
+        }
+      : { kind: 'notice' as const, text: m.termbase.notices.prefilled };
+    termbaseSeq.current += 1;
+    const seedKey = termbaseSeq.current;
+    setTermbaseOpen(true);
+    if (!quick) onOpenTermsInspector();
+    // Never silently truncate a >120-scalar query; preserve the full text and tell the user to shorten it manually.
+    // Attach feedback to the seed so MyTerms only displays it after the seed is applied (protecting unsaved drafts).
+    setTermbaseDraftSeed({
+      key: seedKey,
+      source: trimmed,
+      target: '',
+      direction: targetDirection,
+      kind: 'community_term',
+      note: '',
+      feedback,
+    });
+  }, [lang, quick, onOpenTermsInspector]);
+
   return {
     termbaseEntries,
     setTermbaseEntries,
@@ -127,5 +166,6 @@ export function useTermbaseWorkspace(options: {
     effectiveTermbaseDirection,
     promoteToTermbase,
     promoteSelectionToTermbase,
+    seedLocalizedTermbaseDraft,
   };
 }

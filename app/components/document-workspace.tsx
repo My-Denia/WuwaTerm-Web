@@ -27,7 +27,12 @@ import {
   CAPABILITY_PROMPT_REFERENCES,
   CAPABILITY_USER_MEMORY_CONTEXT,
 } from '../../lib/knowledge-query.js';
-import { CAPABILITY_LOCALIZED_TERMS, CAPABILITY_TRANSLATION_CONTEXT } from '../../lib/semantic-review.js';
+import { filterExactLocalizedMatches } from '../../lib/localized-terms.js';
+import {
+  CAPABILITY_LOCALIZED_TERMS,
+  CAPABILITY_LOCALIZED_TERMS_CANDIDATES,
+  CAPABILITY_TRANSLATION_CONTEXT,
+} from '../../lib/semantic-review.js';
 import { CAPABILITY_STRUCTURE_CHECK } from '../../lib/structure-check.js';
 import { useRuntime, useRuntimeStore } from '../../lib/runtime-provider';
 import { numberLocale } from '../../lib/ui-language';
@@ -251,11 +256,13 @@ export function DocumentWorkspace() {
     : lookupPersisted.terms.kind === 'loading'
       ? (lookupPersisted.terms.previous?.matches ?? null)
       : null;
-  const localizedLookupMatches = lookupPersisted.localizedTerms?.kind === 'success'
-    ? lookupPersisted.localizedTerms.data.matches
-    : lookupPersisted.localizedTerms?.kind === 'loading'
-      ? (lookupPersisted.localizedTerms.previous?.matches ?? null)
-      : null;
+  const localizedLookupMatches = filterExactLocalizedMatches(
+    lookupPersisted.localizedTerms?.kind === 'success'
+      ? lookupPersisted.localizedTerms.data.matches
+      : lookupPersisted.localizedTerms?.kind === 'loading'
+        ? lookupPersisted.localizedTerms.previous?.matches
+        : null,
+  );
   const lookupMatches = bilingualLookupMatches && localizedLookupMatches
     ? [...bilingualLookupMatches, ...localizedLookupMatches]
     : (bilingualLookupMatches ?? localizedLookupMatches);
@@ -593,6 +600,7 @@ export function DocumentWorkspace() {
   const semanticOn = !!capabilities?.includes('semantic-review-v1');
   const knowledgeOn = !!capabilities?.includes(CAPABILITY_KNOWLEDGE_RETRIEVAL);
   const localizedTermsOn = !!capabilities?.includes(CAPABILITY_LOCALIZED_TERMS);
+  const localizedTermsCandidatesOn = localizedTermsOn && !!capabilities?.includes(CAPABILITY_LOCALIZED_TERMS_CANDIDATES);
   const promptRefsOn = !!capabilities?.includes(CAPABILITY_PROMPT_REFERENCES);
   const contextOn = !!capabilities?.includes(CAPABILITY_TRANSLATION_CONTEXT);
   const longDocLedgerOn = contextOn
@@ -641,7 +649,9 @@ export function DocumentWorkspace() {
   const sharedTools: SharedToolsProps = {
     source,
     effectiveTermbaseDirection: termbase.effectiveTermbaseDirection,
-    localizedTermsOn, lookupPersisted, onLookupPersistedChange: setLookupPersisted, lookupRequestManager,
+    localizedTermsOn, localizedTermsCandidatesOn,
+    lookupPersisted, onLookupPersistedChange: setLookupPersisted, lookupRequestManager,
+    onSeedLocalizedTermbase: termbase.seedLocalizedTermbaseDraft,
     knowledgeOn, knowledgePersisted, onKnowledgePersistedChange: setKnowledgePersisted, knowledgeRequestManager,
     onInsertTerm: insertTerm, onMoveQueryToSource: moveQueryToSource,
     termbaseEntries: termbase.termbaseEntries, onTermbaseEntriesChange: termbase.setTermbaseEntries,

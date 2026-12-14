@@ -33,9 +33,11 @@ export type SharedToolsProps = {
   source: string;
   effectiveTermbaseDirection: TermbaseDirection;
   localizedTermsOn: boolean;
+  localizedTermsCandidatesOn: boolean;
   lookupPersisted: QuickTermLookupPersisted;
   onLookupPersistedChange: Dispatch<SetStateAction<QuickTermLookupPersisted>>;
   lookupRequestManager: QuickTermLookupRequestManager;
+  onSeedLocalizedTermbase: (item: { sourceLang: 'zh' | 'en'; query: string }) => void;
   knowledgeOn: boolean;
   knowledgePersisted: KnowledgeLookupPersisted;
   onKnowledgePersistedChange: Dispatch<SetStateAction<KnowledgeLookupPersisted>>;
@@ -106,11 +108,13 @@ function LookupPanel({ quick, embedded, tools }: { quick: boolean; embedded?: bo
     quick={quick}
     embedded={embedded}
     localizedTermsOn={tools.localizedTermsOn}
+    localizedTermsCandidatesOn={tools.localizedTermsCandidatesOn}
     persisted={tools.lookupPersisted}
     onPersistedChange={tools.onLookupPersistedChange}
     requestManager={tools.lookupRequestManager}
     onInsert={tools.onInsertTerm}
     onUseQuery={tools.onMoveQueryToSource}
+    onSeedTermbase={tools.onSeedLocalizedTermbase}
   />;
 }
 

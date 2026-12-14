@@ -27,7 +27,11 @@ import {
 } from '../../lib/knowledge-query.js';
 import {
   CAPABILITY_LOCALIZED_TERMS,
+  CAPABILITY_LOCALIZED_TERMS_CANDIDATES,
+  LOCALIZED_MATCH_KINDS,
+  LOCALIZED_MATCH_MODES,
   LOCALIZED_SOURCE_LANGS,
+  LOCALIZED_TERM_CANDIDATES_WIRE_KEYS,
   LOCALIZED_TERMS_WIRE_KEYS,
 } from '../../lib/localized-terms.js';
 import { STRUCTURE_RULES, STRUCTURE_CHECKS, STRUCTURE_WIRE_KEYS } from '../../lib/structure-check.js';
@@ -95,11 +99,14 @@ test('the fixtures include the 56,651-byte max response and the byte-limit respo
 });
 
 test('Web wire key sets equal Core OpenAPI schemas', () => {
-  const schemas = JSON.parse(readFileSync(join(root, 'docs/api/openapi.json'), 'utf8')).components.schemas;
+  const openapi = JSON.parse(readFileSync(join(root, 'docs/api/openapi.json'), 'utf8'));
+  const schemas = openapi.components.schemas;
   const capabilitiesEnum = schemas.CapabilitiesResponseBody?.properties?.capabilities?.items?.enum ?? [];
   const hasUserMemoryContext = Array.isArray(capabilitiesEnum) && capabilitiesEnum.includes(CAPABILITY_USER_MEMORY_CONTEXT);
   const hasLongDocLedger = Array.isArray(capabilitiesEnum) && capabilitiesEnum.includes(CAPABILITY_LONG_DOC_LEDGER);
   const hasLocalizedTerms = Array.isArray(capabilitiesEnum) && capabilitiesEnum.includes(CAPABILITY_LOCALIZED_TERMS);
+  const hasLocalizedTermsCandidates = Array.isArray(capabilitiesEnum)
+    && capabilitiesEnum.includes(CAPABILITY_LOCALIZED_TERMS_CANDIDATES);
   const wireKeys = {
     ...SEMANTIC_WIRE_KEYS,
     ...STRUCTURE_WIRE_KEYS,
@@ -108,6 +115,7 @@ test('Web wire key sets equal Core OpenAPI schemas', () => {
     ...(hasUserMemoryContext ? USER_MEMORY_CONTEXT_WIRE_KEYS : {}),
     ...(hasLongDocLedger ? LONG_DOC_LEDGER_WIRE_KEYS : {}),
     ...(hasLocalizedTerms ? LOCALIZED_TERMS_WIRE_KEYS : {}),
+    ...(hasLocalizedTermsCandidates ? LOCALIZED_TERM_CANDIDATES_WIRE_KEYS : {}),
   };
   for (const [name, keys] of Object.entries(wireKeys)) {
     assert.ok(schemas[name], `${name} missing from Core OpenAPI`);
@@ -148,5 +156,12 @@ test('Web wire key sets equal Core OpenAPI schemas', () => {
   if (hasLocalizedTerms) {
     assert.deepEqual([...LOCALIZED_SOURCE_LANGS], schemas.LocalizedTermsResponseBody.properties.source_lang.enum);
     assert.ok(schemas.LocalizedTermsErrorDetailBody.properties.code.enum.includes('localized_terms_unavailable'));
+  }
+  if (hasLocalizedTermsCandidates) {
+    assert.deepEqual([...LOCALIZED_SOURCE_LANGS], schemas.LocalizedTermCandidatesResponseBody.properties.source_lang.enum);
+    assert.deepEqual([...LOCALIZED_MATCH_KINDS], schemas.LocalizedTermCandidateMatchBody.properties.match_kind.enum);
+    const matchParam = openapi.paths['/v1/terms/localized'].get.parameters.find(p => p.name === 'match');
+    assert.ok(matchParam, 'match query parameter missing from GET /v1/terms/localized');
+    assert.deepEqual([...LOCALIZED_MATCH_MODES], matchParam.schema.enum);
   }
 });
