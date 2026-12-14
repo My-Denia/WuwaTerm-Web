@@ -380,8 +380,21 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
             {pendingSummary.officialCollisions > 0 && ` ${fill(t.importPreviewCollisions, { n: pendingSummary.officialCollisions })}`}
           </p>
         )}
+        {pendingSummary?.capacityError && (
+          <p className="my-terms-preview" data-testid="my-terms-merge-blocked" role="alert">
+            {(t.errors as Record<string, string>)[pendingSummary.capacityError.code] ?? t.errors.importFailed}
+            {pendingSummary.capacityError.detail ? ` (${pendingSummary.capacityError.detail})` : ''}
+          </p>
+        )}
         <div className="my-terms-actions">
-          <button type="button" className="secondary-button" onClick={() => applyMerge(pending)}>{t.mergeConfirm}</button>
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={Boolean(pendingSummary?.capacityError)}
+            onClick={() => applyMerge(pending)}
+          >
+            {t.mergeConfirm}
+          </button>
           <button type="button" className="secondary-button" onClick={() => applyImport(pending)}>{t.replaceConfirm}</button>
           <button type="button" className="secondary-button" onClick={() => setPending(null)}>{t.replaceKeep}</button>
         </div>

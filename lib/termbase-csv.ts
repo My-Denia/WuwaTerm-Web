@@ -88,12 +88,18 @@ export type ParseTermbaseCsvResult =
       totalRowErrors: number;
     };
 
+export type TermbaseMergeCapacityError = {
+  code: 'termbase_too_many_entries' | 'termbase_too_large';
+  detail: string;
+};
+
 export type TermbaseImportSummary = {
   incomingCount: number;
   added: number;
   updated: number;
   unchanged: number;
   officialCollisions: number;
+  capacityError: TermbaseMergeCapacityError | null;
 };
 
 export type TermbaseMergeResult = {
@@ -647,13 +653,14 @@ function termbaseMergeKey(entry: Pick<TermbaseEntry, 'direction' | 'source'>): s
 export type TermbaseMergePlan = TermbaseMergeResult & {
   incomingCount: number;
   officialCollisions: number;
+  capacityError: TermbaseMergeCapacityError | null;
 };
 
 /**
  * Single pure merge planner shared by import preview (`summarizeTermbaseImport`) and
- * merge execution (`mergeTermbaseEntries`). Uses first-entry-wins indexing per
- * `(direction, normalized source)` to match `findSameSourceTermbaseEntry` and
- * `selectUserGlossaryReferences` in `lib/termbase.ts`.
+ * merge execution (`mergeTermbaseEntries`). Always enforces first-entry-wins indexing
+ * per `(direction, normalized source)` and evaluates both `MAX_TERMBASE_ENTRIES` and
+ * `MAX_TERMBASE_BYTES` so preview and execution never disagree.
  */
 export function planTermbaseMerge(
   existing: readonly TermbaseEntry[],
@@ -661,11 +668,9 @@ export function planTermbaseMerge(
   options: {
     now?: Date;
     knownOfficialTerms?: OfficialTermIndex | readonly KnownOfficialTerm[];
-    validateCapacity?: boolean;
   } = {},
 ): TermbaseMergePlan {
   const stamp = termbaseNow(options.now);
-  const validateCapacity = options.validateCapacity === true;
   const byKey = new Map<string, number>();
   const takenIds = new Set<string>();
   const merged: TermbaseEntry[] = existing.map((item, idx) => {
@@ -723,9 +728,6 @@ export function planTermbaseMerge(
       updated += 1;
       continue;
     }
-    if (validateCapacity && merged.length >= MAX_TERMBASE_ENTRIES) {
-      throw new TermbaseError('termbase_too_many_entries', `${merged.length + 1} entries`);
-    }
     const id = allocateId();
     byKey.set(key, merged.length);
     merged.push({
@@ -740,16 +742,33 @@ export function planTermbaseMerge(
     added += 1;
   }
 
+  let capacityError: TermbaseMergeCapacityError | null = null;
   let finalEntries = merged;
-  if (validateCapacity) {
+  if (merged.length > MAX_TERMBASE_ENTRIES) {
+    capacityError = {
+      code: 'termbase_too_many_entries',
+      detail: `${merged.length} entries`,
+    };
+  } else {
     const candidate: Termbase = {
       format: TERMBASE_FORMAT,
       schema_version: 1,
       updated_at: stamp,
       entries: merged,
     };
-    serializeTermbase(candidate);
-    finalEntries = validateTermbase(candidate).entries;
+    try {
+      serializeTermbase(candidate);
+      finalEntries = validateTermbase(candidate).entries;
+    } catch (error) {
+      if (
+        error instanceof TermbaseError
+        && (error.code === 'termbase_too_large' || error.code === 'termbase_too_many_entries')
+      ) {
+        capacityError = { code: error.code, detail: error.detail };
+      } else {
+        throw error;
+      }
+    }
   }
 
   return {
@@ -759,38 +778,43 @@ export function planTermbaseMerge(
     updated,
     unchanged,
     officialCollisions,
+    capacityError,
   };
 }
 
 /**
  * Computes a read-only preview of merging `incoming` into `existing`, including
- * official dictionary collision counts. Delegates to `planTermbaseMerge`.
+ * official dictionary collision counts and capacity checks. Delegates to `planTermbaseMerge`.
  */
 export function summarizeTermbaseImport(
   existing: readonly TermbaseEntry[],
   incoming: readonly TermbaseEntry[],
   knownOfficialTerms?: OfficialTermIndex | readonly KnownOfficialTerm[],
 ): TermbaseImportSummary {
-  const plan = planTermbaseMerge(existing, incoming, { knownOfficialTerms, validateCapacity: false });
+  const plan = planTermbaseMerge(existing, incoming, { knownOfficialTerms });
   return {
     incomingCount: plan.incomingCount,
     added: plan.added,
     updated: plan.updated,
     unchanged: plan.unchanged,
     officialCollisions: plan.officialCollisions,
+    capacityError: plan.capacityError,
   };
 }
 
 /**
  * Merges validated `incoming` termbase entries into `existing` by `(direction, normalized source)`.
- * Enforces `MAX_TERMBASE_ENTRIES` and `MAX_TERMBASE_BYTES`. Delegates to `planTermbaseMerge`.
+ * Enforces `MAX_TERMBASE_ENTRIES` and `MAX_TERMBASE_BYTES` via `planTermbaseMerge`.
  */
 export function mergeTermbaseEntries(
   existing: readonly TermbaseEntry[],
   incoming: readonly TermbaseEntry[],
   now: Date = new Date(),
 ): TermbaseMergeResult {
-  const plan = planTermbaseMerge(existing, incoming, { now, validateCapacity: true });
+  const plan = planTermbaseMerge(existing, incoming, { now });
+  if (plan.capacityError) {
+    throw new TermbaseError(plan.capacityError.code, plan.capacityError.detail);
+  }
   return {
     entries: plan.entries,
     added: plan.added,

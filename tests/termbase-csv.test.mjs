@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   MAX_TERMBASE_BYTES,
   MAX_TERMBASE_ENTRIES,
+  TermbaseError,
   findSameSourceTermbaseEntry,
   selectUserGlossaryReferences,
   validateTermbase,
@@ -190,10 +191,18 @@ test('merge planner enforces first-entry-wins semantics and keeps preview and ex
   ];
 
   const preview = summarizeTermbaseImport(existing, incoming);
-  const plan = planTermbaseMerge(existing, incoming, { now: STAMP, validateCapacity: true });
+  const plan = planTermbaseMerge(existing, incoming, { now: STAMP });
   const merged = mergeTermbaseEntries(existing, incoming, STAMP);
 
-  assert.deepEqual(preview, { incomingCount: 1, added: 0, updated: 1, unchanged: 0, officialCollisions: 0 });
+  assert.deepEqual(preview, {
+    incomingCount: 1,
+    added: 0,
+    updated: 1,
+    unchanged: 0,
+    officialCollisions: 0,
+    capacityError: null,
+  });
+  assert.equal(plan.capacityError, null);
   assert.equal(merged.updated, plan.updated);
   assert.equal(merged.entries[0].id, 'tb-001');
   assert.equal(merged.entries[0].target, 'UpdatedEcho');
@@ -231,6 +240,7 @@ test('1,000-row community CSV imports cleanly with zero field drift and merges w
     updated: 1,
     unchanged: 1,
     officialCollisions: 1,
+    capacityError: null,
   });
 
   const merged = mergeTermbaseEntries(existing, incoming, STAMP);
@@ -243,4 +253,67 @@ test('1,000-row community CSV imports cleanly with zero field drift and merges w
   assert.equal(merged.entries[0].note, 'Keep me', 'empty incoming note preserves existing note on merge');
   assert.equal(merged.entries[2].id, 'tb-003');
   assert.equal(merged.entries[2].source, '今汐');
+});
+
+test('import preview and merge execution agree on 2,000-entry and 1 MiB capacity limits', () => {
+  // 2,000-entry limit: adding a 2,001st entry reports capacityError in preview and throws on merge;
+  // updating an existing entry at 2,000 stays valid.
+  const full = Array.from({ length: MAX_TERMBASE_ENTRIES }, (_, i) => ({
+    id: `tb-${String(i + 1).padStart(4, '0')}`,
+    source: `词条${i}`,
+    target: `Term ${i}`,
+    direction: 'en',
+    kind: 'community_term',
+    note: '',
+    updated_at: '2026-12-01T00:00:00Z',
+  }));
+  const extraNew = [{
+    id: 'tb-new',
+    source: '新增词条',
+    target: 'New Term',
+    direction: 'en',
+    kind: 'community_term',
+    note: '',
+    updated_at: '2026-12-14T00:00:00Z',
+  }];
+  const overEntriesPreview = summarizeTermbaseImport(full, extraNew);
+  assert.equal(overEntriesPreview.added, 1);
+  assert.equal(overEntriesPreview.capacityError?.code, 'termbase_too_many_entries');
+  assert.throws(
+    () => mergeTermbaseEntries(full, extraNew, STAMP),
+    err => err instanceof TermbaseError && err.code === 'termbase_too_many_entries',
+  );
+
+  const inPlaceUpdate = [{
+    id: 'tb-upd',
+    source: '词条0',
+    target: 'Updated Term 0',
+    direction: 'en',
+    kind: 'preferred_term',
+    note: '',
+    updated_at: '2026-12-14T00:00:00Z',
+  }];
+  assert.equal(summarizeTermbaseImport(full, inPlaceUpdate).capacityError, null);
+  assert.equal(mergeTermbaseEntries(full, inPlaceUpdate, STAMP).entries.length, MAX_TERMBASE_ENTRIES);
+
+  // 1 MiB byte limit: fewer than 2,000 entries whose combined serialized JSON exceeds MAX_TERMBASE_BYTES.
+  // Each entry uses 4-byte astral characters (~1.8 KiB/entry -> 400 + 300 entries > 1 MiB while each side < 1 MiB).
+  const bigEntry = (prefix, i) => ({
+    id: `${prefix}-${i}`,
+    source: `${prefix}${i}-${'\u{20BB7}'.repeat(100)}`,
+    target: '\u{20BB7}'.repeat(160),
+    direction: 'en',
+    kind: 'community_term',
+    note: '\u{20BB7}'.repeat(160),
+    updated_at: '2026-12-01T00:00:00Z',
+  });
+  const bigExisting = Array.from({ length: 400 }, (_, i) => bigEntry('a', i));
+  const bigIncoming = Array.from({ length: 300 }, (_, i) => bigEntry('b', i));
+  const overBytesPreview = summarizeTermbaseImport(bigExisting, bigIncoming);
+  assert.equal(overBytesPreview.added, 300);
+  assert.equal(overBytesPreview.capacityError?.code, 'termbase_too_large');
+  assert.throws(
+    () => mergeTermbaseEntries(bigExisting, bigIncoming, STAMP),
+    err => err instanceof TermbaseError && err.code === 'termbase_too_large',
+  );
 });
