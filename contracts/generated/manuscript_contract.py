@@ -20,6 +20,15 @@ ReasonValueV5 = Literal["not_a_term", "ordinary_word", "no_target_region", "foun
 REVIEW_FEATURE_VALUES: tuple[str, ...] = ("ambiguous-mention-v1",)
 ReviewFeature = Literal["ambiguous-mention-v1"]
 
+FORMAT_ENVELOPE_KIND_VALUES: tuple[str, ...] = ("srt", "csv", "tsv", "json",)
+FormatEnvelopeKind = Literal["srt", "csv", "tsv", "json"]
+
+LANGUAGE_DIRECTION_V6_VALUES: tuple[str, ...] = ("en-zh", "zh-en",)
+LanguageDirectionV6 = Literal["en-zh", "zh-en"]
+
+PARAGRAPH_PROTECTION_ORIGIN_VALUES: tuple[str, ...] = ("manual", "confirmed",)
+ParagraphProtectionOrigin = Literal["manual", "confirmed"]
+
 SEGMENTATION_VERSION_V5_VALUES: tuple[str, ...] = ("segmentation-v1", "segmentation-v1-gaps",)
 SegmentationVersionV5 = Literal["segmentation-v1", "segmentation-v1-gaps"]
 
@@ -53,8 +62,8 @@ SemanticResponseStatus = Literal["complete", "not_reviewed"]
 SEMANTIC_DECISION_KIND_VALUES: tuple[str, ...] = ("accepted", "adjusted", "ignored",)
 SemanticDecisionKind = Literal["accepted", "adjusted", "ignored"]
 
-WORKFILE_FORMAT_VALUES: tuple[str, ...] = ("wuwaterm-manuscript-v1", "wuwaterm-manuscript-v2", "wuwaterm-manuscript-v3", "wuwaterm-manuscript-v4", "wuwaterm-manuscript-v5",)
-WorkfileFormat = Literal["wuwaterm-manuscript-v1", "wuwaterm-manuscript-v2", "wuwaterm-manuscript-v3", "wuwaterm-manuscript-v4", "wuwaterm-manuscript-v5"]
+WORKFILE_FORMAT_VALUES: tuple[str, ...] = ("wuwaterm-manuscript-v1", "wuwaterm-manuscript-v2", "wuwaterm-manuscript-v3", "wuwaterm-manuscript-v4", "wuwaterm-manuscript-v5", "wuwaterm-manuscript-v6",)
+WorkfileFormat = Literal["wuwaterm-manuscript-v1", "wuwaterm-manuscript-v2", "wuwaterm-manuscript-v3", "wuwaterm-manuscript-v4", "wuwaterm-manuscript-v5", "wuwaterm-manuscript-v6"]
 
 class ContractSpan(TypedDict):
     start: int
@@ -432,6 +441,25 @@ class ContractProgress(TypedDict):
     current: int | None
     completed: list[int]
 
+class ContractFormatColumnsV6(TypedDict):
+    source: int
+    target: None | int
+
+class ContractFormatEnvelopeV6(TypedDict):
+    kind: FormatEnvelopeKind
+    raw: str
+    columns: None | ContractFormatColumnsV6
+    raw_sha256: str
+    slot_count: int
+    source_slots_sha256: str
+
+class ContractParagraphProtectionEntryV6(TypedDict):
+    target_index: int
+    target_hash: str
+    origin: ParagraphProtectionOrigin
+    source_hash: None | str
+    direction: None | LanguageDirectionV6
+
 class ContractManuscriptV1(TypedDict):
     format: Literal['wuwaterm-manuscript-v1']
     source: str
@@ -499,10 +527,29 @@ class ContractManuscriptV5(TypedDict):
     progress: ContractProgress
     review_features: list[ReviewFeature]
 
+class ContractManuscriptV6(TypedDict):
+    format: Literal['wuwaterm-manuscript-v6']
+    source: str
+    target: str
+    direction: Direction
+    alignments: None | list[ContractAlignment]
+    choices: list[ContractDocumentChoice]
+    history: list[ContractHistorySnapshotV5]
+    semantic_decisions: list[ContractSemanticDecision]
+    semantic_texts: list[ContractSemanticText]
+    semantic_history: list[ContractSemanticHistorySnapshot]
+    segments: list[ContractSegmentRecordV5]
+    segment_choice_history: list[ContractSegmentHistoryEntry]
+    progress: ContractProgress
+    review_features: list[ReviewFeature]
+    format_envelope: None | ContractFormatEnvelopeV6
+    paragraph_protection: list[ContractParagraphProtectionEntryV6]
+
 ContractManuscript = (
     ContractManuscriptV1
     | ContractManuscriptV2
     | ContractManuscriptV3
     | ContractManuscriptV4
     | ContractManuscriptV5
+    | ContractManuscriptV6
 )

@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { createCanonicalComputer, type CanonicalComputer } from '../../../lib/canonical-worker-client';
 import { leaveGuardActive, manuscriptSaveView } from '../../../lib/manuscript.js';
-import type { Choice, Draft, SemanticState, SessionBasis, Snapshot } from '../../../lib/workbench-model';
+import type { Choice, Draft, FormatEnvelopeV6, ParagraphProtectionEntry, SemanticState, SessionBasis, Snapshot } from '../../../lib/workbench-model';
 
 function unloadUrl(anchor: HTMLAnchorElement): string | null {
   if (anchor.hasAttribute('download') || anchor.target === '_blank') return null;
@@ -22,13 +22,15 @@ export function useCanonicalAndLeaveGuard(options: {
   reports: Snapshot[];
   semantic: SemanticState;
   basis: SessionBasis;
+  formatEnvelope: FormatEnvelopeV6 | null;
+  paragraphProtection: readonly ParagraphProtectionEntry[];
   importedCanonical: string | null;
   downloadedCanonical: string | null;
   resetSignal: number;
   checkInFlight: boolean;
 }) {
   const {
-    holdsWork, draft, choices, reports, semantic, basis,
+    holdsWork, draft, choices, reports, semantic, basis, formatEnvelope, paragraphProtection,
     importedCanonical, downloadedCanonical, resetSignal, checkInFlight,
   } = options;
 
@@ -49,6 +51,8 @@ export function useCanonicalAndLeaveGuard(options: {
     forReports: Snapshot[] | null;
     forSemantic: SemanticState | null;
     forBasis: SessionBasis | null;
+    forFormatEnvelope: FormatEnvelopeV6 | null;
+    forParagraphProtection: readonly ParagraphProtectionEntry[] | null;
   }>({
     value: null,
     computed: false,
@@ -57,6 +61,8 @@ export function useCanonicalAndLeaveGuard(options: {
     forReports: null,
     forSemantic: null,
     forBasis: null,
+    forFormatEnvelope: null,
+    forParagraphProtection: null,
   });
 
   useEffect(() => {
@@ -84,6 +90,8 @@ export function useCanonicalAndLeaveGuard(options: {
           forReports: null,
           forSemantic: null,
           forBasis: null,
+          forFormatEnvelope: null,
+          forParagraphProtection: null,
         }));
       }, 0);
       return () => clearTimeout(timer);
@@ -96,7 +104,7 @@ export function useCanonicalAndLeaveGuard(options: {
       || prevSavedMarkersRef.current.resetSignal !== resetSignal;
     prevSavedMarkersRef.current = { importedCanonical, downloadedCanonical, resetSignal };
     const delayMs = markersChanged ? 0 : 120;
-    const inputSnap = { draft, choices, reports, semantic, basis };
+    const inputSnap = { draft, choices, reports, semantic, basis, formatEnvelope, paragraphProtection };
     const timer = setTimeout(() => {
       const computer = canonicalComputerRef.current ?? createCanonicalComputer({ disableWorker: true });
       void computer.compute(inputSnap).then(result => {
@@ -110,18 +118,22 @@ export function useCanonicalAndLeaveGuard(options: {
           forReports: inputSnap.reports,
           forSemantic: inputSnap.semantic,
           forBasis: inputSnap.basis,
+          forFormatEnvelope: inputSnap.formatEnvelope,
+          forParagraphProtection: inputSnap.paragraphProtection,
         });
       });
     }, delayMs);
     return () => clearTimeout(timer);
-  }, [holdsWork, draft, choices, reports, semantic, basis, importedCanonical, downloadedCanonical, resetSignal]);
+  }, [holdsWork, draft, choices, reports, semantic, basis, formatEnvelope, paragraphProtection, importedCanonical, downloadedCanonical, resetSignal]);
 
   const canonicalMatchesCurrent = canonicalState.computed
     && canonicalState.forDraft === draft
     && canonicalState.forChoices === choices
     && canonicalState.forReports === reports
     && canonicalState.forSemantic === semantic
-    && canonicalState.forBasis === basis;
+    && canonicalState.forBasis === basis
+    && canonicalState.forFormatEnvelope === formatEnvelope
+    && canonicalState.forParagraphProtection === paragraphProtection;
   const canonical = canonicalMatchesCurrent ? canonicalState.value : null;
   const saveView = !holdsWork
     ? 'empty'
@@ -134,7 +146,7 @@ export function useCanonicalAndLeaveGuard(options: {
     liveLeaveGuardRef.current = () => {
       if (!holdsWork) return checkInFlight;
       const latestCanonical = !canonicalMatchesCurrent || canonicalPendingRef.current
-        ? (canonicalComputerRef.current ?? createCanonicalComputer({ disableWorker: true })).computeSync({ draft, choices, reports, semantic, basis })
+        ? (canonicalComputerRef.current ?? createCanonicalComputer({ disableWorker: true })).computeSync({ draft, choices, reports, semantic, basis, formatEnvelope, paragraphProtection })
         : canonicalState.value;
       const liveView = manuscriptSaveView({ holdsWork, canonical: latestCanonical, importedCanonical, downloadedCanonical });
       return leaveGuardActive({ view: liveView, checkInFlight });

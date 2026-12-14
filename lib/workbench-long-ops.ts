@@ -53,6 +53,8 @@ import {
   type SegmentRowSnapshotStamp,
 } from './workbench-segment-filter.ts';
 import { scalarOffset } from './workbench-model.ts';
+import { segmentParagraphs } from './tm-segment.ts';
+import { addParagraphProtection } from './workbench-protection.ts';
 import type {
   Decision, Draft, ParagraphCut, Region, SemanticDecisionCommand, SemanticDecisionResult,
   SemanticState, Span, Splice, TermCandidateRef, TermFindingRef, TermOccurrenceAction,
@@ -669,6 +671,7 @@ export function autoPropagateConfirmedSegment(
     targetText: input.targetText,
     tmEntries: input.tmEntries ?? host.currentTmEntries(),
     untouchedMachineTargetSegments: state.untouchedMachineTargetSegments,
+    paragraphProtection: state.paragraphProtection,
     semantic: state.semantic,
   });
 
@@ -708,6 +711,7 @@ export function autoPropagateConfirmedSegment(
     remember: true,
     extraPatch: (_nextSemantic, committedSerial) => ({
       untouchedMachineTargetSegments: outcome.nextUntouchedMachineTargetSegments,
+      paragraphProtection: outcome.paragraphProtection,
       lastAutoPropagate: committedSerial === null ? null : {
         undoSerial: committedSerial,
         sourceSegmentIndex: input.segmentIndex,
@@ -730,4 +734,35 @@ export function autoPropagateConfirmedSegment(
     skippedSegments: outcome.skippedSegments,
     undoSerial: serial,
   };
+}
+
+/**
+ * Records that a segment's translation was confirmed into memory: every target paragraph it covers
+ * becomes protected (origin `confirmed`, with the source hash and language pair), so a later
+ * automatic propagation can never overwrite it. This only restricts propagation; the memory entry
+ * and its confirmation count are written by the memory path itself.
+ * @returns whether the protection list changed
+ */
+export function recordConfirmedTargetProtection(
+  host: WorkbenchHost,
+  segmentIndex: number,
+  sourceText: string,
+): boolean {
+  const state = host.getState();
+  const item = segmentInputs(state.draft).items[segmentIndex];
+  if (!item) return false;
+  const paragraphs = segmentParagraphs(state.draft.target);
+  const indices: number[] = [];
+  for (const paragraph of paragraphs) {
+    if (paragraph.end > item.pair.target.core_start && paragraph.start < item.pair.target.core_end) indices.push(paragraph.index);
+  }
+  if (indices.length === 0) return false;
+  const next = addParagraphProtection(state.paragraphProtection, state.draft.target, indices, 'confirmed', {
+    source: sourceText,
+    direction: state.draft.direction,
+  });
+  if (next.length === state.paragraphProtection.length
+    && next.every((entry, i) => JSON.stringify(entry) === JSON.stringify(state.paragraphProtection[i]))) return false;
+  host.setState({ paragraphProtection: next });
+  return true;
 }

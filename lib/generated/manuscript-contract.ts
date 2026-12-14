@@ -29,6 +29,15 @@ export type ReasonValueV5 = (typeof REASON_VALUES_V5)[number];
 export const REVIEW_FEATURE_VALUES = ['ambiguous-mention-v1'] as const;
 export type ReviewFeature = (typeof REVIEW_FEATURE_VALUES)[number];
 
+export const FORMAT_ENVELOPE_KIND_VALUES = ['srt', 'csv', 'tsv', 'json'] as const;
+export type FormatEnvelopeKind = (typeof FORMAT_ENVELOPE_KIND_VALUES)[number];
+
+export const LANGUAGE_DIRECTION_V6_VALUES = ['en-zh', 'zh-en'] as const;
+export type LanguageDirectionV6 = (typeof LANGUAGE_DIRECTION_V6_VALUES)[number];
+
+export const PARAGRAPH_PROTECTION_ORIGIN_VALUES = ['manual', 'confirmed'] as const;
+export type ParagraphProtectionOrigin = (typeof PARAGRAPH_PROTECTION_ORIGIN_VALUES)[number];
+
 export const SEGMENTATION_VERSION_V5_VALUES = ['segmentation-v1', 'segmentation-v1-gaps'] as const;
 export type SegmentationVersionV5 = (typeof SEGMENTATION_VERSION_V5_VALUES)[number];
 
@@ -76,6 +85,7 @@ export const WORKFILE_FORMAT_VALUES = [
   'wuwaterm-manuscript-v3',
   'wuwaterm-manuscript-v4',
   'wuwaterm-manuscript-v5',
+  'wuwaterm-manuscript-v6',
 ] as const;
 export type WorkfileFormat = (typeof WORKFILE_FORMAT_VALUES)[number];
 
@@ -175,6 +185,12 @@ export type ContractSegmentRecordV5 = { index: number; segmentation_version: Seg
 
 export type ContractProgress = { current: number | null; completed: number[] };
 
+export type ContractFormatColumnsV6 = { source: number; target: null | number };
+
+export type ContractFormatEnvelopeV6 = { kind: FormatEnvelopeKind; raw: string; columns: null | ContractFormatColumnsV6; raw_sha256: string; slot_count: number; source_slots_sha256: string };
+
+export type ContractParagraphProtectionEntryV6 = { target_index: number; target_hash: string; origin: ParagraphProtectionOrigin; source_hash: null | string; direction: null | LanguageDirectionV6 };
+
 export type ContractManuscriptV1 = { format: "wuwaterm-manuscript-v1"; source: string; target: string; direction: Direction; alignments: null | ContractAlignment[]; choices: ContractDocumentChoice[]; history: ContractHistorySnapshotV1toV3[] };
 
 export type ContractManuscriptV2 = { format: "wuwaterm-manuscript-v2"; source: string; target: string; direction: Direction; alignments: null | ContractAlignment[]; choices: ContractDocumentChoice[]; history: ContractHistorySnapshotV1toV3[]; semantic_decisions: ContractSemanticDecision[]; semantic_texts: ContractSemanticText[]; semantic_history: ContractSemanticHistorySnapshot[] };
@@ -185,9 +201,12 @@ export type ContractManuscriptV4 = { format: "wuwaterm-manuscript-v4"; source: s
 
 export type ContractManuscriptV5 = { format: "wuwaterm-manuscript-v5"; source: string; target: string; direction: Direction; alignments: null | ContractAlignment[]; choices: ContractDocumentChoice[]; history: ContractHistorySnapshotV5[]; semantic_decisions: ContractSemanticDecision[]; semantic_texts: ContractSemanticText[]; semantic_history: ContractSemanticHistorySnapshot[]; segments: ContractSegmentRecordV5[]; segment_choice_history: ContractSegmentHistoryEntry[]; progress: ContractProgress; review_features: ReviewFeature[] };
 
+export type ContractManuscriptV6 = { format: "wuwaterm-manuscript-v6"; source: string; target: string; direction: Direction; alignments: null | ContractAlignment[]; choices: ContractDocumentChoice[]; history: ContractHistorySnapshotV5[]; semantic_decisions: ContractSemanticDecision[]; semantic_texts: ContractSemanticText[]; semantic_history: ContractSemanticHistorySnapshot[]; segments: ContractSegmentRecordV5[]; segment_choice_history: ContractSegmentHistoryEntry[]; progress: ContractProgress; review_features: ReviewFeature[]; format_envelope: null | ContractFormatEnvelopeV6; paragraph_protection: ContractParagraphProtectionEntryV6[] };
+
 export type ContractManuscript =
   | ContractManuscriptV1
   | ContractManuscriptV2
   | ContractManuscriptV3
   | ContractManuscriptV4
-  | ContractManuscriptV5;
+  | ContractManuscriptV5
+  | ContractManuscriptV6;

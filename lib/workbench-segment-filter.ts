@@ -5,6 +5,7 @@ import type { ConsistencyScanResult } from './consistency-lqa.ts';
 import { scalarLength } from './editor-coords.ts';
 import { isAmbiguousMention, sameAlignments, segmentInputs } from './long-review.ts';
 import { validAlignments, type InvalidatedAlignment } from './manuscript.js';
+import { addParagraphProtection, protectedParagraphIndices, remapParagraphProtection } from './workbench-protection.ts';
 import { core } from './segmentation.ts';
 import { diffSplice } from './semantic-run.js';
 import { judgedReport, type StructureView } from './structure-layer.ts';
@@ -33,6 +34,7 @@ import {
   type Direction,
   type Draft,
   type PairView,
+  type ParagraphProtectionEntry,
   type ScalarOffset,
   type SemanticState,
   type Snapshot,
@@ -117,6 +119,8 @@ export type AutoPropagateDraftResult = {
   skippedUnaligned: number;
   skippedSegments: AutoPropagateSkippedSegment[];
   nextUntouchedMachineTargetSegments: number[];
+  /** Protection after the propagation: every written paragraph is now protected. */
+  paragraphProtection: ParagraphProtectionEntry[];
 };
 
 export type BatchConfirmTmResult = {
@@ -1180,11 +1184,17 @@ export function applyAutoPropagateToDraft(options: {
   targetText: string;
   tmEntries?: readonly TmEntry[] | null;
   untouchedMachineTargetSegments?: readonly number[] | ReadonlySet<number> | null;
+  paragraphProtection?: readonly ParagraphProtectionEntry[] | null;
   semantic?: Pick<SemanticState, 'decisions' | 'long'> | null;
 }): AutoPropagateDraftResult {
   const { draft, sourceSegmentIndex, sourceText, targetText } = options;
   const untouchedMachineSet = toIndexSet(options.untouchedMachineTargetSegments);
   const preservedUntouched = [...untouchedMachineSet].sort((a, b) => a - b);
+  const protectedSet = protectedParagraphIndices(options.paragraphProtection, draft.target);
+  const targetParagraphsBefore = segmentParagraphs(draft.target);
+  /** Whether a slot's target paragraph is one a person edited or confirmed. */
+  const slotIsProtected = (slot: AlignedParagraphSlot): boolean => slot.targetSpan !== null
+    && overlappingParagraphIndices(targetParagraphsBefore, slot.targetSpan.start, slot.targetSpan.end).some(i => protectedSet.has(i));
   const emptyResult: AutoPropagateDraftResult = {
     draft,
     invalidated: [],
@@ -1197,6 +1207,7 @@ export function applyAutoPropagateToDraft(options: {
     skippedUnaligned: 0,
     skippedSegments: [],
     nextUntouchedMachineTargetSegments: preservedUntouched,
+    paragraphProtection: [...(options.paragraphProtection ?? [])],
   };
 
   if (!sourceText.trim() || !targetText.trim()) return emptyResult;
@@ -1259,6 +1270,11 @@ export function applyAutoPropagateToDraft(options: {
     }
 
     const hasExistingTarget = slot.targetText.trim().length > 0;
+    if (hasExistingTarget && slotIsProtected(slot)) {
+      skippedProtected += 1;
+      skippedSegments.push({ segmentIndex: slot.index, reason: 'protected_target' });
+      continue;
+    }
     if (hasExistingTarget && tmConfirmedSet.has(tmExactKey(draft.direction, slot.sourceText, slot.targetText))) {
       skippedConfirmed += 1;
       skippedSegments.push({ segmentIndex: slot.index, reason: 'already_confirmed' });
@@ -1299,25 +1315,40 @@ export function applyAutoPropagateToDraft(options: {
     appliedSegments: number[],
     invalidated: InvalidatedAlignment[],
     singleSplice: Splice | null,
-  ): AutoPropagateDraftResult => ({
-    draft: nextDraft,
-    invalidated,
-    singleSplice,
-    applied: appliedSegments.length,
-    appliedSegments,
-    skippedProtected,
-    skippedConfirmed,
-    skippedDifferentContext,
-    skippedUnaligned,
-    skippedSegments,
-    nextUntouchedMachineTargetSegments: remapUntouchedMachineAcrossAutoPropagate(
-      slots,
-      beforeTargetParagraphs,
-      nextDraft,
-      new Set(appliedSegments),
-      untouchedMachineSet,
-    ),
-  });
+  ): AutoPropagateDraftResult => {
+    const afterSlots = extractAlignedParagraphSlots(nextDraft);
+    const afterTargetParagraphs = segmentParagraphs(nextDraft.target);
+    const appliedTargetIndices = new Set<number>();
+    for (const index of appliedSegments) {
+      const span = afterSlots[index]?.targetSpan;
+      if (span) for (const paragraph of overlappingParagraphIndices(afterTargetParagraphs, span.start, span.end)) appliedTargetIndices.add(paragraph);
+    }
+    return {
+      draft: nextDraft,
+      invalidated,
+      singleSplice,
+      applied: appliedSegments.length,
+      appliedSegments,
+      skippedProtected,
+      skippedConfirmed,
+      skippedDifferentContext,
+      skippedUnaligned,
+      skippedSegments,
+      nextUntouchedMachineTargetSegments: remapUntouchedMachineAcrossAutoPropagate(
+        slots,
+        beforeTargetParagraphs,
+        nextDraft,
+        new Set(appliedSegments),
+        untouchedMachineSet,
+      ),
+      paragraphProtection: addParagraphProtection(
+        remapParagraphProtection(draft.target, nextDraft.target, options.paragraphProtection ?? [], { protectTouched: false }),
+        nextDraft.target,
+        [...appliedTargetIndices],
+        'manual',
+      ),
+    };
+  };
 
   const hasExplicitAlignments = draft.alignments !== null && draft.alignments.length > 0;
 

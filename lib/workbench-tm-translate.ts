@@ -41,6 +41,7 @@ import type {
   SegmentInput, SemanticState, SessionBasis, Span, Splice, TmRunReceipt,
 } from './workbench-model.ts';
 import { remapUntouchedMachineTargetParagraphs } from './workbench-segment-filter.ts';
+import { remapParagraphProtection } from './workbench-protection.ts';
 import {
   alignmentNotice,
   chars,
@@ -943,6 +944,9 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
       plan.pieces[item.index] = body.text;
     }
     const nextDraft: Draft = { ...workingDraft, target: nextTarget, alignments: nextAlignments };
+    // A machine write never creates protection, but existing entries must follow the paragraphs it shifts.
+    const nextProtection = remapParagraphProtection(workingDraft.target, nextTarget, curState.paragraphProtection,
+      { splice: machineSplice, protectTouched: false });
     const nextUntouchedMachine = remapUntouchedMachineTargetParagraphs(
       workingDraft.target,
       nextTarget,
@@ -1039,11 +1043,13 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
             ...(staged ? { structure: staged.structure } : {}),
             tmReceipt: nextReceipt,
             untouchedMachineTargetSegments: nextUntouchedMachine,
+            paragraphProtection: nextProtection,
             ...segmentRefsPatch,
           };
         }
         return {
           untouchedMachineTargetSegments: nextUntouchedMachine,
+          paragraphProtection: nextProtection,
           ...segmentRefsPatch,
         };
       },

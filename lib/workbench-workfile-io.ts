@@ -8,6 +8,7 @@ import {
   WORKFILE_FORMAT_V3,
   WORKFILE_FORMAT_V4,
   WORKFILE_FORMAT_V5,
+  WORKFILE_FORMAT_V6,
   compareReports,
   leaveGuardActive,
   manuscriptSaveView,
@@ -27,6 +28,7 @@ import {
 } from './structured-formats.ts';
 import type { UiLanguage } from './ui-language.ts';
 import { replaceWithStructured, replaceWithText, replaceWithWorkfile } from './workbench-document-ops.ts';
+import { formatEnvelopeOf, restoreFormatEnvelope, restoreParagraphProtection } from './workbench-protection.ts';
 import type {
   Draft, ExportArtifact, ImportFileLike, ImportOutcome, PendingStructuredImport, PendingWorkfile,
   Report, Resolution, SemanticState, Snapshot,
@@ -43,11 +45,19 @@ import {
 } from './workbench-store.ts';
 
 export function shouldConfirmImport(host: WorkbenchHost): boolean {
-  const { draft, choices, reports, semantic, basis, importedCanonical, downloadedCanonical } = host.getState();
-  const canonical = canonicalOf(draft, choices, reports, semantic, basis);
-  const holdsWork = workPresent(draft, choices, reports, semantic);
+  const { draft, choices, reports, semantic, basis, importedCanonical, downloadedCanonical, formatEnvelope, paragraphProtection } = host.getState();
+  const canonical = canonicalOf(draft, choices, reports, semantic, basis, workfileExtras(formatEnvelope, paragraphProtection));
+  const holdsWork = workPresent(draft, choices, reports, semantic, paragraphProtection, formatEnvelope);
   const saveView = manuscriptSaveView({ holdsWork, canonical, importedCanonical, downloadedCanonical });
   return leaveGuardActive({ view: saveView });
+}
+
+/** The v6 fields the canonical payload carries; manuscriptBody anchors the protection to the target. */
+function workfileExtras(
+  formatEnvelope: import('./workbench-model.ts').FormatEnvelopeV6 | null,
+  paragraphProtection: readonly import('./workbench-model.ts').ParagraphProtectionEntry[],
+) {
+  return { formatEnvelope, paragraphProtection };
 }
 
 const PLAIN_TEXT_EXT = /\.(txt|md)$/iu;
@@ -112,6 +122,7 @@ export async function importFile(host: WorkbenchHost, file?: ImportFileLike): Pr
       const parsed = parseStructuredFile(file.name, rawTextWithBom);
       const pendingStructured: PendingStructuredImport = {
         envelope: parsed.envelope,
+        formatEnvelope: formatEnvelopeOf(parsed.envelope, rawTextWithBom),
         source: parsed.source,
         target: parsed.target,
         alignments: parsed.alignments,
@@ -148,6 +159,7 @@ export async function importFile(host: WorkbenchHost, file?: ImportFileLike): Pr
         const parsed = parseStructuredJson(rawTextWithBom, file.name);
         const pendingStructured: PendingStructuredImport = {
           envelope: parsed.envelope,
+          formatEnvelope: formatEnvelopeOf(parsed.envelope, rawTextWithBom),
           source: parsed.source,
           target: parsed.target,
           alignments: parsed.alignments,
@@ -177,7 +189,7 @@ export async function importFile(host: WorkbenchHost, file?: ImportFileLike): Pr
       ...s, resolutions: s.resolutions ?? null, trusted: false,
     }));
     const withSemantic = value.format === WORKFILE_FORMAT_V2 || value.format === WORKFILE_FORMAT_V3 || value.format === WORKFILE_FORMAT_V4
-      || value.format === WORKFILE_FORMAT_V5;
+      || value.format === WORKFILE_FORMAT_V5 || value.format === WORKFILE_FORMAT_V6;
     const nextSemantic: SemanticState = {
       ...(withSemantic ? await semanticFromWorkfile(value) : emptySemantic() as SemanticState),
       long: longFromWorkfile(value),
@@ -187,13 +199,34 @@ export async function importFile(host: WorkbenchHost, file?: ImportFileLike): Pr
       host.setState({ notice: 'importChangedDuringRead' });
       return { status: 'ignored' };
     }
-    const importedBody = canonicalOf(nextDraft, nextChoices, nextReports, nextSemantic, null);
+    // v6: restore the skeleton only when it reproduces exactly; a damaged one costs the skeleton, never the translation.
+    let structuredFormat: import('./workbench-model.ts').PendingWorkfile['structuredFormat'] = null;
+    let formatEnvelope: import('./workbench-model.ts').FormatEnvelopeV6 | null = null;
+    let v6Notice: string | null = null;
+    if (value.format === WORKFILE_FORMAT_V6) {
+      const restored = restoreFormatEnvelope(value.format_envelope ?? null);
+      if (restored.status === 'restored') {
+        structuredFormat = restored.structured;
+        formatEnvelope = restored.envelope;
+      } else if (restored.status === 'rejected') {
+        v6Notice = 'manuscriptSkeletonRejected';
+      }
+    }
+    const paragraphProtection = value.format === WORKFILE_FORMAT_V6
+      ? restoreParagraphProtection(value.paragraph_protection ?? [], value.target)
+      : [];
+    const importedBody = canonicalOf(nextDraft, nextChoices, nextReports, nextSemantic, null,
+      workfileExtras(formatEnvelope, paragraphProtection));
     const pendingWorkfile: PendingWorkfile = {
       draft: nextDraft,
       choices: nextChoices,
       reports: nextReports,
       semantic: nextSemantic,
       importedBody,
+      structuredFormat,
+      formatEnvelope,
+      paragraphProtection,
+      notice: v6Notice,
     };
     if (shouldConfirmImport(host)) {
       return { status: 'needs_confirm_workfile', pendingWorkfile };
@@ -209,9 +242,10 @@ export async function importFile(host: WorkbenchHost, file?: ImportFileLike): Pr
 }
 
 export function saveWorkfile(host: WorkbenchHost): ExportArtifact | null {
-  const { draft, choices, reports, semantic, basis } = host.getState();
+  const { draft, choices, reports, semantic, basis, formatEnvelope, paragraphProtection } = host.getState();
   try {
-    const content = serializeWorkfile(manuscriptBody(draft, choices, reports, semantic, basis));
+    const content = serializeWorkfile(manuscriptBody(draft, choices, reports, semantic, basis,
+      workfileExtras(formatEnvelope, paragraphProtection)));
     host.rt.activeTypingTx = null;
     host.setState({ downloadedCanonical: content, error: null, notice: 'saved' });
     return { filename: 'wuwaterm-manuscript.json', content, mimeType: 'application/json' };
@@ -226,7 +260,7 @@ export function saveWorkfile(host: WorkbenchHost): ExportArtifact | null {
 
 export function resolveConflictingChoicesAndSave(host: WorkbenchHost): ExportArtifact | null {
   const state = host.getState();
-  const { draft, choices, reports, semantic, basis } = state;
+  const { draft, choices, reports, semantic, basis, formatEnvelope, paragraphProtection } = state;
   const cleaned = sanitizeDuplicateChoices({
     source: draft.source,
     direction: draft.direction,
@@ -247,7 +281,8 @@ export function resolveConflictingChoicesAndSave(host: WorkbenchHost): ExportArt
   host.rt.docAbort = null;
   host.rt.docGeneration += 1;
   try {
-    const content = serializeWorkfile(manuscriptBody(draft, cleaned.choices, reports, nextSemantic, basis));
+    const content = serializeWorkfile(manuscriptBody(draft, cleaned.choices, reports, nextSemantic, basis,
+      workfileExtras(formatEnvelope, paragraphProtection)));
     host.setState({
       history,
       phase: 'idle',
@@ -275,6 +310,22 @@ export function resolveConflictingChoicesAndSave(host: WorkbenchHost): ExportArt
       semantic: nextSemantic,
       error: parsed?.code === 'workfile_duplicate_choices' ? { ...parsed, saveConflict: true } : parsed,
     });
+    return null;
+  }
+}
+
+/**
+ * A compatible copy of the manuscript without the v6 skeleton and protection, for a client that cannot read v6. Its own
+ * file name, and it does not touch the current save state: the page still holds the v6 document.
+ */
+export function saveCompatibleCopy(host: WorkbenchHost): ExportArtifact | null {
+  const { draft, choices, reports, semantic, basis } = host.getState();
+  try {
+    const content = serializeWorkfile(manuscriptBody(draft, choices, reports, semantic, basis));
+    host.setState({ error: null, notice: 'savedCompatibleCopy' });
+    return { filename: 'wuwaterm-manuscript-compatible.json', content, mimeType: 'application/json' };
+  } catch (cause) {
+    host.setState({ error: errorFrom(cause, 'saveFailed') });
     return null;
   }
 }

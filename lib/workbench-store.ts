@@ -24,6 +24,7 @@ import {
   type InvalidatedAlignment,
 } from './manuscript.js';
 import { msg } from './messages.ts';
+import { paragraphProtectionForSave } from './workbench-protection.ts';
 import { CAPABILITY_TRANSLATION_CONTEXT } from './semantic-review.js';
 import { longHoldsWork } from './semantic-state.js';
 import type { StructureState } from './structure-layer.ts';
@@ -36,7 +37,7 @@ import type { UiLanguage } from './ui-language.ts';
 import { semanticWorkfileParts } from './workbench-persistence.ts';
 import type {
   AutoPropagateFeedback, Choice, DocumentCheckpoint, DocumentPhase, Draft, DraftEditSplices, ErrorState,
-  LongCtx, LongState, NoticeState, Pair, PairView, PromptReferenceItem, PromptReferenceRecord, PromptReferencesData,
+  FormatEnvelopeV6, LongCtx, LongState, NoticeState, Pair, PairView, ParagraphProtectionEntry, PromptReferenceItem, PromptReferenceRecord, PromptReferencesData,
   Resolution, RunItem, RunKind, RunState, SemanticActionRecord, SemanticState, SessionBasis, Snapshot, Span,
   TmRunReceipt, TranslationRetrievalMode, Undo,
 } from './workbench-model.ts';
@@ -204,8 +205,15 @@ export type WorkbenchSnapshot = {
   documentPromptReference: PromptReferenceRecord | null;
   /** Session-only prompt-references records keyed by 0-based segment index; never persisted. */
   segmentPromptReferences: Record<number, PromptReferenceRecord>;
-  /** Session-only structured localization format envelope (SRT/CSV/TSV/KV JSON); never written to workfiles or browser storage. */
+  /** Session-only parsed structured localization skeleton (SRT/CSV/TSV/KV JSON); its persisted form is `formatEnvelope`. Never written to browser storage. */
   structuredFormat: StructuredFormatEnvelope | null;
+  /**
+   * The persisted form of `structuredFormat` (the v6 format envelope), with its content digests computed once when the
+   * skeleton was imported or its columns changed, never per keystroke. Session state; written only to a saved v6 file.
+   */
+  formatEnvelope: FormatEnvelopeV6 | null;
+  /** Target paragraphs a person edited or confirmed; automatic propagation never overwrites them (v6 paragraph protection). */
+  paragraphProtection: ParagraphProtectionEntry[];
   /** Session-only 0-based target paragraph indices written by machine translation and still untouched (whitelist; carried in undo/redo, never persisted). */
   untouchedMachineTargetSegments: readonly number[];
   /** Session-only toggle: auto-propagate confirmed segment translations to untouched same-context identical segments (default ON). */
@@ -489,9 +497,25 @@ export function cleanSnapshot(snapshot: Snapshot) {
  * `basis` is the session basis, so a record whose result another live response superseded is written stale.
  * Throws long_state_out_of_sync when the long state does not line up with the segments.
  */
-export function manuscriptBody(nextDraft: Draft, nextChoices: Choice[], nextReports: Snapshot[], semantic: SemanticState, basis: SessionBasis) {
+export function manuscriptBody(
+  nextDraft: Draft,
+  nextChoices: Choice[],
+  nextReports: Snapshot[],
+  semantic: SemanticState,
+  basis: SessionBasis,
+  extras: { formatEnvelope?: FormatEnvelopeV6 | null; paragraphProtection?: readonly ParagraphProtectionEntry[] } = {},
+) {
   const parts = workfileParts(semantic.long, nextDraft, { basis });
-  const base = { ...nextDraft, choices: nextChoices, history: nextReports.map(cleanSnapshot), ...parts };
+  const base = {
+    ...nextDraft,
+    choices: nextChoices,
+    history: nextReports.map(cleanSnapshot),
+    ...parts,
+    // Empty extras write no key, so an ordinary manuscript keeps its lower format and its exact bytes.
+    ...(extras.formatEnvelope ? { format_envelope: extras.formatEnvelope } : {}),
+    // Anchored the same way for the leave guard and for a save, so the two can never disagree.
+    ...(extras.paragraphProtection?.length ? { paragraph_protection: paragraphProtectionForSave(extras.paragraphProtection, nextDraft.target) } : {}),
+  };
   return semanticWorkfileParts(base, semantic);
 }
 
@@ -500,15 +524,31 @@ export function manuscriptBody(nextDraft: Draft, nextChoices: Choice[], nextRepo
  * semantic decisions and results, and the long-mode records, choices and choice history. One predicate for the save
  * state, clearing and a received draft, so they cannot disagree.
  */
-export function workPresent(draft: Draft, choices: Choice[], reports: Snapshot[], semantic: SemanticState): boolean {
+export function workPresent(
+  draft: Draft,
+  choices: Choice[],
+  reports: Snapshot[],
+  semantic: SemanticState,
+  protection: readonly ParagraphProtectionEntry[] = [],
+  envelope: FormatEnvelopeV6 | null = null,
+): boolean {
   return recoverableWorkPresent({ ...draft, choices, reports })
     || semantic.decisions.length > 0
     || semantic.results.length > 0
+    || protection.length > 0
+    || envelope !== null
     || longHoldsWork(semantic.long);
 }
 
-export function canonicalOf(nextDraft: Draft, nextChoices: Choice[], nextReports: Snapshot[], semantic: SemanticState, basis: SessionBasis): string | null {
-  try { return canonicalManuscript(manuscriptBody(nextDraft, nextChoices, nextReports, semantic, basis)); } catch { return null; }
+export function canonicalOf(
+  nextDraft: Draft,
+  nextChoices: Choice[],
+  nextReports: Snapshot[],
+  semantic: SemanticState,
+  basis: SessionBasis,
+  extras: { formatEnvelope?: FormatEnvelopeV6 | null; paragraphProtection?: readonly ParagraphProtectionEntry[] } = {},
+): string | null {
+  try { return canonicalManuscript(manuscriptBody(nextDraft, nextChoices, nextReports, semantic, basis, extras)); } catch { return null; }
 }
 
 export function isRunActive(run: RunState, pairTranslating: number | null = null): boolean {

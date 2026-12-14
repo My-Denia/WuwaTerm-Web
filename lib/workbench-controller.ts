@@ -79,6 +79,7 @@ import {
   restoreTermHistoryEntry as longRestoreTermHistoryEntry,
   reviseSegmentText as longReviseSegmentText,
   runStructureChecks as longRunStructureChecks,
+  recordConfirmedTargetProtection as longRecordConfirmedTargetProtection,
   runTargetedReview as longRunTargetedReview,
   segmentTargetCore as longSegmentTargetCore,
   selectLongSegment as longSelectLongSegment,
@@ -130,6 +131,7 @@ import {
   remapUntouchedMachineTargetParagraphs,
   type SegmentRowSnapshotStamp,
 } from './workbench-segment-filter.ts';
+import { paragraphProtectionNeeded, remapParagraphProtection } from './workbench-protection.ts';
 import {
   hasResumableTranslate as tmHasResumableTranslate,
   sendTranslate,
@@ -146,6 +148,7 @@ import {
   exportTxt as ioExportTxt,
   importFile as ioImportFile,
   resolveConflictingChoicesAndSave as ioResolveConflictsAndSave,
+  saveCompatibleCopy as ioSaveCompatibleCopy,
   saveWorkfile as ioSaveWorkfile,
   shouldConfirmImport as ioShouldConfirmImport,
 } from './workbench-workfile-io.ts';
@@ -294,6 +297,8 @@ export class WorkbenchController {
       documentPromptReference: null,
       segmentPromptReferences: {},
       structuredFormat: null,
+      formatEnvelope: null,
+      paragraphProtection: [],
       untouchedMachineTargetSegments: [],
       autoPropagateOnConfirm: true,
       lastAutoPropagate: null,
@@ -483,6 +488,8 @@ export class WorkbenchController {
     this.setState({
       alignmentInvalidations: [],
       structuredFormat: null,
+      formatEnvelope: null,
+      paragraphProtection: [],
       untouchedMachineTargetSegments: [],
       ...nextPatch,
       phase: 'idle',
@@ -523,7 +530,7 @@ export class WorkbenchController {
     this.rt.composition = null;
     this.rt.future = [];
     const serial = ++this.rt.historySerial;
-    const { draft, choices, imported, semantic, history, alignmentInvalidations: invalidations, untouchedMachineTargetSegments } = this.state;
+    const { draft, choices, imported, semantic, history, alignmentInvalidations: invalidations, formatEnvelope, paragraphProtection, untouchedMachineTargetSegments } = this.state;
     return {
       serial,
       history: [...history.slice(-(MAX_UNDO - 1)), {
@@ -533,6 +540,8 @@ export class WorkbenchController {
         semantic,
         serial,
         invalidations,
+        formatEnvelope: formatEnvelope ?? null,
+        paragraphProtection: paragraphProtection ? [...paragraphProtection] : [],
         untouchedMachineTargetSegments: [...untouchedMachineTargetSegments],
       }],
     };
@@ -543,7 +552,7 @@ export class WorkbenchController {
     this.rt.composition = null;
     this.rt.future = [];
     const serial = ++this.rt.historySerial;
-    const { draft, choices, imported, reports, semantic, history, documentCheckpoint, alignmentInvalidations: invalidations, structuredFormat, untouchedMachineTargetSegments } = this.state;
+    const { draft, choices, imported, reports, semantic, history, documentCheckpoint, alignmentInvalidations: invalidations, structuredFormat, formatEnvelope, paragraphProtection, untouchedMachineTargetSegments } = this.state;
     const saved: UndoEntry = {
       draft,
       choices,
@@ -554,10 +563,12 @@ export class WorkbenchController {
       replacedDocument: true,
       invalidations,
       structuredFormat,
+      formatEnvelope: formatEnvelope ?? null,
+      paragraphProtection: paragraphProtection ? [...paragraphProtection] : [],
       untouchedMachineTargetSegments: [...untouchedMachineTargetSegments],
     };
     const nextHistory = [...history.slice(-(MAX_UNDO - 1)), saved];
-    const checkpoint = kind && workPresent(draft, choices, reports, semantic)
+    const checkpoint = kind && workPresent(draft, choices, reports, semantic, paragraphProtection, formatEnvelope)
       ? { entry: saved, kind, createdAt: this.clock.now() }
       : documentCheckpoint;
     return { history: nextHistory, checkpoint };
@@ -628,11 +639,22 @@ export class WorkbenchController {
           ),
         }
       : {};
+    const autoRemappedProtection = next && next !== before.draft && next.target !== before.draft.target && extra.paragraphProtection === undefined
+      ? {
+          paragraphProtection: remapParagraphProtection(
+            before.draft.target,
+            next.target,
+            before.paragraphProtection,
+            { splice: splices?.target ?? null, protectTouched: paragraphProtectionNeeded(before) },
+          ),
+        }
+      : {};
     this.setState({
       history,
       draft: nextDraft,
       semantic: nextSemantic,
       ...autoRemappedMachine,
+      ...autoRemappedProtection,
       ...(invalidated && invalidated.length ? { alignmentInvalidations: appendInvalidations(before.alignmentInvalidations, invalidated) } : {}),
       sourceDirtyForTranslation,
       phase,
@@ -941,6 +963,10 @@ export class WorkbenchController {
   replacementNeedsConfirm(): boolean { return ioShouldConfirmImport(this.host); }
   importFile(file?: ImportFileLike): Promise<ImportOutcome> { return ioImportFile(this.host, file); }
   save(): ExportArtifact | null { return ioSaveWorkfile(this.host); }
+  saveCompatibleCopy(): ExportArtifact | null { return ioSaveCompatibleCopy(this.host); }
+  recordConfirmedTargetProtection(segmentIndex: number, sourceText: string): boolean {
+    return longRecordConfirmedTargetProtection(this.host, segmentIndex, sourceText);
+  }
   resolveConflictingChoicesAndSave(): ExportArtifact | null { return ioResolveConflictsAndSave(this.host); }
   exportProseTxt(): ExportArtifact { return ioExportProseTxt(this.host); }
   exportTxt(): ExportArtifact { return ioExportTxt(this.host); }

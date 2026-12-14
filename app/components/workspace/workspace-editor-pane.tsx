@@ -65,6 +65,7 @@ type Props = {
   onImportFile: (file?: File) => void;
   onClearDraft: () => void;
   onSave: () => void;
+  onSaveCompatible: () => void;
   onResolveConflictsAndSave: () => void;
   onExportProseTxt: () => void;
   onExportTxt: () => void;
@@ -126,6 +127,7 @@ export function WorkspaceEditorPane({
   onImportFile,
   onClearDraft,
   onSave,
+  onSaveCompatible,
   onResolveConflictsAndSave,
   onExportProseTxt,
   onExportTxt,
@@ -461,6 +463,9 @@ export function WorkspaceEditorPane({
         <div className="draft-primary-actions">
           <button type="button" className="secondary-button" onClick={onClearDraft} disabled={!holdsWork}>{m.review.clearDraft}</button>
           <button type="button" className="secondary-button" onClick={onSave}>{m.review.save}</button>
+          {(snapshot.formatEnvelope || snapshot.paragraphProtection.length > 0) && (
+            <button type="button" className="secondary-button" onClick={onSaveCompatible} title={m.review.saveCompatibleHint}>{m.review.saveCompatible}</button>
+          )}
           <button type="button" className="secondary-button" onClick={() => fileBox.current?.click()}>{m.review.import}</button>
           {documentCheckpoint && <button type="button" className="secondary-button" onClick={() => doc.restoreDocumentCheckpoint()}>{m.review.restoreCheckpoint}</button>}
         </div>
