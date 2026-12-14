@@ -489,14 +489,12 @@ export async function runSubtitleQa(
   const onExternalAbort = () => abort.abort();
   options.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
-  const preset = options.preset ?? effectiveSubtitleQaPreset(state);
+  const startEffectivePreset = effectiveSubtitleQaPreset(state);
+  const preset = options.preset ?? startEffectivePreset;
   const mineEpoch = host.rt.documentEpoch;
   const mineSourceRev = state.sourceRevision;
   const mineTargetRev = state.targetRevision;
   host.setState({
-    ...(options.preset !== undefined && state.subtitleQaPresetChoice !== options.preset
-      ? { subtitleQaPresetChoice: options.preset }
-      : {}),
     subtitleQa: {
       ...emptySubtitleQa(),
       phase: 'running',
@@ -509,6 +507,17 @@ export async function runSubtitleQa(
     },
   });
 
+  const isQaStillCurrent = (): boolean => {
+    const live = host.getState();
+    return !host.rt.disposed
+      && !abort.signal.aborted
+      && host.rt.subtitleQaSeq === seq
+      && host.rt.documentEpoch === mineEpoch
+      && live.structuredFormat === structuredFormat
+      && live.draft === draft
+      && effectiveSubtitleQaPreset(live) === startEffectivePreset;
+  };
+
   try {
     const data = await runSubtitleQaDocument(structuredFormat, draft.target, {
       sourceText: draft.source,
@@ -518,16 +527,7 @@ export async function runSubtitleQa(
       ...(options.reportUntranslated !== undefined ? { reportUntranslated: options.reportUntranslated } : {}),
       signal: abort.signal,
     });
-    const live = host.getState();
-    if (
-      host.rt.disposed
-      || abort.signal.aborted
-      || host.rt.subtitleQaSeq !== seq
-      || host.rt.documentEpoch !== mineEpoch
-      || live.structuredFormat !== structuredFormat
-      || live.draft !== draft
-      || effectiveSubtitleQaPreset(live) !== preset
-    ) {
+    if (!isQaStillCurrent()) {
       return null;
     }
     host.setState({
@@ -545,16 +545,7 @@ export async function runSubtitleQa(
     });
     return data;
   } catch (cause) {
-    const live = host.getState();
-    if (
-      host.rt.disposed
-      || abort.signal.aborted
-      || host.rt.subtitleQaSeq !== seq
-      || host.rt.documentEpoch !== mineEpoch
-      || live.structuredFormat !== structuredFormat
-      || live.draft !== draft
-      || effectiveSubtitleQaPreset(live) !== preset
-    ) {
+    if (!isQaStillCurrent()) {
       return null;
     }
     const parsedError = errorFrom(cause, 'structured_kernel_unavailable');

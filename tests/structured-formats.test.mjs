@@ -27,7 +27,7 @@ import {
   truncateUtf8Bytes,
   validateStructuredSlots,
 } from '../lib/structured-formats.ts';
-import { createWorkbenchController, currentSubtitleQaView } from '../lib/workbench-controller.ts';
+import { createWorkbenchController, currentSubtitleQaView, effectiveSubtitleQaPreset } from '../lib/workbench-controller.ts';
 import { captureSegmentRowSnapshotStamp } from '../lib/workbench-segment-filter.ts';
 import { scalarOffset } from '../lib/workbench-model.ts';
 
@@ -617,5 +617,29 @@ test('WorkbenchController unifies Subtitle QA freshness, invalidates in-flight p
   assert.equal(exportedAfterEdit.content.includes('OLD_STALE_NOTE'), false, 'stale consistencyScan notes must be excluded');
   assert.equal(exportedAfterEdit.content.includes('未闭合'), false, 'stale deferred layer1 notes must not leak onto edited segment');
   assert.ok(exportedAfterEdit.content.includes('译文缺少数字'), 'freshly recomputed Layer 1 note on untouched segment 1 must be preserved');
+
+  // Auto QA never pins `subtitleQaPresetChoice`: switching direction from en -> zh follows `latin_standard` -> `cjk_standard`
+  // and catches 16-20 CPS cues that pass Latin (20 CPS) but exceed CJK (15 CPS).
+  const dirDoc = createWorkbenchController({ post: async () => { throw new Error('unexpected network call'); } });
+  const oneSecSrt = '1\n00:00:01,000 --> 00:00:02,000\nLine one.\n';
+  assert.equal((await dirDoc.importFile(fileFromText('dir-follow.srt', oneSecSrt))).status, 'imported');
+  dirDoc.editText('target', '一二三四五六七八九十一二三四五六七八'); // 18 chars / 1s = 18 CPS
+  assert.equal(dirDoc.getSnapshot().draft.direction, 'en');
+  assert.equal(effectiveSubtitleQaPreset(dirDoc.getSnapshot()), 'latin_standard');
+  const enQa = await dirDoc.runSubtitleQa();
+  assert.ok(enQa);
+  assert.equal(enQa.preset, 'latin_standard');
+  assert.equal(enQa.findings.some(f => f.code === 'cps_exceeded'), false);
+  assert.equal(dirDoc.getSnapshot().subtitleQaPresetChoice, null, 'automatic QA must not lock preset choice');
+
+  dirDoc.setDirection('zh');
+  assert.equal(effectiveSubtitleQaPreset(dirDoc.getSnapshot()), 'cjk_standard');
+  assert.deepEqual(currentSubtitleQaView(dirDoc.getSnapshot()), { status: 'loading', preset: 'cjk_standard' });
+  const zhQa = await dirDoc.runSubtitleQa();
+  assert.ok(zhQa);
+  assert.equal(zhQa.preset, 'cjk_standard');
+  assert.equal(zhQa.findings.some(f => f.code === 'cps_exceeded'), true, '18 CPS must be flagged after switching direction to zh');
+  assert.equal(currentSubtitleQaView(dirDoc.getSnapshot()).status, 'ready');
+  dirDoc.dispose();
   doc.dispose();
 });

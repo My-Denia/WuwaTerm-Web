@@ -341,7 +341,7 @@ export function DocumentWorkspace() {
   useEffect(() => {
     if (quick || snapshot.structuredFormat?.kind !== 'srt') return;
     const abort = new AbortController();
-    void doc.runSubtitleQa({ preset: subtitleQaPreset, signal: abort.signal });
+    void doc.runSubtitleQa({ signal: abort.signal });
     return () => {
       abort.abort();
     };
