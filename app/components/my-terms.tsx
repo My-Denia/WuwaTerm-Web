@@ -150,7 +150,8 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
 
   useEffect(() => {
     if (!draftSeed || !open) return;
-    const focusTarget = draftSeed.source && !draftSeed.target ? targetInput.current : sourceInput.current;
+    const sourceFitsLimit = scalars(draftSeed.source) <= TERMBASE_LIMITS.source.max;
+    const focusTarget = draftSeed.source && !draftSeed.target && sourceFitsLimit ? targetInput.current : sourceInput.current;
     focusTarget?.focus();
     focusTarget?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }, [draftSeed, open]);

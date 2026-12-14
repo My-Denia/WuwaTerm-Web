@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { TERMBASE_LIMITS } from '../../../lib/generated/termbase-contract';
 import { fill, msg } from '../../../lib/messages';
 import {
   inferDirection,
@@ -117,6 +118,38 @@ export function useTermbaseWorkspace(options: {
     });
   }, [promoteToTermbase, effectiveTermbaseDirection]);
 
+  const seedLocalizedTermbaseDraft = useCallback((item: { sourceLang: 'zh' | 'en'; query: string }) => {
+    // Hard isolation (ADR 0021 / ADR 0028): only Chinese or English surfaces may prefill wuwaterm-termbase-v1.
+    if (item.sourceLang !== 'zh' && item.sourceLang !== 'en') return;
+    const trimmed = item.query.trim();
+    if (!trimmed) return;
+    const m = msg(lang);
+    const targetDirection: TermbaseDirection = item.sourceLang === 'zh' ? 'en' : 'zh';
+    termbaseSeq.current += 1;
+    const seedKey = termbaseSeq.current;
+    setTermbaseOpen(true);
+    if (!quick) onOpenTermsInspector();
+    // Never silently truncate a >120-scalar query; preserve the full text and tell the user to shorten it manually.
+    setTermbaseDraftSeed({
+      key: seedKey,
+      source: trimmed,
+      target: '',
+      direction: targetDirection,
+      kind: 'community_term',
+      note: '',
+    });
+    const scalarCount = Array.from(trimmed).length;
+    if (scalarCount > TERMBASE_LIMITS.source.max) {
+      emitTermbaseFeedback('error', fill(m.termbase.errors.prefillSourceTooLong, {
+        field: m.termbase.fieldSource,
+        current: scalarCount,
+        max: TERMBASE_LIMITS.source.max,
+      }));
+    } else {
+      emitTermbaseFeedback('notice', m.termbase.notices.prefilled);
+    }
+  }, [lang, quick, onOpenTermsInspector, emitTermbaseFeedback]);
+
   return {
     termbaseEntries,
     setTermbaseEntries,
@@ -127,5 +160,6 @@ export function useTermbaseWorkspace(options: {
     effectiveTermbaseDirection,
     promoteToTermbase,
     promoteSelectionToTermbase,
+    seedLocalizedTermbaseDraft,
   };
 }

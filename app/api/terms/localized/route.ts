@@ -14,5 +14,6 @@ export async function GET(request: Request): Promise<Response> {
     query: parsed.query,
     sourceLang: parsed.sourceLang,
     limit: parsed.limit,
+    match: parsed.match,
   });
 }
