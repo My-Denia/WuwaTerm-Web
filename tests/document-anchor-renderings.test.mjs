@@ -1162,6 +1162,20 @@ test('PR #135 regressions: pair-level edit authority (including partial_tail), c
       { source: '秧秧', target: 'Yangyang', authority: 'auto' },
     ]);
 
+    // Official prompt reference pre-filtering must enforce word boundaries so `Star` never
+    // false-matches inside a human edit `Starlight` (otherwise WASM substring match would emit `星 -> Star (auto)`).
+    const boundaryAcc = createEstablishedRenderingAccumulator({ direction: 'en' });
+    await boundaryAcc.addSegment({
+      source: '星：出发。',
+      target: 'Starlight: Go.',
+      authority: 'human',
+      baselineTarget: 'Star: Go.',
+      promptReferences: [{ kind: 'dictionary_reference', source: '星', zh: '星', en: 'Star' }],
+    });
+    assert.deepEqual(boundaryAcc.project({ longDocLedger: true }), [
+      { source: '星', target: 'Starlight', authority: 'human' },
+    ]);
+
     // partial_tail: edited MT prefix promotes only the edited pair (`心 -> Xin`), while untouched
     // `黑海岸 -> Black Shores` remains `auto`; explicitly confirming seg0 in TM promotes all pairs to `human`.
     const pad = '甲'.repeat(1_050);
@@ -1434,5 +1448,58 @@ test('async WASM anchorExtract failure degrades safely without poisoning cache, 
   } finally {
     setSharedTextKernelClientOverride(null);
     raceCtrl.dispose();
+  }
+
+  // 3. Revoking personal reference sharing consent while async WASM anchorExtract is in flight
+  //    must strip user_glossary_references and memory_references before POST.
+  const consentPosted = [];
+  let releaseConsentExtract;
+  const consentCtrl = createWorkbenchController({
+    initialCapabilities: [CAPABILITY_TRANSLATION_CONTEXT, CAPABILITY_USER_MEMORY_CONTEXT],
+    initialMode: 'manuscript',
+    getTermbaseEntries: () => [{
+      id: 'tb-privacy',
+      source: '心',
+      target: 'Hsin',
+      direction: 'en',
+      kind: 'preferred_term',
+      note: 'test-note',
+      updated_at: '2026-12-14T00:00:00Z',
+    }],
+    getTmEntries: () => [{
+      id: 'tm-privacy',
+      direction: 'en',
+      source_text: seg1,
+      target_text: 'Hsin kept moving forward.',
+      origin: 'human_confirmed',
+      updated_at: '2026-12-14T00:00:00Z',
+    }],
+    post: async (_path, body) => {
+      consentPosted.push(body);
+      const reply = { kind: 'llm', text: 'Hsin kept moving.', direction: 'en', dictionary_miss: false, request_id: 'req-consent' };
+      return { response: json(reply), value: reply };
+    },
+  });
+  consentCtrl.setSendUserMemoryReferences(true);
+  consentCtrl.edit({ source: fullSource, target: 'Hsin: Ready.', direction: 'en', alignments });
+  setSharedTextKernelClientOverride({
+    anchorExtract: () => new Promise(resolve => {
+      releaseConsentExtract = () => resolve({ ok: true, result: { ok: true, data: [{ headings: [], renderings: [['心', 'Hsin']], bounded: [['心', 'Hsin']] }] } });
+    }),
+  });
+  try {
+    const inflight = consentCtrl.translatePair(1);
+    consentCtrl.setSendUserMemoryReferences(false);
+    releaseConsentExtract();
+    await inflight;
+    assert.equal(consentPosted.length, 1);
+    assert.equal(consentPosted[0].context.user_glossary_references, undefined);
+    assert.equal(consentPosted[0].context.memory_references, undefined);
+    assert.deepEqual(consentPosted[0].context.document_anchor?.established_renderings, [
+      { source: '心', target: 'Hsin' },
+    ]);
+  } finally {
+    setSharedTextKernelClientOverride(null);
+    consentCtrl.dispose();
   }
 });

@@ -594,40 +594,46 @@ export async function buildUserMemoryContext(
   },
 ): Promise<Record<string, unknown>> {
   const extra: Record<string, unknown> = {};
-  const { usePrecedents, sendUserMemoryReferences, entityProfiles } = host.getState();
+  const initialState = host.getState();
   const longDocLedger = options.longDocLedger === true;
-  if (usePrecedents) {
+  if (initialState.usePrecedents) {
     if (options.docSegments && options.currentSegmentIndex !== undefined) {
       const sectionPath = options.sectionPath ?? extractSectionPath(options.docSegments, options.currentSegmentIndex);
       const base = extractDocumentAnchorBase(options.docSegments, options.currentSegmentIndex, {
         longDocLedger,
         sectionPath,
-        entityProfiles: longDocLedger ? entityProfiles : undefined,
+        entityProfiles: longDocLedger ? initialState.entityProfiles : undefined,
       });
       if (base !== null) {
         const renderings = options.projectEstablishedRenderings
           ? await options.projectEstablishedRenderings(base.remainingRenderingScalars)
           : (options.establishedRenderings ?? []);
-        const anchor = finalizeDocumentAnchor(base, renderings, {
-          longDocLedger,
-          currentSource: options.docSegments[options.currentSegmentIndex] ?? options.coreText,
-        });
-        if (anchor !== null) extra.document_anchor = anchor;
+        // Re-read live preferences after awaiting WASM so revoking precedents mid-flight
+        // never leaks document anchors into the outgoing request.
+        if (host.getState().usePrecedents) {
+          const anchor = finalizeDocumentAnchor(base, renderings, {
+            longDocLedger,
+            currentSource: options.docSegments[options.currentSegmentIndex] ?? options.coreText,
+          });
+          if (anchor !== null) extra.document_anchor = anchor;
+        }
       }
-    } else if (longDocLedger && entityProfiles.length > 0) {
+    } else if (longDocLedger && initialState.entityProfiles.length > 0) {
       const anchor = extractDocumentAnchor(
         [options.coreText],
         0,
         [],
         {
           longDocLedger: true,
-          entityProfiles,
+          entityProfiles: initialState.entityProfiles,
         },
       );
       if (anchor !== null) extra.document_anchor = anchor;
     }
   }
-  if (!sendUserMemoryReferences) return extra;
+  // Re-read live sharing consent after any async anchor extraction so opting out
+  // mid-flight never attaches personal glossary or TM entries to the POST body.
+  if (!host.getState().sendUserMemoryReferences) return extra;
 
   const termbaseEntries = host.currentTermbaseEntries();
   if (termbaseEntries.length > 0) {
@@ -645,6 +651,24 @@ export async function buildUserMemoryContext(
     if (memoryRefs.length > 0) extra.memory_references = memoryRefs;
   }
   return extra;
+}
+
+function applyLiveContextConsent(
+  host: WorkbenchHost,
+  contextPayload: Record<string, unknown>,
+): void {
+  const ctx = contextPayload.context;
+  if (!ctx || typeof ctx !== 'object') return;
+  const liveState = host.getState();
+  const mutable = ctx as Record<string, unknown>;
+  if (!liveState.sendUserMemoryReferences) {
+    delete mutable.user_glossary_references;
+    delete mutable.memory_references;
+  }
+  if (!liveState.usePrecedents) {
+    delete mutable.precedents;
+    delete mutable.document_anchor;
+  }
 }
 
 export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: AbortSignal, generation: number, epoch: number): Promise<void> {
@@ -894,6 +918,7 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
     host.commit({ semantic: x => x, notice: 'sem:translateTargetChanged', remember: false });
     return;
   }
+  applyLiveContextConsent(host, contextPayload);
   const fitted = fitRequestBody({
     text: coreText,
     to: plan.direction,
@@ -1737,6 +1762,7 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
           },
         }
       : {};
+    applyLiveContextConsent(host, context);
     const fitted = fitRequestBody({
       text: view.sCore,
       to: d.direction,

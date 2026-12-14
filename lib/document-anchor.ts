@@ -678,10 +678,20 @@ function utf8ByteLength(text: string): number {
   return UTF8_ENCODER.encode(text).length;
 }
 
+function hasExactSurfaceMatch(haystack: string | null, needle: string): boolean {
+  if (!haystack || !needle) return false;
+  for (const hit of haystack.matchAll(buildSurfaceRegExp(needle, true))) {
+    if (hit[0] === needle) return true;
+  }
+  return false;
+}
+
 function buildOfficialPairs(
   refs: readonly EstablishedRenderingPromptRef[] | null | undefined,
   direction: 'en' | 'zh',
   maxSide: number,
+  sourceText: string,
+  targetText: string,
 ): RenderingPair[] {
   if (!Array.isArray(refs) || refs.length === 0) return [];
   const ranked = refs
@@ -696,20 +706,13 @@ function buildOfficialPairs(
     const rawTgt = trimUnicode(cleanControlText(direction === 'en' ? ref.en : ref.zh));
     if (!rawSrc || !rawTgt) continue;
     if (scalarCount(rawSrc) > maxSide || scalarCount(rawTgt) > maxSide) continue;
+    if (!hasExactSurfaceMatch(sourceText, rawSrc) || !hasExactSurfaceMatch(targetText, rawTgt)) continue;
     const key = `${rawSrc}\u0000${rawTgt}`;
     if (seen.has(key)) continue;
     seen.add(key);
     out.push([rawSrc, rawTgt]);
   }
   return out;
-}
-
-function hasExactSurfaceInBaseline(baselineText: string | null, needle: string): boolean {
-  if (!baselineText || !needle) return false;
-  for (const hit of baselineText.matchAll(buildSurfaceRegExp(needle, true))) {
-    if (hit[0] === needle) return true;
-  }
-  return false;
 }
 
 async function extractWasmAnchorRenderingsBatch(
@@ -926,20 +929,33 @@ export function createEstablishedRenderingAccumulator(
       const baselineText = typeof segment.baselineTarget === 'string' && segment.baselineTarget.trim()
         ? cleanControlText(segment.baselineTarget)
         : null;
-      const officialPairs = buildOfficialPairs(segment.promptReferences, options.direction, maxSide);
+      const mainOfficialPairs = buildOfficialPairs(
+        segment.promptReferences,
+        options.direction,
+        maxSide,
+        sourceText,
+        targetText,
+      );
       const mainReqIdx = wasmRequests.length;
       wasmRequests.push({
         source_text: sourceText,
         target_text: targetText,
-        ...(officialPairs.length > 0 ? { official_pairs: officialPairs } : {}),
+        ...(mainOfficialPairs.length > 0 ? { official_pairs: mainOfficialPairs } : {}),
       });
       let baselineReqIdx: number | null = null;
       if (segmentAuthority === 'human' && baselineText !== null) {
+        const baselineOfficialPairs = buildOfficialPairs(
+          segment.promptReferences,
+          options.direction,
+          maxSide,
+          sourceText,
+          baselineText,
+        );
         baselineReqIdx = wasmRequests.length;
         wasmRequests.push({
           source_text: sourceText,
           target_text: baselineText,
-          ...(officialPairs.length > 0 ? { official_pairs: officialPairs } : {}),
+          ...(baselineOfficialPairs.length > 0 ? { official_pairs: baselineOfficialPairs } : {}),
         });
       }
       prepared.push({
@@ -996,7 +1012,7 @@ export function createEstablishedRenderingAccumulator(
             if (baselineTargets.has(itemTarget)) {
               itemAuthority = 'auto';
             }
-          } else if (hasExactSurfaceInBaseline(item.baselineText, itemTarget)) {
+          } else if (hasExactSurfaceMatch(item.baselineText, itemTarget)) {
             // Baseline could not pair this source (e.g. line-count mismatch before a newline-only fix),
             // and the candidate target already appeared verbatim in the baseline: keep it `auto`.
             itemAuthority = 'auto';

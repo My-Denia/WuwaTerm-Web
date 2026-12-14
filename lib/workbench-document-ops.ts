@@ -899,6 +899,14 @@ export async function translateInReviewDocument(host: WorkbenchHost, options: { 
         })
       : {};
     if (host.rt.disposed || abort.signal.aborted || host.rt.docGeneration !== mine) return;
+    const prePostState = host.getState();
+    if (!prePostState.sendUserMemoryReferences) {
+      delete userMemory.user_glossary_references;
+      delete userMemory.memory_references;
+    }
+    if (!prePostState.usePrecedents) {
+      delete userMemory.document_anchor;
+    }
     const context = contextOn
       ? {
           context: {
