@@ -4,6 +4,16 @@
 // Lazily loads, verifies, and caches a single WuwaTermTextKernel instance.
 // Zero React imports.
 import {
+  acquireFormatsDocument,
+  createKernelSessions,
+  exportFormatsFromSession,
+  planLqaSession,
+  planLqaWithSnapshot,
+  reconfigureFormatsSession,
+  releaseFormatsSession,
+  scanLqaSession,
+} from './kernel-sessions.ts';
+import {
   CONSISTENCY_LQA_VERSION,
   DOCUMENT_ANCHOR_EXTRACT_VERSION,
   SEGMENT_LIMIT,
@@ -12,15 +22,16 @@ import {
   loadKernel,
   type AnchorHarvest,
   type AnchorSegment,
+  type ColumnSelection,
   type FormatsExportData,
   type FormatsExportRequest,
+  type FormatsHandleExportRequest,
   type FormatsParseData,
   type FormatsParseRequest,
   type FormatsResult,
   type FormatsValidateSlotsData,
   type FormatsValidateSlotsRequest,
-  type LqaPlan,
-  type LqaPlanRequest,
+  type LqaPlanWithoutExpectedTarget,
   type LqaReport,
   type LqaSnapshot,
   type ReviewResult,
@@ -51,16 +62,29 @@ export type TextKernelLqaScanResult = {
   anchors: ReviewResult<AnchorHarvest[]> | null;
 };
 
+/** Scan reply: the report plus the identity of the LQA session that produced it. */
+export type TextKernelLqaScanReply = TextKernelLqaScanResult & { sessionKey: string };
+
+/** Selection fields of a plan; the snapshot is omitted when `sessionKey` names a live session. */
+export type LqaPlanSelectionRequest = {
+  source: string;
+  replacement: string;
+  segment_indices: number[];
+};
+
 export type TextKernelWorkerRequest =
   | StructureCheckWorkerRequest
   | (TextKernelWorkerBaseRequest & { op: 'warmup' })
   | (TextKernelWorkerBaseRequest & { op: 'formats_parse'; request: FormatsParseRequest })
   | (TextKernelWorkerBaseRequest & { op: 'formats_export'; request: FormatsExportRequest })
+  | (TextKernelWorkerBaseRequest & { op: 'formats_export_handle'; documentKey: string; request: FormatsHandleExportRequest })
+  | (TextKernelWorkerBaseRequest & { op: 'formats_reconfigure_handle'; documentKey: string; request: { columns: ColumnSelection } })
+  | (TextKernelWorkerBaseRequest & { op: 'formats_release'; documentKey?: string })
   | (TextKernelWorkerBaseRequest & { op: 'formats_validate_slots'; request: FormatsValidateSlotsRequest })
   | (TextKernelWorkerBaseRequest & { op: 'rfc4180_parse_rows'; request: Rfc4180ParseRowsRequest })
   | (TextKernelWorkerBaseRequest & { op: 'rfc4180_format_rows'; request: Rfc4180FormatRowsRequest })
   | (TextKernelWorkerBaseRequest & { op: 'lqa_scan'; request: LqaSnapshot; includeAnchorsOnConflict?: boolean })
-  | (TextKernelWorkerBaseRequest & { op: 'lqa_plan'; request: LqaPlanRequest })
+  | (TextKernelWorkerBaseRequest & { op: 'lqa_plan'; request: LqaPlanSelectionRequest; snapshot?: LqaSnapshot; sessionKey?: string })
   | (TextKernelWorkerBaseRequest & { op: 'anchor_extract'; request: { segments: AnchorSegment[] } });
 
 /** Legacy alias preserved for callers importing the structure-check request type. */
@@ -70,7 +94,10 @@ export type StructureKernelWorkerFailureReason =
   | 'wasm_load_failed'
   | 'integrity_mismatch'
   | 'version_mismatch'
-  | 'execution_failed';
+  | 'execution_failed'
+  // The cached session/document is gone (Worker restarted or another document
+  // was opened); the caller retries once with the full stateless request.
+  | 'handle_miss';
 
 export type TextKernelWorkerResult =
   | { version: string }
@@ -80,9 +107,10 @@ export type TextKernelWorkerResult =
   | FormatsResult<FormatsValidateSlotsData>
   | FormatsResult<Rfc4180ParseRowsData>
   | FormatsResult<Rfc4180FormatRowsData>
-  | TextKernelLqaScanResult
-  | ReviewResult<LqaPlan>
-  | ReviewResult<AnchorHarvest[]>;
+  | TextKernelLqaScanReply
+  | ReviewResult<LqaPlanWithoutExpectedTarget>
+  | ReviewResult<AnchorHarvest[]>
+  | Record<string, never>;
 
 export type TextKernelWorkerResponse<T = TextKernelWorkerResult> =
   | { id: number; ok: true; result: T }
@@ -200,7 +228,9 @@ function hasInconsistencyConflict(report: LqaReport): boolean {
   return false;
 }
 
-function dispatchKernelRequest(kernel: WuwaTermTextKernel, req: TextKernelWorkerRequest): TextKernelWorkerResult {
+const sessions = createKernelSessions();
+
+async function dispatchKernelRequest(kernel: WuwaTermTextKernel, req: TextKernelWorkerRequest): Promise<TextKernelWorkerResult> {
   const op = req.op ?? 'structure_check';
   if (op === 'warmup') {
     return { version: kernel.version().version };
@@ -217,7 +247,25 @@ function dispatchKernelRequest(kernel: WuwaTermTextKernel, req: TextKernelWorker
     return result;
   }
   if (op === 'formats_parse') {
-    return kernel.formatsParse((req as Extract<TextKernelWorkerRequest, { op: 'formats_parse' }>).request);
+    // Opens (or replaces) the single cached document; the reply is the same
+    // parse envelope the stateless endpoint returns.
+    return acquireFormatsDocument(sessions, kernel, (req as Extract<TextKernelWorkerRequest, { op: 'formats_parse' }>).request);
+  }
+  if (op === 'formats_export_handle') {
+    const handleReq = req as Extract<TextKernelWorkerRequest, { op: 'formats_export_handle' }>;
+    const result = exportFormatsFromSession(sessions, kernel, handleReq.documentKey, handleReq.request);
+    if (!result) throw new KernelFailure('handle_miss', 'formats document handle is not cached');
+    return result;
+  }
+  if (op === 'formats_reconfigure_handle') {
+    const handleReq = req as Extract<TextKernelWorkerRequest, { op: 'formats_reconfigure_handle' }>;
+    const result = reconfigureFormatsSession(sessions, kernel, handleReq.documentKey, handleReq.request.columns);
+    if (!result) throw new KernelFailure('handle_miss', 'formats document handle is not cached');
+    return result;
+  }
+  if (op === 'formats_release') {
+    releaseFormatsSession(sessions, (req as Extract<TextKernelWorkerRequest, { op: 'formats_release' }>).documentKey);
+    return {};
   }
   if (op === 'formats_export') {
     return kernel.formatsExport((req as Extract<TextKernelWorkerRequest, { op: 'formats_export' }>).request);
@@ -233,9 +281,12 @@ function dispatchKernelRequest(kernel: WuwaTermTextKernel, req: TextKernelWorker
   }
   if (op === 'lqa_scan') {
     const scanReq = req as Extract<TextKernelWorkerRequest, { op: 'lqa_scan' }>;
-    const scan = kernel.lqaScan(scanReq.request);
+    const { result: scan, sessionKey } = await scanLqaSession(sessions, kernel, scanReq.request);
     let anchors: ReviewResult<AnchorHarvest[]> | null = null;
     if (scanReq.includeAnchorsOnConflict && scan.ok && hasInconsistencyConflict(scan.data)) {
+      // Kept as a separate anchorExtract: the Web consumer maps renderings back
+      // to their segment index, and `anchor_renderings` is a flat de-duplicated
+      // pair list without segment identity (see the PR body).
       anchors = kernel.anchorExtract({
         segments: scanReq.request.segments.map(seg => ({
           source_text: seg.source,
@@ -243,10 +294,19 @@ function dispatchKernelRequest(kernel: WuwaTermTextKernel, req: TextKernelWorker
         })),
       });
     }
-    return { scan, anchors };
+    return { scan, anchors, sessionKey };
   }
   if (op === 'lqa_plan') {
-    return kernel.lqaPlan((req as Extract<TextKernelWorkerRequest, { op: 'lqa_plan' }>).request);
+    const planReq = req as Extract<TextKernelWorkerRequest, { op: 'lqa_plan' }>;
+    if (planReq.sessionKey !== undefined) {
+      const planned = planLqaSession(sessions, kernel, planReq.request, planReq.sessionKey);
+      if (planned) return planned;
+      throw new KernelFailure('handle_miss', 'LQA session is not cached');
+    }
+    if (planReq.snapshot) {
+      return planLqaWithSnapshot(sessions, kernel, planReq.snapshot, planReq.request);
+    }
+    throw new KernelFailure('handle_miss', 'LQA plan has neither a snapshot nor a session');
   }
   if (op === 'anchor_extract') {
     return kernel.anchorExtract((req as Extract<TextKernelWorkerRequest, { op: 'anchor_extract' }>).request);
@@ -254,21 +314,27 @@ function dispatchKernelRequest(kernel: WuwaTermTextKernel, req: TextKernelWorker
   throw new KernelFailure('execution_failed', `Unknown kernel operation: ${String(op)}`);
 }
 
+// One WASM instance, one handle table: serialize requests so an interleaved
+// async key computation can never free another request's session mid-flight.
+let kernelQueue: Promise<void> = Promise.resolve();
+
+async function handleMessage(req: TextKernelWorkerRequest): Promise<void> {
+  try {
+    const kernel = await ensureKernel(req.wasmUrl, req.expectedSha256, req.expectedKernelVersion);
+    const result = await dispatchKernelRequest(kernel, req);
+    const reply: TextKernelWorkerResponse = { id: req.id, ok: true, result };
+    self.postMessage(reply);
+  } catch (error) {
+    const reason: StructureKernelWorkerFailureReason = error instanceof KernelFailure
+      ? error.reason
+      : 'execution_failed';
+    const message = error instanceof Error ? error.message : 'WASM kernel operation failed';
+    const reply: TextKernelWorkerResponse = { id: req.id, ok: false, reason, message };
+    self.postMessage(reply);
+  }
+}
+
 self.addEventListener('message', (event: MessageEvent<TextKernelWorkerRequest>) => {
-  void (async () => {
-    const req = event.data;
-    try {
-      const kernel = await ensureKernel(req.wasmUrl, req.expectedSha256, req.expectedKernelVersion);
-      const result = dispatchKernelRequest(kernel, req);
-      const reply: TextKernelWorkerResponse = { id: req.id, ok: true, result };
-      self.postMessage(reply);
-    } catch (error) {
-      const reason: StructureKernelWorkerFailureReason = error instanceof KernelFailure
-        ? error.reason
-        : 'execution_failed';
-      const message = error instanceof Error ? error.message : 'WASM kernel operation failed';
-      const reply: TextKernelWorkerResponse = { id: req.id, ok: false, reason, message };
-      self.postMessage(reply);
-    }
-  })();
+  const req = event.data;
+  kernelQueue = kernelQueue.then(() => handleMessage(req)).catch(() => {});
 });

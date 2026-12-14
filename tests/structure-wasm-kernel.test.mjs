@@ -28,6 +28,16 @@ import {
   STRUCTURED_FORMATS_VERSION,
   loadKernel,
 } from '../lib/wasm/index.mjs';
+import {
+  acquireFormatsDocument,
+  createKernelSessions,
+  exportFormatsFromSession,
+  formatsDocumentKey,
+  planLqaSession,
+  reconfigureFormatsSession,
+  releaseFormatsSession,
+  scanLqaSession,
+} from '../lib/kernel-sessions.ts';
 import { createWorkbenchController } from '../lib/workbench-controller.ts';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -569,4 +579,162 @@ test('incremental TM reuse runs unified local WASM structure verification with 0
   assert.deepEqual(snap.tmReceipt?.demotedSegmentIndices, [1]);
   assert.equal(snap.structure.phase, 'done');
   doc.dispose();
+});
+
+test('kernel session cache keeps one LQA and one formats handle, frees on switch, and matches stateless results', async () => {
+  const kernel = await loadLocalTestKernel();
+  const sessions = createKernelSessions();
+
+  // Twenty different documents through the single-slot cache: a leaked handle
+  // would exhaust the kernel's 16-entry table at the seventeenth open.
+  for (let i = 0; i < 20; i += 1) {
+    const raw = `1\n00:00:0${i % 10},000 --> 00:00:02,000\n第${i}段\n`;
+    const request = { raw, kind: 'srt', filename: `ep${i}.srt` };
+    const parsed = acquireFormatsDocument(sessions, kernel, request);
+    assert.deepEqual(parsed, kernel.formatsParse(request), `parse ${i} must equal the stateless envelope`);
+    const key = formatsDocumentKey(parsed.data);
+    assert.deepEqual(
+      exportFormatsFromSession(sessions, kernel, key, { target: `T${i}` }),
+      kernel.formatsExport({ ...request, target: `T${i}` }),
+      `export ${i} must equal the stateless export`,
+    );
+  }
+  // A stale document key must miss, never export another document's content.
+  assert.equal(exportFormatsFromSession(sessions, kernel, 'srt|stale|0|', { target: 'x' }), null);
+  assert.equal(reconfigureFormatsSession(sessions, kernel, 'srt|stale|0|', { source: 0 }), null);
+
+  // CSV column switch through the handle, then export with the updated key.
+  const csvRaw = 'id,zh,en\r\n1,今汐,\r\n2,声骸,\r\n';
+  const csv = acquireFormatsDocument(sessions, kernel, { raw: csvRaw, kind: 'csv', filename: 't.csv' });
+  const reconfigured = reconfigureFormatsSession(sessions, kernel, formatsDocumentKey(csv.data), { source: 0, target: 2 });
+  assert.equal(reconfigured.ok, true);
+  assert.deepEqual(
+    exportFormatsFromSession(sessions, kernel, formatsDocumentKey(reconfigured.data), { target: '1\n\n2' }),
+    kernel.formatsExport({ raw: csvRaw, kind: 'csv', filename: 't.csv', columns: { source: 0, target: 2 }, target: '1\n\n2' }),
+  );
+
+  // Twenty different LQA snapshots: scan reuses/frees the one session, plan hits
+  // it only for the same content key.
+  for (let i = 0; i < 20; i += 1) {
+    const snapshot = {
+      direction: 'en',
+      segments: [{ source: `心${i}：来了。`, target: `Heart${i}: Here.` }],
+    };
+    const { result, sessionKey } = await scanLqaSession(sessions, kernel, snapshot);
+    assert.deepEqual(result, kernel.lqaScan(snapshot), `scan ${i} must equal the stateless scan`);
+    const selection = { source: `心${i}`, replacement: `Hsin${i}`, segment_indices: [0] };
+    assert.deepEqual(
+      planLqaSession(sessions, kernel, selection, sessionKey),
+      kernel.lqaPlan({ snapshot, ...selection, omit_expected_target: true }),
+      `plan ${i} must equal the stateless plan`,
+    );
+    assert.equal(planLqaSession(sessions, kernel, selection, `${sessionKey}-stale`), null);
+  }
+
+  // Explicit release returns both slots; acquiring afterwards still works.
+  assert.equal(releaseFormatsSession(sessions), true);
+  assert.equal(releaseFormatsSession(sessions), false);
+  const reopened = acquireFormatsDocument(sessions, kernel, { raw: '1\n00:00:01,000 --> 00:00:02,000\n哦\n', kind: 'srt', filename: 'a.srt' });
+  assert.equal(reopened.ok, true);
+});
+
+test('structure kernel worker reuses one LQA session and one formats document across requests and misses stale keys', async () => {
+  const wasmBytes = readFileSync(WASM_PATH);
+  const originalFetch = globalThis.fetch;
+  const originalSelf = globalThis.self;
+  const listeners = [];
+  const pendingReplies = new Map();
+  let nextId = 1;
+  globalThis.self = {
+    addEventListener: (type, fn) => { if (type === 'message') listeners.push(fn); },
+    postMessage: message => {
+      const resolve = pendingReplies.get(message.id);
+      pendingReplies.delete(message.id);
+      resolve?.(message);
+    },
+  };
+  globalThis.fetch = async () => new Response(wasmBytes, { status: 200 });
+  try {
+    await import('../lib/structure-kernel.worker.ts');
+    const base = {
+      wasmUrl: 'https://site.test/wasm/wuwaterm_text_kernel_wasm.wasm',
+      expectedSha256: STRUCTURE_KERNEL_WASM_SHA256,
+      expectedKernelVersion: STRUCTURE_KERNEL_VERSION,
+    };
+    const send = request => new Promise(resolve => {
+      const id = nextId++;
+      pendingReplies.set(id, resolve);
+      listeners[0]({ data: { ...base, ...request, id } });
+    });
+
+    const srtRaw = '1\n00:00:01,000 --> 00:00:03,500\n今汐\n\n2\n00:00:04,000 --> 00:00:06,000\n声骸\n';
+    const parse = await send({ op: 'formats_parse', request: { raw: srtRaw, kind: 'srt', filename: 'ep01.srt' } });
+    assert.equal(parse.ok, true);
+    const documentKey = formatsDocumentKey(parse.result.data);
+
+    const exported = await send({
+      op: 'formats_export_handle',
+      documentKey,
+      request: { target: 'Jinhsi\n\nEcho' },
+    });
+    assert.equal(exported.ok, true);
+    assert.equal(exported.result.data.content, '1\n00:00:01,000 --> 00:00:03,500\nJinhsi\n\n2\n00:00:04,000 --> 00:00:06,000\nEcho\n');
+
+    const staleExport = await send({ op: 'formats_export_handle', documentKey: 'srt|stale|0|', request: { target: 'x' } });
+    assert.deepEqual(staleExport, { id: staleExport.id, ok: false, reason: 'handle_miss', message: 'formats document handle is not cached' });
+
+    // Twenty document switches must not exhaust the 16-entry kernel table.
+    let lastKey = documentKey;
+    for (let i = 0; i < 20; i += 1) {
+      const raw = `1\n00:00:0${i % 10},000 --> 00:00:02,000\n第${i}段\n`;
+      const reply = await send({ op: 'formats_parse', request: { raw, kind: 'srt', filename: `ep${i}.srt` } });
+      assert.equal(reply.ok, true, `parse ${i} must not hit a full handle table`);
+      lastKey = formatsDocumentKey(reply.result.data);
+    }
+    const lastExport = await send({ op: 'formats_export_handle', documentKey: lastKey, request: { target: 'T19' } });
+    assert.equal(lastExport.ok, true);
+
+    const snapshot = {
+      direction: 'en',
+      segments: [
+        { source: '心：来了。', target: 'Heart: Here.' },
+        { source: '心：走了。', target: 'Hsin: Gone.' },
+      ],
+    };
+    const scan = await send({ op: 'lqa_scan', request: snapshot, includeAnchorsOnConflict: true });
+    assert.equal(scan.ok, true);
+    assert.equal(scan.result.scan.ok, true);
+    assert.ok(scan.result.anchors?.ok, 'conflicting variants still get per-segment anchor renderings');
+    assert.equal(typeof scan.result.sessionKey, 'string');
+
+    const plan = await send({
+      op: 'lqa_plan',
+      request: { source: '心', replacement: 'Hsin', segment_indices: [0] },
+      sessionKey: scan.result.sessionKey,
+    });
+    assert.equal(plan.ok, true);
+    assert.equal(plan.result.ok, true);
+    assert.equal(plan.result.data.patches.length, 1);
+    assert.equal('expected_target' in plan.result.data.patches[0], false, 'omit_expected_target keeps the payload lean');
+
+    const stalePlan = await send({
+      op: 'lqa_plan',
+      request: { source: '心', replacement: 'Hsin', segment_indices: [0] },
+      sessionKey: `${scan.result.sessionKey}-stale`,
+    });
+    assert.equal(stalePlan.ok, false);
+    assert.equal(stalePlan.reason, 'handle_miss');
+
+    const planWithSnapshot = await send({
+      op: 'lqa_plan',
+      request: { source: '心', replacement: 'Hsin', segment_indices: [0] },
+      snapshot,
+    });
+    assert.equal(planWithSnapshot.ok, true);
+    assert.deepEqual(planWithSnapshot.result, plan.result);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalSelf === undefined) delete globalThis.self;
+    else globalThis.self = originalSelf;
+  }
 });

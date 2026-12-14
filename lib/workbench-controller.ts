@@ -18,7 +18,8 @@ import { emptyTargetedReview, isLong, sessionReviewFeatures, type RepairPreviewR
 import { initialRun } from './semantic-run.js';
 import { emptySemantic, mapSemanticEdit, reconcileState, semanticSegmentViews } from './semantic-state.js';
 import { emptyStructure } from './structure-layer.ts';
-import { createStructureKernelClient, type LocalStructureChecker } from './structure-worker-client.ts';
+import { formatsEnvelopeKey } from './kernel-sessions.ts';
+import { createStructureKernelClient, wasmFormatsRelease, type LocalStructureChecker } from './structure-worker-client.ts';
 import type { TermbaseEntry } from './termbase.ts';
 import type { TmServiceBasis } from './tm-live-provenance.ts';
 import type { TmEntry } from './translation-memory.ts';
@@ -480,6 +481,7 @@ export class WorkbenchController {
   }
 
   private replaceDocumentState(nextPatch: Partial<WorkbenchSnapshot>, nextSemantic: SemanticState): void {
+    const previousStructured = this.state.structuredFormat;
     this.rt.activeTypingTx = null;
     this.rt.composition = null;
     this.rt.docAbort?.abort();
@@ -524,6 +526,11 @@ export class WorkbenchController {
     this.rt.structureAbort = null;
     this.rt.structureWorker?.dispose();
     this.rt.structureWorker = null;
+    // The document the cached kernel handle belonged to is gone (or was
+    // replaced); free its slot instead of leaving it to the next acquire.
+    if (previousStructured && this.state.structuredFormat !== previousStructured) {
+      wasmFormatsRelease(formatsEnvelopeKey(previousStructured));
+    }
     this.rt.targetedAbort?.abort();
     this.rt.targetedAbort = null;
     this.rt.establishedRenderingsCache = null;

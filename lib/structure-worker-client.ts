@@ -6,11 +6,26 @@
 // user-activation windows. Zero React imports.
 import { STRUCTURE_LIMITS } from './structure-check.js';
 import type {
+  LqaPlanSelectionRequest,
   StructureKernelWorkerFailureReason,
+  TextKernelLqaScanReply,
   TextKernelLqaScanResult,
   TextKernelWorkerRequest,
   TextKernelWorkerResponse,
 } from './structure-kernel.worker.ts';
+import {
+  acquireFormatsDocument,
+  createKernelSessions,
+  exportFormatsFromSession,
+  lqaSnapshotKey,
+  planLqaSession,
+  planLqaWithSnapshot,
+  reconfigureFormatsSession,
+  releaseFormatsSession,
+  releaseKernelSessions,
+  scanLqaSession,
+  type FormatsSessionExportRequest,
+} from './kernel-sessions.ts';
 import { workbenchPath } from './ui-runtime.ts';
 import {
   CONSISTENCY_LQA_VERSION,
@@ -21,6 +36,7 @@ import {
   loadKernel,
   type AnchorHarvest,
   type AnchorSegment,
+  type ColumnSelection,
   type FormatsExportData,
   type FormatsExportRequest,
   type FormatsParseData,
@@ -28,8 +44,8 @@ import {
   type FormatsResult,
   type FormatsValidateSlotsData,
   type FormatsValidateSlotsRequest,
-  type LqaPlan,
   type LqaPlanRequest,
+  type LqaPlanWithoutExpectedTarget,
   type LqaReport,
   type LqaSnapshot,
   type ReviewResult,
@@ -45,8 +61,8 @@ import {
 /** Pinned static asset path and manifest metadata for `wuwaterm_text_kernel_wasm.wasm`. */
 export const STRUCTURE_KERNEL_WASM_PATH = '/wasm/wuwaterm_text_kernel_wasm.wasm';
 export const STRUCTURE_KERNEL_VERSION = '0.3.0';
-export const STRUCTURE_KERNEL_SOURCE_COMMIT = '98a0363893c6e59dcbdd97f6a6a1ba34c4f7b5d2';
-export const STRUCTURE_KERNEL_WASM_SHA256 = '08b5787df6bcce2b47b43e0d7dff8c5909d6ee07de1f25646e5b5b0b098c3696';
+export const STRUCTURE_KERNEL_SOURCE_COMMIT = '4d898614e021de99e1c9c848540261469036ae41';
+export const STRUCTURE_KERNEL_WASM_SHA256 = '4ca6486e298d72301c2b3d457861b1080641f80d83e30974bdc5804a1ffc6c68';
 export const STRUCTURE_KERNEL_TIMEOUT_MS = 10_000;
 
 export const TEXT_KERNEL_REQUIRED_CAPABILITIES = [
@@ -79,6 +95,9 @@ export type StructureKernelClient = {
   checkBatch: LocalStructureChecker;
   formatsParse(request: FormatsParseRequest, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<FormatsParseData>>>;
   formatsExport(request: FormatsExportRequest, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<FormatsExportData>>>;
+  formatsExportHandle(documentKey: string, request: FormatsSessionExportRequest, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<FormatsExportData>>>;
+  formatsReconfigure(documentKey: string, columns: ColumnSelection, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<FormatsParseData>>>;
+  formatsRelease(documentKey?: string): void;
   formatsValidateSlots(request: FormatsValidateSlotsRequest, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<FormatsValidateSlotsData>>>;
   rfc4180ParseRows(request: Rfc4180ParseRowsRequest, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<Rfc4180ParseRowsData>>>;
   rfc4180FormatRows(request: Rfc4180FormatRowsRequest, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<Rfc4180FormatRowsData>>>;
@@ -86,7 +105,9 @@ export type StructureKernelClient = {
     request: LqaSnapshot,
     options?: { includeAnchorsOnConflict?: boolean; signal?: AbortSignal },
   ): Promise<TextKernelOutcome<TextKernelLqaScanResult>>;
-  lqaPlan(request: LqaPlanRequest, signal?: AbortSignal): Promise<TextKernelOutcome<ReviewResult<LqaPlan>>>;
+  lqaPlan(request: LqaPlanRequest, signal?: AbortSignal): Promise<TextKernelOutcome<ReviewResult<LqaPlanWithoutExpectedTarget>>>;
+  /** Plans on the session named by `sessionKey`; `handle_miss` when it is gone. */
+  lqaPlanSelection(selection: LqaPlanSelectionRequest, sessionKey: string, signal?: AbortSignal): Promise<TextKernelOutcome<ReviewResult<LqaPlanWithoutExpectedTarget>>>;
   anchorExtract(request: { segments: AnchorSegment[] }, signal?: AbortSignal): Promise<TextKernelOutcome<ReviewResult<AnchorHarvest[]>>>;
   dispose(): void;
 };
@@ -142,9 +163,13 @@ export function createStructureKernelClient(options: StructureKernelClientOption
   let workerBroken = options.disableWorker === true;
   let disposed = false;
   let nextId = 0;
+  // Identity of the LQA session the Worker holds for this client; cleared
+  // whenever the Worker (and with it every handle) is torn down.
+  let lqaSessionKey: string | null = null;
   const pending = new Map<number, PendingRequest>();
 
   function teardownWorker(reason: LocalStructureFailureReason, markBroken: boolean) {
+    lqaSessionKey = null;
     if (markBroken && !allowRespawn) {
       workerBroken = true;
     }
@@ -276,6 +301,23 @@ export function createStructureKernelClient(options: StructureKernelClientOption
     formatsExport(request: FormatsExportRequest, signal?: AbortSignal) {
       return send<FormatsResult<FormatsExportData>>(base => ({ ...base, op: 'formats_export', request }), signal);
     },
+    formatsExportHandle(documentKey: string, request: FormatsSessionExportRequest, signal?: AbortSignal) {
+      return send<FormatsResult<FormatsExportData>>(
+        base => ({ ...base, op: 'formats_export_handle', documentKey, request }),
+        signal,
+      );
+    },
+    formatsReconfigure(documentKey: string, columns: ColumnSelection, signal?: AbortSignal) {
+      return send<FormatsResult<FormatsParseData>>(
+        base => ({ ...base, op: 'formats_reconfigure_handle', documentKey, request: { columns } }),
+        signal,
+      );
+    },
+    formatsRelease(documentKey?: string) {
+      if (!worker) return;
+      void send(base => ({ ...base, op: 'formats_release', ...(documentKey === undefined ? {} : { documentKey }) }))
+        .catch(() => {});
+    },
     formatsValidateSlots(request: FormatsValidateSlotsRequest, signal?: AbortSignal) {
       return send<FormatsResult<FormatsValidateSlotsData>>(base => ({ ...base, op: 'formats_validate_slots', request }), signal);
     },
@@ -286,7 +328,7 @@ export function createStructureKernelClient(options: StructureKernelClientOption
       return send<FormatsResult<Rfc4180FormatRowsData>>(base => ({ ...base, op: 'rfc4180_format_rows', request }), signal);
     },
     lqaScan(request: LqaSnapshot, scanOptions = {}) {
-      return send<TextKernelLqaScanResult>(
+      return send<TextKernelLqaScanReply>(
         base => ({
           ...base,
           op: 'lqa_scan',
@@ -294,10 +336,38 @@ export function createStructureKernelClient(options: StructureKernelClientOption
           includeAnchorsOnConflict: scanOptions.includeAnchorsOnConflict === true,
         }),
         scanOptions.signal,
-      );
+      ).then(outcome => {
+        if (!outcome.ok) return outcome;
+        lqaSessionKey = outcome.result.sessionKey;
+        const result: TextKernelLqaScanResult = {
+          scan: outcome.result.scan,
+          anchors: outcome.result.anchors,
+        };
+        return { ok: true as const, result };
+      });
     },
     lqaPlan(request: LqaPlanRequest, signal?: AbortSignal) {
-      return send<ReviewResult<LqaPlan>>(base => ({ ...base, op: 'lqa_plan', request }), signal);
+      const selection: LqaPlanSelectionRequest = {
+        source: request.source,
+        replacement: request.replacement,
+        segment_indices: request.segment_indices,
+      };
+      return send<ReviewResult<LqaPlanWithoutExpectedTarget>>(
+        base => ({ ...base, op: 'lqa_plan', request: selection, snapshot: request.snapshot }),
+        signal,
+      );
+    },
+    lqaPlanSelection(selection: LqaPlanSelectionRequest, sessionKey: string, signal?: AbortSignal) {
+      if (!lqaSessionKey || lqaSessionKey !== sessionKey) {
+        return Promise.resolve({ ok: false, reason: 'handle_miss' } as const);
+      }
+      return send<ReviewResult<LqaPlanWithoutExpectedTarget>>(
+        base => ({ ...base, op: 'lqa_plan', request: selection, sessionKey }),
+        signal,
+      ).then(outcome => {
+        if (!outcome.ok && outcome.reason === 'handle_miss') lqaSessionKey = null;
+        return outcome;
+      });
     },
     anchorExtract(request: { segments: AnchorSegment[] }, signal?: AbortSignal) {
       return send<ReviewResult<AnchorHarvest[]>>(base => ({ ...base, op: 'anchor_extract', request }), signal);
@@ -315,6 +385,15 @@ export function createStructureKernelClient(options: StructureKernelClientOption
 let sharedWorkerClient: StructureKernelClient | null = null;
 let sharedClientOverride: StructureKernelClient | null = null;
 let directKernelPromise: Promise<WuwaTermTextKernel> | null = null;
+const directSessions = createKernelSessions();
+
+/** Internal signal: the cached kernel handle is gone, retry stateless. */
+class HandleMissError extends Error {
+  constructor() {
+    super('kernel handle miss');
+    this.name = 'HandleMissError';
+  }
+}
 
 function verifyKernelInfo(kernel: WuwaTermTextKernel): void {
   const info = kernel.version();
@@ -428,7 +507,7 @@ export class TextKernelUnavailableError extends Error {
 
 async function runSharedOp<T>(
   workerCall: (client: StructureKernelClient) => Promise<TextKernelOutcome<T>>,
-  directCall: (kernel: WuwaTermTextKernel) => T,
+  directCall: (kernel: WuwaTermTextKernel) => T | Promise<T>,
   signal?: AbortSignal,
 ): Promise<T> {
   if (signal?.aborted) {
@@ -437,6 +516,7 @@ async function runSharedOp<T>(
   if (sharedClientOverride) {
     const out = await workerCall(sharedClientOverride);
     if (!out.ok) {
+      if (out.reason === 'handle_miss') throw new HandleMissError();
       throw new TextKernelUnavailableError(out.reason);
     }
     return out.result;
@@ -444,6 +524,7 @@ async function runSharedOp<T>(
   if (canUseBrowserWorker()) {
     const out = await workerCall(getSharedWorkerClient());
     if (!out.ok) {
+      if (out.reason === 'handle_miss') throw new HandleMissError();
       throw new TextKernelUnavailableError(out.reason);
     }
     return out.result;
@@ -461,13 +542,25 @@ async function runSharedOp<T>(
     throw new TextKernelUnavailableError('aborted', 'Operation aborted');
   }
   try {
-    return directCall(kernel);
+    return await directCall(kernel);
   } catch (error) {
+    if (error instanceof HandleMissError) throw error;
     throw new TextKernelUnavailableError(
       'execution_failed',
       error instanceof Error ? error.message : 'WASM kernel execution failed',
     );
   }
+}
+
+function toSessionExport(request: FormatsExportRequest): FormatsSessionExportRequest {
+  return {
+    target: request.target,
+    source: request.source ?? null,
+    alignments: request.alignments ?? null,
+    bilingual: request.bilingual === true,
+    bilingual_order: request.bilingual_order ?? 'target-first',
+    include_srt_metrics: request.include_srt_metrics === true,
+  };
 }
 
 export function wasmFormatsParse(
@@ -476,20 +569,86 @@ export function wasmFormatsParse(
 ): Promise<FormatsResult<FormatsParseData>> {
   return runSharedOp(
     client => client.formatsParse(request, signal),
-    kernel => kernel.formatsParse(request),
+    kernel => acquireFormatsDocument(directSessions, kernel, request),
     signal,
   );
 }
 
-export function wasmFormatsExport(
+export async function wasmFormatsExport(
   request: FormatsExportRequest,
   signal?: AbortSignal,
+  documentKey?: string,
 ): Promise<FormatsResult<FormatsExportData>> {
+  if (documentKey) {
+    const selection = toSessionExport(request);
+    try {
+      return await runSharedOp(
+        client => typeof client.formatsExportHandle === 'function'
+          ? client.formatsExportHandle(documentKey, selection, signal)
+          : Promise.resolve({ ok: false, reason: 'handle_miss' } as const),
+        kernel => {
+          const result = exportFormatsFromSession(directSessions, kernel, documentKey, selection);
+          if (!result) throw new HandleMissError();
+          return result;
+        },
+        signal,
+      );
+    } catch (error) {
+      if (!(error instanceof HandleMissError)) throw error;
+    }
+  }
   return runSharedOp(
     client => client.formatsExport(request, signal),
     kernel => kernel.formatsExport(request),
     signal,
   );
+}
+
+/**
+ * Re-scan a cached CSV/TSV document with different columns without sending the
+ * raw text again; falls back to a full stateless parse when the handle is gone.
+ */
+export async function wasmFormatsReconfigure(
+  documentKey: string,
+  request: FormatsParseRequest,
+  signal?: AbortSignal,
+): Promise<FormatsResult<FormatsParseData>> {
+  const columns = request.columns;
+  // A partial test override that only implements the stateless ops must not
+  // pay an extra async round-trip before the parse it does implement.
+  const canTryHandle = columns !== null && columns !== undefined
+    && (sharedClientOverride ? typeof sharedClientOverride.formatsReconfigure === 'function' : true);
+  if (columns && canTryHandle) {
+    try {
+      return await runSharedOp(
+        client => typeof client.formatsReconfigure === 'function'
+          ? client.formatsReconfigure(documentKey, columns, signal)
+          : Promise.resolve({ ok: false, reason: 'handle_miss' } as const),
+        kernel => {
+          const result = reconfigureFormatsSession(directSessions, kernel, documentKey, columns);
+          if (!result) throw new HandleMissError();
+          return result;
+        },
+        signal,
+      );
+    } catch (error) {
+      if (!(error instanceof HandleMissError)) throw error;
+    }
+  }
+  return wasmFormatsParse(request, signal);
+}
+
+/** Frees the cached structured document (all documents when `documentKey` is omitted). */
+export function wasmFormatsRelease(documentKey?: string): void {
+  if (sharedClientOverride) {
+    sharedClientOverride.formatsRelease?.(documentKey);
+    return;
+  }
+  if (canUseBrowserWorker()) {
+    sharedWorkerClient?.formatsRelease(documentKey);
+    return;
+  }
+  releaseFormatsSession(directSessions, documentKey);
 }
 
 export function wasmFormatsValidateSlots(
@@ -525,14 +684,14 @@ export function wasmRfc4180FormatRows(
   );
 }
 
-export function wasmLqaScan(
+export async function wasmLqaScan(
   request: LqaSnapshot,
   options: { includeAnchorsOnConflict?: boolean; signal?: AbortSignal } = {},
 ): Promise<TextKernelLqaScanResult> {
   return runSharedOp(
     client => client.lqaScan(request, options),
-    kernel => {
-      const scan = kernel.lqaScan(request);
+    async kernel => {
+      const { result: scan } = await scanLqaSession(directSessions, kernel, request);
       let anchors: ReviewResult<AnchorHarvest[]> | null = null;
       if (options.includeAnchorsOnConflict && scan.ok && hasInconsistencyConflict(scan.data)) {
         anchors = kernel.anchorExtract({
@@ -548,13 +707,36 @@ export function wasmLqaScan(
   );
 }
 
-export function wasmLqaPlan(
+export async function wasmLqaPlan(
   request: LqaPlanRequest,
   signal?: AbortSignal,
-): Promise<ReviewResult<LqaPlan>> {
+): Promise<ReviewResult<LqaPlanWithoutExpectedTarget>> {
+  const selection = {
+    source: request.source,
+    replacement: request.replacement,
+    segment_indices: request.segment_indices,
+  };
+  // Only reuse the scan's session when the plan runs on exactly that snapshot;
+  // the key is content-derived, so a changed draft can never hit it.
+  const sessionKey = await lqaSnapshotKey(request.snapshot);
+  try {
+    return await runSharedOp(
+      client => typeof client.lqaPlanSelection === 'function'
+        ? client.lqaPlanSelection(selection, sessionKey, signal)
+        : Promise.resolve({ ok: false, reason: 'handle_miss' } as const),
+      kernel => {
+        const planned = planLqaSession(directSessions, kernel, selection, sessionKey);
+        if (!planned) throw new HandleMissError();
+        return planned;
+      },
+      signal,
+    );
+  } catch (error) {
+    if (!(error instanceof HandleMissError)) throw error;
+  }
   return runSharedOp(
     client => client.lqaPlan(request, signal),
-    kernel => kernel.lqaPlan(request),
+    kernel => planLqaWithSnapshot(directSessions, kernel, request.snapshot, selection),
     signal,
   );
 }
@@ -571,6 +753,8 @@ export function wasmAnchorExtract(
 }
 
 export function disposeSharedTextKernelClient(): void {
+  releaseKernelSessions(directSessions);
+  directKernelPromise = null;
   if (sharedWorkerClient) {
     sharedWorkerClient.dispose();
     sharedWorkerClient = null;
