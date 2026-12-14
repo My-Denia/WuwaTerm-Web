@@ -387,10 +387,12 @@ export function DocumentWorkspace() {
       nextTarget = needsSpace ? `${cur} ${snippet}` : `${cur}${snippet}`;
       nextCaretPrefix = nextTarget;
     }
-    if (nextCaretPrefix !== null) {
-      lastTargetCaretRef.current = scalarOffset(scalarLength(nextCaretPrefix));
+    const nextCaret = nextCaretPrefix !== null ? scalarOffset(scalarLength(nextCaretPrefix)) : null;
+    if (nextCaret !== null) {
+      lastTargetCaretRef.current = nextCaret;
+      targetEditor.current?.setCaret(nextCaret, nextTarget);
     }
-    doc.editText('target', nextTarget);
+    doc.editText('target', nextTarget, { coalesce: false });
     targetEditor.current?.focus();
   }, [doc]);
   const openConcordanceFromSelection = useCallback(() => {

@@ -29,11 +29,13 @@ export type StructuredFormatErrorCode =
 
 export class StructuredFormatError extends Error {
   readonly code: StructuredFormatErrorCode;
+  readonly line?: number;
 
-  constructor(code: StructuredFormatErrorCode, message?: string) {
+  constructor(code: StructuredFormatErrorCode, message?: string, line?: number) {
     super(message ?? code);
     this.name = 'StructuredFormatError';
     this.code = code;
+    this.line = line;
   }
 }
 
@@ -70,6 +72,8 @@ export type CsvRowEntry = {
   rawCells: string[];
   values: string[];
   rowEol: '\r\n' | '\n' | '';
+  /** 1-based physical line number where this record starts in the source body. */
+  startLine: number;
 };
 
 export type CsvEntryMapping = {
@@ -694,14 +698,20 @@ export function parseRfc4180Rows(body: string, delimiter: ',' | '\t'): { rows: C
   let rawCells: string[] = [];
   let values: string[] = [];
   let pos = 0;
+  let line = 1;
+  let rowStartLine = 1;
   const len = body.length;
 
   while (pos < len) {
+    if (rawCells.length === 0) {
+      rowStartLine = line;
+    }
     const cellStart = pos;
     let value = '';
     const isQuoted = body.charCodeAt(pos) === 0x22;
 
     if (isQuoted) {
+      const openLine = line;
       pos += 1;
       let closed = false;
       while (pos < len) {
@@ -715,13 +725,18 @@ export function parseRfc4180Rows(body: string, delimiter: ',' | '\t'): { rows: C
             closed = true;
             break;
           }
+        } else if (ch === 0x0d && pos + 1 < len && body.charCodeAt(pos + 1) === 0x0a) {
+          value += '\r\n';
+          line += 1;
+          pos += 2;
         } else {
+          if (ch === 0x0a || ch === 0x0d) line += 1;
           value += body[pos];
           pos += 1;
         }
       }
       if (!closed) {
-        throw new StructuredFormatError('structured_invalid_csv');
+        throw new StructuredFormatError('structured_invalid_csv', undefined, openLine);
       }
       rawCells.push(body.slice(cellStart, pos));
       values.push(value);
@@ -730,7 +745,7 @@ export function parseRfc4180Rows(body: string, delimiter: ',' | '\t'): { rows: C
         const ch = body[pos];
         if (ch === delimiter || ch === '\n' || ch === '\r') break;
         if (ch === '"') {
-          throw new StructuredFormatError('structured_invalid_csv');
+          throw new StructuredFormatError('structured_invalid_csv', undefined, line);
         }
         pos += 1;
       }
@@ -740,7 +755,7 @@ export function parseRfc4180Rows(body: string, delimiter: ',' | '\t'): { rows: C
     }
 
     if (pos >= len) {
-      rows.push({ rawCells, values, rowEol: '' });
+      rows.push({ rawCells, values, rowEol: '', startLine: rowStartLine });
       rawCells = [];
       values = [];
       break;
@@ -751,22 +766,24 @@ export function parseRfc4180Rows(body: string, delimiter: ',' | '\t'): { rows: C
       if (pos === len) {
         rawCells.push('');
         values.push('');
-        rows.push({ rawCells, values, rowEol: '' });
+        rows.push({ rawCells, values, rowEol: '', startLine: rowStartLine });
         rawCells = [];
         values = [];
       }
     } else if (next === '\r' && pos + 1 < len && body[pos + 1] === '\n') {
       pos += 2;
-      rows.push({ rawCells, values, rowEol: '\r\n' });
+      rows.push({ rawCells, values, rowEol: '\r\n', startLine: rowStartLine });
       rawCells = [];
       values = [];
+      line += 1;
     } else if (next === '\n' || (!isQuoted && next === '\r')) {
       pos += 1;
-      rows.push({ rawCells, values, rowEol: '\n' });
+      rows.push({ rawCells, values, rowEol: '\n', startLine: rowStartLine });
       rawCells = [];
       values = [];
+      line += 1;
     } else {
-      throw new StructuredFormatError('structured_invalid_csv');
+      throw new StructuredFormatError('structured_invalid_csv', undefined, line);
     }
   }
 

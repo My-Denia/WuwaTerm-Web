@@ -161,7 +161,8 @@ export function ConcordancePanel({
   useEffect(() => {
     if (!seed || seed.key === seenSeed) return;
     const nextQuery = seed.query.trim();
-    if (nextQuery.length > 0) {
+    const queryChanged = nextQuery.length > 0 && nextQuery !== query.trim();
+    if (queryChanged) {
       if (requestManager) {
         requestManager.set(null);
       } else {
@@ -171,16 +172,16 @@ export function ConcordancePanel({
     }
     setState(prev => {
       if (prev.seenSeed === seed.key) return prev;
-      const queryChanged = nextQuery.length > 0 && nextQuery !== prev.query;
+      const changed = nextQuery.length > 0 && nextQuery !== prev.query.trim();
       return {
         ...prev,
         seenSeed: seed.key,
         query: nextQuery || prev.query,
         scope: seed.scope ?? prev.scope,
-        officialState: queryChanged ? { kind: 'idle' } : prev.officialState,
+        officialState: changed ? { kind: 'idle' } : prev.officialState,
       };
     });
-  }, [seed, seenSeed, setState, requestManager]);
+  }, [seed, seenSeed, query, setState, requestManager]);
 
   useEffect(() => {
     if (!seed || !open) return;

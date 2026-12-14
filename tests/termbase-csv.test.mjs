@@ -3,6 +3,8 @@ import test from 'node:test';
 import {
   MAX_TERMBASE_BYTES,
   MAX_TERMBASE_ENTRIES,
+  findSameSourceTermbaseEntry,
+  selectUserGlossaryReferences,
   validateTermbase,
 } from '../lib/termbase.ts';
 import {
@@ -10,6 +12,7 @@ import {
   mergeTermbaseEntries,
   parseTermbaseCsvBytes,
   parseTermbaseCsvText,
+  planTermbaseMerge,
   serializeTermbaseCsv,
   summarizeTermbaseImport,
 } from '../lib/termbase-csv.ts';
@@ -33,7 +36,7 @@ test('CSV export writes UTF-8 BOM + CRLF + RFC 4180 escaping and round-trips los
       target: '爆发窗口',
       direction: 'zh',
       kind: 'do_not_translate',
-      note: '',
+      note: ' hi ',
       updated_at: '2026-12-14T00:00:00Z',
     },
   ];
@@ -154,6 +157,51 @@ test('CSV/TSV parser fails closed with exact physical line numbers and never swa
   const tooMany = parseTermbaseCsvText(tooManyRows);
   assert.equal(tooMany.ok, false);
   assert.equal(tooMany.errorCode, 'csv_too_many_entries');
+
+  // Extra non-empty columns beyond declared header width fail closed with exact line number.
+  const extraCol = parseTermbaseCsvText('source,target\n声骸,Echo, Core\n');
+  assert.equal(extraCol.ok, false);
+  assert.equal(extraCol.errorCode, 'csv_row_errors');
+  assert.deepEqual(
+    extraCol.rowErrors.map(e => ({ line: e.line, field: e.field, reason: e.reason })),
+    [{ line: 2, field: 'row', reason: 'extra_columns' }],
+  );
+
+  // Comma-only row is NOT treated as blank and fails closed; genuinely empty physical lines are skipped.
+  const commaRow = parseTermbaseCsvText('source,target\n声骸,Echo\n\n,\n');
+  assert.equal(commaRow.ok, false);
+  assert.equal(commaRow.errorCode, 'csv_row_errors');
+  assert.deepEqual(
+    commaRow.rowErrors.map(e => ({ line: e.line, field: e.field, reason: e.reason })),
+    [
+      { line: 4, field: 'source', reason: 'missing_source' },
+      { line: 4, field: 'target', reason: 'missing_target' },
+    ],
+  );
+});
+
+test('merge planner enforces first-entry-wins semantics and keeps preview and execution identical', () => {
+  const existing = [
+    { id: 'tb-001', source: '声骸', target: 'FirstOld', direction: 'en', kind: 'community_term', note: '', updated_at: '2026-12-01T00:00:00Z' },
+    { id: 'tb-002', source: '声骸', target: 'SecondOld', direction: 'en', kind: 'community_term', note: '', updated_at: '2026-12-02T00:00:00Z' },
+  ];
+  const incoming = [
+    { id: 'tb-010', source: '声骸', target: 'UpdatedEcho', direction: 'en', kind: 'preferred_term', note: ' hi ', updated_at: '2026-12-14T00:00:00Z' },
+  ];
+
+  const preview = summarizeTermbaseImport(existing, incoming);
+  const plan = planTermbaseMerge(existing, incoming, { now: STAMP, validateCapacity: true });
+  const merged = mergeTermbaseEntries(existing, incoming, STAMP);
+
+  assert.deepEqual(preview, { incomingCount: 1, added: 0, updated: 1, unchanged: 0, officialCollisions: 0 });
+  assert.equal(merged.updated, plan.updated);
+  assert.equal(merged.entries[0].id, 'tb-001');
+  assert.equal(merged.entries[0].target, 'UpdatedEcho');
+  assert.equal(merged.entries[0].note, ' hi ');
+  assert.equal(merged.entries[1].target, 'SecondOld');
+  // First-entry-wins ensures termbase lookups immediately observe the merged rendering.
+  assert.equal(findSameSourceTermbaseEntry(merged.entries, { source: '声骸', direction: 'en' })?.target, 'UpdatedEcho');
+  assert.equal(selectUserGlossaryReferences(merged.entries, '装备声骸', 'en')[0]?.target, 'UpdatedEcho');
 });
 
 test('1,000-row community CSV imports cleanly with zero field drift and merges with official collision summary', () => {

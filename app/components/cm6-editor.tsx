@@ -5,7 +5,7 @@
 // coordinates & CRLF bytes on untouched regions, keeps cross-line IME replacements
 // as one undo step, renders verified inline highlight decorations, and uses native
 // EditorSelection + EditorView.scrollIntoView (zero mirror DOM).
-import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef } from 'react';
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef } from 'react';
 import {
   Annotation,
   Compartment,
@@ -290,6 +290,7 @@ export const Cm6Editor = forwardRef<Cm6EditorHandle, Cm6EditorProps>(function Cm
   const composingActiveRef = useRef(false);
   const suppressScroll = useRef(false);
   const suppressRaf = useRef<number | null>(null);
+  const pendingCaretRef = useRef<{ offset: ScalarOffset; expectedText?: string; baseText: string } | null>(null);
 
   const captureViewSnapshot = (view: EditorView | null): Cm6HandoffState | null => {
     if (!view) return null;
@@ -303,7 +304,7 @@ export const Cm6Editor = forwardRef<Cm6EditorHandle, Cm6EditorProps>(function Cm
     };
   };
 
-  const suppressScrollBriefly = () => {
+  const suppressScrollBriefly = useCallback(() => {
     suppressScroll.current = true;
     if (suppressRaf.current !== null) cancelAnimationFrame(suppressRaf.current);
     suppressRaf.current = requestAnimationFrame(() => {
@@ -312,7 +313,7 @@ export const Cm6Editor = forwardRef<Cm6EditorHandle, Cm6EditorProps>(function Cm
         suppressRaf.current = null;
       });
     });
-  };
+  }, []);
 
   // Use useLayoutEffect so mount/unmount snapshot handoff executes synchronously
   // in the exact DOM commit phase with outgoing/incoming <textarea>.
@@ -616,18 +617,66 @@ export const Cm6Editor = forwardRef<Cm6EditorHandle, Cm6EditorProps>(function Cm
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.id]);
 
-  // Sync external value changes (undo, redo, import, translation, TM apply) without clobbering CRLF bytes or emitting cursor jumps.
+  // Sync external value changes (undo, redo, import, translation, TM apply, concordance insert)
+  // without clobbering CRLF bytes or emitting cursor jumps.
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
-    if (props.value === lastViewRawRef.current) return;
+    const pending = pendingCaretRef.current;
+    let pendingPos: number | null = null;
+    if (pending) {
+      if (pending.expectedText === undefined || props.value === pending.expectedText) {
+        pendingCaretRef.current = null;
+        const cmPos = scalarToDomUtf16(props.value, pending.offset);
+        if (cmPos !== null) pendingPos = cmPos;
+      } else if (props.value !== pending.baseText) {
+        pendingCaretRef.current = null;
+      }
+    }
+    if (props.value === lastViewRawRef.current) {
+      if (pendingPos !== null) {
+        const pos = Math.max(0, Math.min(view.state.doc.length, pendingPos));
+        suppressScrollBriefly();
+        view.contentDOM.focus({ preventScroll: true });
+        view.dispatch({
+          selection: EditorSelection.cursor(pos),
+          effects: EditorView.scrollIntoView(pos),
+          annotations: externalSync.of(true),
+        });
+      }
+      return;
+    }
     const normalized = normalizeLineBreaks(props.value);
     const current = view.state.doc.toString();
     lastViewRawRef.current = props.value;
     if (normalized === current) {
-      if (view.state.field(highlightField) !== Decoration.none) {
+      if (pendingPos !== null) {
+        const pos = Math.max(0, Math.min(current.length, pendingPos));
+        suppressScrollBriefly();
+        view.contentDOM.focus({ preventScroll: true });
+        view.dispatch({
+          selection: EditorSelection.cursor(pos),
+          effects: [
+            ...(view.state.field(highlightField) !== Decoration.none ? [setHighlightsEffect.of(Decoration.none)] : []),
+            EditorView.scrollIntoView(pos),
+          ],
+          annotations: externalSync.of(true),
+        });
+      } else if (view.state.field(highlightField) !== Decoration.none) {
         view.dispatch({ effects: setHighlightsEffect.of(Decoration.none), annotations: externalSync.of(true) });
       }
+      return;
+    }
+    if (pendingPos !== null) {
+      const pos = Math.max(0, Math.min(normalized.length, pendingPos));
+      suppressScrollBriefly();
+      view.dispatch({
+        changes: { from: 0, to: current.length, insert: normalized },
+        selection: EditorSelection.cursor(pos),
+        effects: EditorView.scrollIntoView(pos),
+        annotations: externalSync.of(true),
+      });
+      view.contentDOM.focus({ preventScroll: true });
       return;
     }
     const prevSel = view.state.selection.main;
@@ -638,7 +687,7 @@ export const Cm6Editor = forwardRef<Cm6EditorHandle, Cm6EditorProps>(function Cm
       selection: EditorSelection.range(nextAnchor, nextHead),
       annotations: externalSync.of(true),
     });
-  }, [props.value]);
+  }, [props.value, suppressScrollBriefly]);
 
   // Sync verified inline highlights incrementally.
   useEffect(() => {
@@ -708,6 +757,28 @@ export const Cm6Editor = forwardRef<Cm6EditorHandle, Cm6EditorProps>(function Cm
       const { from, to } = view.state.selection.main;
       return rawSpanFromDomRange(latestRaw.current, from, to);
     },
+    setCaret(offset: ScalarOffset, expectedText?: string) {
+      const view = viewRef.current;
+      if (
+        view
+        && (expectedText === undefined || latestRaw.current === expectedText)
+        && view.state.doc.toString() === normalizeLineBreaks(latestRaw.current)
+      ) {
+        pendingCaretRef.current = null;
+        const cmPos = scalarToDomUtf16(latestRaw.current, offset);
+        if (cmPos === null) return;
+        const pos = Math.max(0, Math.min(view.state.doc.length, cmPos));
+        suppressScrollBriefly();
+        view.contentDOM.focus({ preventScroll: true });
+        view.dispatch({
+          selection: EditorSelection.cursor(pos),
+          effects: EditorView.scrollIntoView(pos),
+          annotations: externalSync.of(true),
+        });
+        return;
+      }
+      pendingCaretRef.current = { offset, expectedText, baseText: latestRaw.current };
+    },
     scrollRatio() {
       return readScrollRatio(viewRef.current?.scrollDOM ?? null);
     },
@@ -723,7 +794,7 @@ export const Cm6Editor = forwardRef<Cm6EditorHandle, Cm6EditorProps>(function Cm
       suppressScrollBriefly();
       scroller.scrollTop = nextTop;
     },
-  }), []);
+  }), [suppressScrollBriefly]);
 
   return (
     <div

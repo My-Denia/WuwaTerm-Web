@@ -186,8 +186,10 @@ export function findConcordanceSpans(
     }
   }
 
-  // General path: map every UTF-16 unit of the whitespace-folded lowercase string
-  // back to its exact UTF-16 range `[origStart, origEnd)` in `text`.
+  // General path: fold each non-whitespace token as a whole string (matching
+  // `normalizeConcordanceText` on context-sensitive lowercase such as Greek final
+  // sigma `Σ -> ς` as well as length-changing casefolds such as `İ -> i\u0307`),
+  // mapping every UTF-16 unit back to its exact `[origStart, origEnd)` range.
   const foldedChars: string[] = [];
   const origStarts: number[] = [];
   const origEnds: number[] = [];
@@ -199,8 +201,7 @@ export function findConcordanceSpans(
   let pendingWsEnd = -1;
 
   while (i < len) {
-    const code = text.charCodeAt(i);
-    if (isWhitespaceCode(code)) {
+    if (isWhitespaceCode(text.charCodeAt(i))) {
       if (seenNonWs) {
         if (pendingWsStart < 0) pendingWsStart = i;
         pendingWsEnd = i + 1;
@@ -218,16 +219,54 @@ export function findConcordanceSpans(
     }
     seenNonWs = true;
 
-    const cp = text.codePointAt(i)!;
-    const step = cp > 0xffff ? 2 : 1;
-    const raw = text.slice(i, i + step);
-    const lowered = raw.toLowerCase();
-    for (let k = 0; k < lowered.length; k += 1) {
-      foldedChars.push(lowered[k]!);
-      origStarts.push(i);
-      origEnds.push(i + step);
+    const runStart = i;
+    while (i < len && !isWhitespaceCode(text.charCodeAt(i))) {
+      const cp = text.codePointAt(i)!;
+      i += cp > 0xffff ? 2 : 1;
     }
-    i += step;
+    const runEnd = i;
+    const runRaw = text.slice(runStart, runEnd);
+    const runLower = runRaw.toLowerCase();
+
+    if (runLower.length === runRaw.length) {
+      let u = 0;
+      while (u < runRaw.length) {
+        const cp = runRaw.codePointAt(u)!;
+        const step = cp > 0xffff ? 2 : 1;
+        const origFrom = runStart + u;
+        const origTo = origFrom + step;
+        for (let k = 0; k < step; k += 1) {
+          foldedChars.push(runLower[u + k]!);
+          origStarts.push(origFrom);
+          origEnds.push(origTo);
+        }
+        u += step;
+      }
+    } else {
+      let u = 0;
+      let lowPos = 0;
+      while (u < runRaw.length) {
+        const cp = runRaw.codePointAt(u)!;
+        const step = cp > 0xffff ? 2 : 1;
+        const origFrom = runStart + u;
+        const origTo = origFrom + step;
+        const cpLowerLen = runRaw.slice(u, u + step).toLowerCase().length;
+        const sliceEnd = Math.min(runLower.length, lowPos + cpLowerLen);
+        for (let k = lowPos; k < sliceEnd; k += 1) {
+          foldedChars.push(runLower[k]!);
+          origStarts.push(origFrom);
+          origEnds.push(origTo);
+        }
+        lowPos = sliceEnd;
+        u += step;
+      }
+      while (lowPos < runLower.length) {
+        foldedChars.push(runLower[lowPos]!);
+        origStarts.push(runStart);
+        origEnds.push(runEnd);
+        lowPos += 1;
+      }
+    }
   }
 
   const folded = foldedChars.join('');

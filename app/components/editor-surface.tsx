@@ -22,6 +22,8 @@ export type EditorSurfaceHandle = {
   reveal(span: Span): boolean;
   /** The selected range as a scalar span of the document text, or null when nothing is selected. */
   selection(): Span | null;
+  /** Collapse the caret to `offset` (immediately if synced, or atomically when `expectedText` commits). */
+  setCaret(offset: ScalarOffset, expectedText?: string): void;
   /** Current vertical scroll ratio in [0, 1], or null when the active surface cannot scroll. */
   scrollRatio(): number | null;
   /** Programmatically scroll the active surface to a [0, 1] ratio without firing `onScrollRatio`. */
@@ -290,6 +292,7 @@ export const EditorSurfaceAdapter = forwardRef<EditorSurfaceHandle, Props>(funct
   const previewBox = useRef<HTMLDivElement>(null);
   const [Cm6Comp, setCm6Comp] = useState<typeof Cm6EditorComponent | null>(() => (props.enhanced ? cachedCm6 : null));
   const pendingHandoffRef = useRef<Cm6HandoffState | null>(null);
+  const pendingTextareaCaretRef = useRef<{ offset: ScalarOffset; expectedText?: string; baseText: string } | null>(null);
   const hasMountedOnce = useRef(false);
 
   const composing = useRef(false);
@@ -359,6 +362,25 @@ export const EditorSurfaceAdapter = forwardRef<EditorSurfaceHandle, Props>(funct
     if (suppressRaf.current !== null) cancelAnimationFrame(suppressRaf.current);
   }, []);
 
+  useLayoutEffect(() => {
+    const pending = pendingTextareaCaretRef.current;
+    if (!pending || useCm6) return;
+    const element = box.current;
+    if (!element) return;
+    if (pending.expectedText !== undefined && props.value !== pending.expectedText) {
+      if (props.value !== pending.baseText) {
+        pendingTextareaCaretRef.current = null;
+      }
+      return;
+    }
+    pendingTextareaCaretRef.current = null;
+    const domPos = scalarToDomUtf16(props.value, pending.offset);
+    if (domPos === null) return;
+    element.focus({ preventScroll: true });
+    element.setSelectionRange(domPos, domPos);
+    pendingHandoffRef.current = captureTextareaSnapshot(element, props.value);
+  }, [props.value, useCm6]);
+
   const activeTextareaScroller = (): HTMLElement | null => (previewRef.current ? previewBox.current : box.current);
 
   useImperativeHandle(ref, () => ({
@@ -393,6 +415,25 @@ export const EditorSurfaceAdapter = forwardRef<EditorSurfaceHandle, Props>(funct
       const text = latest.current;
       if (!element || element.selectionStart === element.selectionEnd) return null;
       return rawSpanFromDomRange(text, element.selectionStart, element.selectionEnd);
+    },
+    setCaret(offset, expectedText) {
+      if (useCm6Ref.current && cm6Ref.current) {
+        pendingTextareaCaretRef.current = null;
+        cm6Ref.current.setCaret(offset, expectedText);
+        return;
+      }
+      const element = box.current;
+      const text = latest.current;
+      if (element && (expectedText === undefined || text === expectedText)) {
+        pendingTextareaCaretRef.current = null;
+        const domPos = scalarToDomUtf16(text, offset);
+        if (domPos === null) return;
+        element.focus({ preventScroll: true });
+        element.setSelectionRange(domPos, domPos);
+        pendingHandoffRef.current = captureTextareaSnapshot(element, text);
+        return;
+      }
+      pendingTextareaCaretRef.current = { offset, expectedText, baseText: text };
     },
     scrollRatio() {
       if (previewRef.current) return readScrollRatio(previewBox.current);

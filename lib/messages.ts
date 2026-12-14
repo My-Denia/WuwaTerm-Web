@@ -210,6 +210,7 @@ const zh = {
     },
     csvRowReasons: {
       missing_columns: '至少需要「原文」和「译文」两列',
+      extra_columns: '存在超出表头列数的多余非空列（含逗号请加双引号）',
       missing_source: '原文不能为空',
       missing_target: '译文不能为空',
       field_too_long: '「{field}」超过 {max} 个字符上限',
@@ -1335,6 +1336,7 @@ const en: typeof zh = {
     },
     csvRowReasons: {
       missing_columns: 'at least two columns (source and target) are required',
+      extra_columns: 'contains extra non-empty columns beyond the header width (quote cells containing commas)',
       missing_source: 'source is empty',
       missing_target: 'target is empty',
       field_too_long: '“{field}” exceeds {max} characters',

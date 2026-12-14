@@ -37,6 +37,7 @@ export type TermbaseCsvRowErrorField = 'row' | 'source' | 'target' | 'direction'
 
 export type TermbaseCsvRowErrorReason =
   | 'missing_columns'
+  | 'extra_columns'
   | 'missing_source'
   | 'missing_target'
   | 'field_too_long'
@@ -242,98 +243,13 @@ export function detectTermbaseDelimiter(body: string, filename?: string): Termba
   return ',';
 }
 
-/** Finds the 1-based physical line number where an RFC 4180 quote error occurs. */
-function findCsvSyntaxErrorLine(body: string, delimiter: TermbaseCsvDelimiter): number {
-  let pos = 0;
-  const len = body.length;
-  let line = 1;
-
-  while (pos < len) {
-    const isQuoted = body.charCodeAt(pos) === 0x22;
-    if (isQuoted) {
-      const openLine = line;
-      pos += 1;
-      let closed = false;
-      while (pos < len) {
-        const ch = body[pos]!;
-        if (ch === '"') {
-          if (pos + 1 < len && body[pos + 1] === '"') {
-            pos += 2;
-          } else {
-            pos += 1;
-            closed = true;
-            break;
-          }
-        } else {
-          if (ch === '\r' && body[pos + 1] === '\n') {
-            line += 1;
-            pos += 2;
-          } else {
-            if (ch === '\n' || ch === '\r') line += 1;
-            pos += 1;
-          }
-        }
-      }
-      if (!closed) return openLine;
-    } else {
-      while (pos < len) {
-        const ch = body[pos]!;
-        if (ch === delimiter || ch === '\n' || ch === '\r') break;
-        if (ch === '"') return line;
-        pos += 1;
-      }
-    }
-
-    if (pos >= len) break;
-    const next = body[pos]!;
-    if (next === delimiter) {
-      pos += 1;
-    } else if (next === '\r' && body[pos + 1] === '\n') {
-      line += 1;
-      pos += 2;
-    } else if (next === '\n' || (!isQuoted && next === '\r')) {
-      line += 1;
-      pos += 1;
-    } else {
-      return line;
-    }
-  }
-  return line;
-}
-
-function countLineBreaks(text: string): number {
-  let count = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i]!;
-    if (ch === '\r') {
-      count += 1;
-      if (text[i + 1] === '\n') i += 1;
-    } else if (ch === '\n') {
-      count += 1;
-    }
-  }
-  return count;
-}
-
-function computeRowStartLines(rows: readonly CsvRowEntry[]): number[] {
-  const starts: number[] = [];
-  let currentLine = 1;
-  for (let i = 0; i < rows.length; i += 1) {
-    starts.push(currentLine);
-    const row = rows[i]!;
-    for (let c = 0; c < row.rawCells.length; c += 1) {
-      currentLine += countLineBreaks(row.rawCells[c]!);
-    }
-    if (row.rowEol) currentLine += 1;
-  }
-  return starts;
-}
-
-function isBlankRow(row: CsvRowEntry): boolean {
-  for (let i = 0; i < row.values.length; i += 1) {
-    if (row.values[i]!.trim().length > 0) return false;
-  }
-  return true;
+/** Truly blank physical line only: a single unquoted whitespace-only cell. Rows like `,` or `""` are NOT blank. */
+function isBlankPhysicalRow(row: CsvRowEntry): boolean {
+  return (
+    row.rawCells.length === 1
+    && row.rawCells[0]!.charCodeAt(0) !== 0x22
+    && row.values[0]!.trim().length === 0
+  );
 }
 
 type ColumnMap = {
@@ -482,7 +398,7 @@ export function parseTermbaseCsvText(
         ok: false,
         errorCode: 'csv_syntax_error',
         delimiter,
-        syntaxLine: findCsvSyntaxErrorLine(body, delimiter),
+        syntaxLine: error.line ?? 1,
         rowErrors: [],
         totalRowErrors: 0,
       };
@@ -490,8 +406,7 @@ export function parseTermbaseCsvText(
     throw error;
   }
 
-  const rowStartLines = computeRowStartLines(rows);
-  const firstNonBlankIdx = rows.findIndex(row => !isBlankRow(row));
+  const firstNonBlankIdx = rows.findIndex(row => !isBlankPhysicalRow(row));
   if (firstNonBlankIdx < 0) {
     return { ok: false, errorCode: 'csv_empty', delimiter, rowErrors: [], totalRowErrors: 0 };
   }
@@ -504,7 +419,7 @@ export function parseTermbaseCsvText(
       errorCode: 'csv_duplicate_header',
       delimiter,
       hasHeader: true,
-      syntaxLine: rowStartLines[firstNonBlankIdx],
+      syntaxLine: firstRow.startLine,
       rowErrors: [],
       totalRowErrors: 0,
     };
@@ -520,7 +435,7 @@ export function parseTermbaseCsvText(
   };
 
   if (columns.hasHeader) {
-    const headerLine = rowStartLines[firstNonBlankIdx]!;
+    const headerLine = firstRow.startLine;
     for (let c = 0; c < firstRow.values.length; c += 1) {
       const bad = checkIllegalChars(firstRow.values[c]!);
       if (bad) {
@@ -533,11 +448,12 @@ export function parseTermbaseCsvText(
   const stamp = termbaseNow(options.now);
   const entries: TermbaseEntry[] = [];
   const dataStartIdx = columns.hasHeader ? firstNonBlankIdx + 1 : firstNonBlankIdx;
+  const maxWidth = columns.hasHeader ? firstRow.values.length : 5;
 
   for (let i = dataStartIdx; i < rows.length; i += 1) {
     const row = rows[i]!;
-    if (isBlankRow(row)) continue;
-    const line = rowStartLines[i]!;
+    if (isBlankPhysicalRow(row)) continue;
+    const line = row.startLine;
     let rowBad = false;
 
     // Validate every cell in the row so illegal bytes in extra columns are never silently dropped.
@@ -558,18 +474,31 @@ export function parseTermbaseCsvText(
       }
     }
 
+    // Refuse non-empty cells past the declared header width (or past the 5-column headerless schema).
+    if (row.values.length > maxWidth) {
+      for (let c = maxWidth; c < row.values.length; c += 1) {
+        if (row.values[c]!.trim().length > 0) {
+          pushRowError({ line, field: 'row', reason: 'extra_columns' });
+          rowBad = true;
+          break;
+        }
+      }
+    }
+
     if (row.values.length <= Math.max(columns.sourceIdx, columns.targetIdx)) {
       pushRowError({ line, field: 'row', reason: 'missing_columns' });
       continue;
     }
 
-    const source = (row.values[columns.sourceIdx] ?? '').trim();
-    const target = (row.values[columns.targetIdx] ?? '').trim();
+    // Preserve exact cell text for lossless round-trip (aligned with `lib/termbase.ts:boundedString`);
+    // use `.trim()` only for blank-field checks and enum token parsing.
+    const source = row.values[columns.sourceIdx] ?? '';
+    const target = row.values[columns.targetIdx] ?? '';
     const rawDirection = columns.directionIdx >= 0 ? (row.values[columns.directionIdx] ?? '').trim() : '';
     const rawKind = columns.kindIdx >= 0 ? (row.values[columns.kindIdx] ?? '').trim() : '';
-    const note = columns.noteIdx >= 0 ? (row.values[columns.noteIdx] ?? '').trim() : '';
+    const note = columns.noteIdx >= 0 ? (row.values[columns.noteIdx] ?? '') : '';
 
-    if (!source) {
+    if (!source.trim()) {
       pushRowError({ line, field: 'source', reason: 'missing_source' });
       rowBad = true;
     } else if (scalarLength(source) > TERMBASE_LIMITS.source.max) {
@@ -577,7 +506,7 @@ export function parseTermbaseCsvText(
       rowBad = true;
     }
 
-    if (!target) {
+    if (!target.trim()) {
       pushRowError({ line, field: 'target', reason: 'missing_target' });
       rowBad = true;
     } else if (scalarLength(target) > TERMBASE_LIMITS.target.max) {
@@ -592,7 +521,7 @@ export function parseTermbaseCsvText(
         pushRowError({ line, field: 'direction', reason: 'invalid_direction' });
         rowBad = true;
       }
-    } else if (source) {
+    } else if (source.trim()) {
       direction = columns.defaultDirection ?? inferDirection(source);
     }
 
@@ -715,77 +644,39 @@ function termbaseMergeKey(entry: Pick<TermbaseEntry, 'direction' | 'source'>): s
   return `${entry.direction}\u0000${entry.source.trim().toLowerCase()}`;
 }
 
-/**
- * Computes a read-only preview of merging `incoming` into `existing`, including
- * official dictionary collision counts (reusing `findOfficialTermCollision`).
- */
-export function summarizeTermbaseImport(
-  existing: readonly TermbaseEntry[],
-  incoming: readonly TermbaseEntry[],
-  knownOfficialTerms?: OfficialTermIndex | readonly KnownOfficialTerm[],
-): TermbaseImportSummary {
-  const byKey = new Map<string, TermbaseEntry>();
-  for (const item of existing) {
-    byKey.set(termbaseMergeKey(item), item);
-  }
-
-  let added = 0;
-  let updated = 0;
-  let unchanged = 0;
-  let officialCollisions = 0;
-
-  for (const item of incoming) {
-    if (knownOfficialTerms && findOfficialTermCollision(item, knownOfficialTerms)) {
-      officialCollisions += 1;
-    }
-    const key = termbaseMergeKey(item);
-    const cur = byKey.get(key);
-    if (!cur) {
-      added += 1;
-      byKey.set(key, item);
-    } else {
-      const effectiveNote = item.note || cur.note;
-      if (
-        cur.source === item.source
-        && cur.target === item.target
-        && cur.kind === item.kind
-        && cur.note === effectiveNote
-      ) {
-        unchanged += 1;
-      } else {
-        updated += 1;
-        byKey.set(key, { ...cur, source: item.source, target: item.target, kind: item.kind, note: effectiveNote });
-      }
-    }
-  }
-
-  return {
-    incomingCount: incoming.length,
-    added,
-    updated,
-    unchanged,
-    officialCollisions,
-  };
-}
+export type TermbaseMergePlan = TermbaseMergeResult & {
+  incomingCount: number;
+  officialCollisions: number;
+};
 
 /**
- * Merges validated `incoming` termbase entries into `existing` by `(direction, normalized source)`.
- * Existing matching entries are updated in place (preserving their id); new entries receive fresh ids.
- * Enforces `MAX_TERMBASE_ENTRIES` and `MAX_TERMBASE_BYTES`.
+ * Single pure merge planner shared by import preview (`summarizeTermbaseImport`) and
+ * merge execution (`mergeTermbaseEntries`). Uses first-entry-wins indexing per
+ * `(direction, normalized source)` to match `findSameSourceTermbaseEntry` and
+ * `selectUserGlossaryReferences` in `lib/termbase.ts`.
  */
-export function mergeTermbaseEntries(
+export function planTermbaseMerge(
   existing: readonly TermbaseEntry[],
   incoming: readonly TermbaseEntry[],
-  now: Date = new Date(),
-): TermbaseMergeResult {
-  const stamp = termbaseNow(now);
+  options: {
+    now?: Date;
+    knownOfficialTerms?: OfficialTermIndex | readonly KnownOfficialTerm[];
+    validateCapacity?: boolean;
+  } = {},
+): TermbaseMergePlan {
+  const stamp = termbaseNow(options.now);
+  const validateCapacity = options.validateCapacity === true;
   const byKey = new Map<string, number>();
   const takenIds = new Set<string>();
   const merged: TermbaseEntry[] = existing.map((item, idx) => {
-    byKey.set(termbaseMergeKey(item), idx);
+    const key = termbaseMergeKey(item);
+    // First-entry-wins: never overwrite an earlier duplicate's slot so updates take effect
+    // on the same entry that `findSameSourceTermbaseEntry` and `selectUserGlossaryReferences` read.
+    if (!byKey.has(key)) byKey.set(key, idx);
     takenIds.add(item.id);
     return { ...item };
   });
+
   let nextIdNum = merged.length + 1;
   const allocateId = (): string => {
     for (;;) {
@@ -801,13 +692,17 @@ export function mergeTermbaseEntries(
   let added = 0;
   let updated = 0;
   let unchanged = 0;
+  let officialCollisions = 0;
 
   for (const item of incoming) {
+    if (options.knownOfficialTerms && findOfficialTermCollision(item, options.knownOfficialTerms)) {
+      officialCollisions += 1;
+    }
     const key = termbaseMergeKey(item);
     const idx = byKey.get(key);
     if (idx !== undefined) {
       const cur = merged[idx]!;
-      const effectiveNote = item.note || cur.note;
+      const effectiveNote = item.note.length > 0 ? item.note : cur.note;
       if (
         cur.source === item.source
         && cur.target === item.target
@@ -828,7 +723,7 @@ export function mergeTermbaseEntries(
       updated += 1;
       continue;
     }
-    if (merged.length >= MAX_TERMBASE_ENTRIES) {
+    if (validateCapacity && merged.length >= MAX_TERMBASE_ENTRIES) {
       throw new TermbaseError('termbase_too_many_entries', `${merged.length + 1} entries`);
     }
     const id = allocateId();
@@ -845,18 +740,61 @@ export function mergeTermbaseEntries(
     added += 1;
   }
 
-  const candidate: Termbase = {
-    format: TERMBASE_FORMAT,
-    schema_version: 1,
-    updated_at: stamp,
-    entries: merged,
-  };
-  serializeTermbase(candidate);
-  const validated = validateTermbase(candidate);
+  let finalEntries = merged;
+  if (validateCapacity) {
+    const candidate: Termbase = {
+      format: TERMBASE_FORMAT,
+      schema_version: 1,
+      updated_at: stamp,
+      entries: merged,
+    };
+    serializeTermbase(candidate);
+    finalEntries = validateTermbase(candidate).entries;
+  }
+
   return {
-    entries: validated.entries,
+    entries: finalEntries,
+    incomingCount: incoming.length,
     added,
     updated,
     unchanged,
+    officialCollisions,
+  };
+}
+
+/**
+ * Computes a read-only preview of merging `incoming` into `existing`, including
+ * official dictionary collision counts. Delegates to `planTermbaseMerge`.
+ */
+export function summarizeTermbaseImport(
+  existing: readonly TermbaseEntry[],
+  incoming: readonly TermbaseEntry[],
+  knownOfficialTerms?: OfficialTermIndex | readonly KnownOfficialTerm[],
+): TermbaseImportSummary {
+  const plan = planTermbaseMerge(existing, incoming, { knownOfficialTerms, validateCapacity: false });
+  return {
+    incomingCount: plan.incomingCount,
+    added: plan.added,
+    updated: plan.updated,
+    unchanged: plan.unchanged,
+    officialCollisions: plan.officialCollisions,
+  };
+}
+
+/**
+ * Merges validated `incoming` termbase entries into `existing` by `(direction, normalized source)`.
+ * Enforces `MAX_TERMBASE_ENTRIES` and `MAX_TERMBASE_BYTES`. Delegates to `planTermbaseMerge`.
+ */
+export function mergeTermbaseEntries(
+  existing: readonly TermbaseEntry[],
+  incoming: readonly TermbaseEntry[],
+  now: Date = new Date(),
+): TermbaseMergeResult {
+  const plan = planTermbaseMerge(existing, incoming, { now, validateCapacity: true });
+  return {
+    entries: plan.entries,
+    added: plan.added,
+    updated: plan.updated,
+    unchanged: plan.unchanged,
   };
 }
