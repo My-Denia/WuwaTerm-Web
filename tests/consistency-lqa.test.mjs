@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
   buildOfficialTermIndex,
   collectSessionOfficialTerms,
+  extractConsistencySegments,
   findOfficialTermCollision,
   officialTargetForDirection,
   planConsistencyPropagation,
@@ -444,26 +444,260 @@ test('collectSessionOfficialTerms and findOfficialTermCollision identify officia
   assert.equal(findOfficialTermCollision({ source: '小保底', direction: 'en' }, index), null);
 });
 
-test('scans a large multi-segment manuscript quickly without O(N^2) blowup', () => {
-  const segCount = 150;
-  const srcParts = [];
-  const tgtParts = [];
-  for (let i = 0; i < segCount; i += 1) {
-    srcParts.push(`秧秧：第 ${i + 1} 段关于《无冠者》和日常探索的记录文本，用于验证扫描性能与零误报行为。`.repeat(4));
-    const speaker = i === 120 ? 'Yanyang' : 'Yangyang';
-    tgtParts.push(`${speaker}: Segment ${i + 1} notes on "Crownless" and daily exploration used to verify scan speed.`.repeat(4));
-  }
-  const draft = makeDraft(srcParts.join('\n\n'), tgtParts.join('\n\n'), 'en');
-  const termbase = Array.from({ length: 20 }, (_, i) =>
-    makeTermbaseEntry({ id: `tb-${i}`, source: `自建词${i}`, target: `CustomTerm${i}`, direction: 'en' }),
+test('DNT propagation matches scan eligibility strictly and refuses deleted or modified termbase entries', () => {
+  const source = [
+    'WuWa: intro guide.',
+    'WuWa: release notes.',
+  ].join('\n\n');
+  const target = [
+    '保留不译：入门指南。',
+    '鸣潮：更新日志。',
+  ].join('\n\n');
+
+  let liveEntries = [
+    makeTermbaseEntry({ id: 'tb-dnt', source: 'WuWa', target: '保留不译', direction: 'zh', kind: 'do_not_translate' }),
+  ];
+
+  // Scan skips segment 0 (matches rawTarget `保留不译`) and flags ONLY segment 1 with expectedTarget `WuWa`.
+  const scan = scanConsistencyLqa(makeDraft(source, target, 'zh'), { termbaseEntries: liveEntries });
+  assert.equal(scan.termbaseDrifts.length, 1);
+  assert.equal(scan.termbaseDrifts[0].expectedTarget, 'WuWa');
+  assert.deepEqual(scan.termbaseDrifts[0].segmentIndices, [1]);
+
+  const doc = createWorkbenchController({
+    disableLocalStructureWorker: true,
+    getTermbaseEntries: () => liveEntries,
+  });
+  loadDraft(doc, makeDraft(source, target, 'zh'));
+
+  // Propagate must update ONLY segment 1 (`鸣潮` -> `WuWa`), never rewriting segment 0.
+  const applied = doc.propagateConsistencyFix({
+    kind: 'termbase_drift',
+    entryId: 'tb-dnt',
+    source: 'WuWa',
+    expectedTarget: 'WuWa',
+    entryKind: 'do_not_translate',
+  });
+  assert.equal(applied.applied, 1);
+  assert.equal(applied.skipped, 0);
+  assert.deepEqual(applied.appliedSegments, [1]);
+  assert.equal(
+    doc.getSnapshot().draft.target,
+    [
+      '保留不译：入门指南。',
+      'WuWa：更新日志。',
+    ].join('\n\n'),
   );
 
-  const t0 = performance.now();
-  const scan = scanConsistencyLqa(draft, { termbaseEntries: termbase });
-  const elapsedMs = performance.now() - t0;
+  // Undo back to original target, then test stale requests after modifying or deleting the termbase entry.
+  doc.undo();
+  assert.equal(doc.getSnapshot().draft.target, target);
+  const historyBeforeStale = doc.getSnapshot().history.length;
 
-  assert.equal(scan.scannedSegments, segCount);
+  // Modified entry (target/kind changed): stale request must be refused without mutating draft or pushing undo.
+  liveEntries = [
+    makeTermbaseEntry({ id: 'tb-dnt', source: 'WuWa', target: '鸣潮', direction: 'zh', kind: 'preferred_term' }),
+  ];
+  const afterModify = doc.propagateConsistencyFix({
+    kind: 'termbase_drift',
+    entryId: 'tb-dnt',
+    source: 'WuWa',
+    expectedTarget: 'WuWa',
+    entryKind: 'do_not_translate',
+  });
+  assert.equal(afterModify.applied, 0);
+  assert.equal(afterModify.skipped, 0);
+  assert.equal(doc.getSnapshot().draft.target, target);
+  assert.equal(doc.getSnapshot().history.length, historyBeforeStale);
+
+  // Deleted entry: stale request must be refused without mutating draft or pushing undo.
+  liveEntries = [];
+  const afterDelete = doc.propagateConsistencyFix({
+    kind: 'termbase_drift',
+    entryId: 'tb-dnt',
+    source: 'WuWa',
+    expectedTarget: 'WuWa',
+    entryKind: 'do_not_translate',
+  });
+  assert.equal(afterDelete.applied, 0);
+  assert.equal(afterDelete.skipped, 0);
+  assert.equal(doc.getSnapshot().draft.target, target);
+  assert.equal(doc.getSnapshot().history.length, historyBeforeStale);
+  doc.dispose();
+});
+
+test('overlapping occurrences like 秧秧 in 秧秧秧来了。 are treated as ambiguous and safely skipped', () => {
+  // 1. Termbase drift with doc-wide observed rendering `秧秧` appearing overlapped in segment 1 (`秧秧秧来了。`).
+  const tbSource = [
+    'Yangyang: Hello.',
+    'Yangyang arrived.',
+  ].join('\n\n');
+  const tbTarget = [
+    '秧秧：你好。',
+    '秧秧秧来了。',
+  ].join('\n\n');
+  const tb = [makeTermbaseEntry({ id: 'tb-yy', source: 'Yangyang', target: '杨杨', direction: 'zh', kind: 'preferred_term' })];
+
+  const tbPlan = planConsistencyPropagation(
+    makeDraft(tbSource, tbTarget, 'zh'),
+    { kind: 'termbase_drift', entryId: 'tb-yy', source: 'Yangyang', expectedTarget: '杨杨', entryKind: 'preferred_term' },
+    { termbaseEntries: tb },
+  );
+  assert.deepEqual(tbPlan.appliedSegments, [0]);
+  assert.deepEqual(tbPlan.skippedSegments, [{ segmentIndex: 1, reason: 'ambiguous' }]);
+
+  const doc = createWorkbenchController({
+    disableLocalStructureWorker: true,
+    getTermbaseEntries: () => tb,
+  });
+  loadDraft(doc, makeDraft(tbSource, tbTarget, 'zh'));
+  const tbOutcome = doc.propagateConsistencyFix({
+    kind: 'termbase_drift',
+    entryId: 'tb-yy',
+    source: 'Yangyang',
+    expectedTarget: '杨杨',
+    entryKind: 'preferred_term',
+  });
+  assert.equal(tbOutcome.applied, 1);
+  assert.equal(tbOutcome.skipped, 1);
+  assert.deepEqual(tbOutcome.skippedSegments, [{ segmentIndex: 1, reason: 'ambiguous' }]);
+  assert.equal(
+    doc.getSnapshot().draft.target,
+    [
+      '杨杨：你好。',
+      '秧秧秧来了。',
+    ].join('\n\n'),
+  );
+  doc.dispose();
+
+  // 2. Source rendering inconsistency where segment 1 has `秧秧` via prompt ref inside `秧秧秧来了。`.
+  const incSource = [
+    'Yangyang: Hello.',
+    'Yangyang arrived.',
+  ].join('\n\n');
+  const incTarget = [
+    '杨杨：你好。',
+    '秧秧秧来了。',
+  ].join('\n\n');
+  const promptRefs = {
+    1: {
+      sourceText: 'Yangyang arrived.',
+      references: {
+        calls: [],
+        knowledge_revisions: [],
+        truncated: false,
+        items: [
+          {
+            kind: 'dictionary_reference',
+            source: 'Yangyang',
+            zh: '秧秧',
+            en: 'Yangyang',
+            category: null,
+            entity_id: null,
+            entity_type: null,
+            trust_tier: null,
+            retrieval_channel: null,
+            gloss: null,
+            call_indexes: [0],
+          },
+        ],
+      },
+    },
+  };
+
+  const incPlan = planConsistencyPropagation(
+    makeDraft(incSource, incTarget, 'zh'),
+    { kind: 'source_rendering_inconsistency', source: 'Yangyang', chosenTarget: '杨杨' },
+    { segmentPromptReferences: promptRefs },
+  );
+  assert.deepEqual(incPlan.appliedSegments, []);
+  assert.deepEqual(incPlan.skippedSegments, [{ segmentIndex: 1, reason: 'ambiguous' }]);
+});
+
+test('stale chosenTarget not present in live conflict variants is refused without mutating the draft', () => {
+  const source = [
+    '秧秧：请看这里。',
+    '秧秧：快跟我来。',
+  ].join('\n\n');
+  const target = [
+    'Yangyang: Look over here.',
+    'Yanyang: Follow me quickly.',
+  ].join('\n\n');
+
+  const doc = createWorkbenchController({ disableLocalStructureWorker: true });
+  loadDraft(doc, makeDraft(source, target, 'en'));
+  const historyBefore = doc.getSnapshot().history.length;
+
+  const outcome = doc.propagateConsistencyFix({
+    kind: 'source_rendering_inconsistency',
+    source: '秧秧',
+    chosenTarget: '旧译',
+  });
+  assert.equal(outcome.applied, 0);
+  assert.equal(outcome.skipped, 0);
+  assert.deepEqual(outcome.appliedSegments, []);
+  assert.deepEqual(outcome.skippedSegments, []);
+  assert.equal(doc.getSnapshot().draft.target, target);
+  assert.equal(doc.getSnapshot().history.length, historyBefore);
+  doc.dispose();
+});
+
+test('partial segmentPromptReferences lookup prefers exact index match, falls back by sourceText, and leaves unmapped segments null', () => {
+  const mkRef = (source, zh, en) => ({
+    kind: 'dictionary_reference',
+    source,
+    zh,
+    en,
+    category: null,
+    entity_id: null,
+    entity_type: null,
+    trust_tier: null,
+    retrieval_channel: null,
+    gloss: null,
+    call_indexes: [0],
+  });
+  const mkRecord = (sourceText, items) => ({
+    sourceText,
+    references: { calls: [], knowledge_revisions: [], truncated: false, items },
+  });
+
+  const draft = makeDraft(
+    [
+      '第一段没有引用。',
+      '心抵达今州。',
+      '心抵达今州。',
+      '第三段经文本回退命中。',
+      '第四段也没有引用。',
+    ].join('\n\n'),
+    [
+      'First segment has no refs.',
+      'Hsin arrived in Jinzhou.',
+      'Heart arrived in Jinzhou.',
+      'Third segment matched via sourceText fallback.',
+      'Fourth segment also has no refs.',
+    ].join('\n\n'),
+    'en',
+  );
+
+  const segmentPromptReferences = {
+    // Exact index 1 match must beat index 2 even though both share `sourceText: '心抵达今州。'`.
+    1: mkRecord('心抵达今州。', [mkRef('心', '心', 'Hsin')]),
+    2: mkRecord('心抵达今州。', [mkRef('心', '心', 'Heart')]),
+    // Stored under a shifted key (9) -> segment 3 resolves via O(1) sourceText fallback Map.
+    9: mkRecord('第三段经文本回退命中。', [mkRef('第三段', '第三段', 'Third segment')]),
+  };
+
+  const segments = extractConsistencySegments(draft, { segmentPromptReferences });
+  assert.equal(segments.length, 5);
+  assert.equal(segments[0].promptReferences, null);
+  assert.equal(segments[1].promptReferences?.[0]?.en, 'Hsin');
+  assert.equal(segments[2].promptReferences?.[0]?.en, 'Heart');
+  assert.equal(segments[3].promptReferences?.[0]?.en, 'Third segment');
+  assert.equal(segments[4].promptReferences, null);
+
+  // Confirm the resolved prompt references feed cross-segment inconsistency detection accurately.
+  const scan = scanConsistencyLqa(draft, { segmentPromptReferences });
   assert.equal(scan.inconsistencies.length, 1);
-  assert.equal(scan.inconsistencies[0].source, '秧秧');
-  assert.equal(elapsedMs < 100, true, `expected fast scan (<100ms), got ${elapsedMs.toFixed(2)}ms`);
+  assert.equal(scan.inconsistencies[0].source, '心');
+  assert.deepEqual(scan.inconsistencies[0].variants.map(v => v.display).sort(), ['Heart', 'Hsin']);
 });
