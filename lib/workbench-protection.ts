@@ -5,7 +5,15 @@
 import { validFormatEnvelope } from './manuscript.js';
 import { sha256Hex } from './sha256.js';
 import type { Direction, FormatEnvelopeV6, ParagraphProtectionEntry } from './workbench-model.ts';
-import { parseCsv, parseSrt, parseStructuredJson, parseTsv, type StructuredFormatEnvelope } from './structured-formats.ts';
+import {
+  StructuredFormatError,
+  parseCsv,
+  parseSrt,
+  parseStructuredJson,
+  parseTsv,
+  type StructuredFormatEnvelope,
+} from './structured-formats.ts';
+import { TextKernelUnavailableError } from './structure-worker-client.ts';
 import { diffSplice } from './semantic-run.js';
 import { segmentParagraphs } from './tm-segment.ts';
 
@@ -46,12 +54,14 @@ export type FormatEnvelopeRejection = 'raw_sha256' | 'parse' | 'slot_count' | 's
 export type FormatEnvelopeRestore =
   | { status: 'absent' }
   | { status: 'restored'; envelope: FormatEnvelopeV6; structured: StructuredFormatEnvelope }
+  | { status: 'kernel_unavailable'; envelope: FormatEnvelopeV6 }
   | { status: 'rejected'; reason: FormatEnvelopeRejection };
 
 /**
  * Re-parses a stored envelope with its recorded kind and columns and checks both digests and the slot count. The shape was
  * already checked by the container reader; anything that does not reproduce exactly is rejected here, so the caller can keep
- * the bilingual manuscript and disable only the original-format export skeleton.
+ * the bilingual manuscript and disable only the original-format export skeleton. When the local WASM kernel is temporarily
+ * unavailable, the valid stored envelope is returned intact as `kernel_unavailable` so saving never destroys it.
  */
 export async function restoreFormatEnvelope(stored: unknown): Promise<FormatEnvelopeRestore> {
   if (stored === null || stored === undefined) return { status: 'absent' };
@@ -69,7 +79,13 @@ export async function restoreFormatEnvelope(stored: unknown): Promise<FormatEnve
         ? (await parseCsv(envelope.raw, 'table.csv', options)).envelope
         : (await parseTsv(envelope.raw, 'table.tsv', options)).envelope;
     }
-  } catch {
+  } catch (cause) {
+    if (
+      (cause instanceof StructuredFormatError && cause.code === 'structured_kernel_unavailable')
+      || cause instanceof TextKernelUnavailableError
+    ) {
+      return { status: 'kernel_unavailable', envelope };
+    }
     return { status: 'rejected', reason: 'parse' };
   }
   if (structured.slotCount !== envelope.slot_count) return { status: 'rejected', reason: 'slot_count' };

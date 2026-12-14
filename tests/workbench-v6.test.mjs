@@ -4,8 +4,9 @@ import { createWorkbenchController } from '../lib/workbench-controller.ts';
 import { sha256Hex } from '../lib/sha256.js';
 import {
   addParagraphProtection, formatEnvelopeOf, languageDirectionOf, paragraphProtectionForSave, protectedParagraphIndices,
-  paragraphProtectionNeeded, remapParagraphProtection, restoreFormatEnvelope, restoreParagraphProtection, sourceSlotsSha256, textSha256,
+  paragraphProtectionNeeded, remapParagraphProtection, restoreFormatEnvelope, restoreParagraphProtection, textSha256,
 } from '../lib/workbench-protection.ts';
+import { setSharedTextKernelClientOverride } from '../lib/structure-worker-client.ts';
 import { applyAutoPropagateToDraft } from '../lib/workbench-segment-filter.ts';
 import { parseCsv, parseSrt, parseStructuredJson } from '../lib/structured-formats.ts';
 import { segmentParagraphs } from '../lib/tm-segment.ts';
@@ -277,4 +278,34 @@ test('whole-document machine translation replaces the target and clears old prot
   const after = doc.getSnapshot();
   assert.equal(after.draft.target, 'Machine target.');
   assert.deepEqual(after.paragraphProtection, [], 'old anchors cannot survive a replaced target');
+});
+
+test('reopening a valid v6 file while the local WASM kernel is unavailable preserves formatEnvelope for saving and disables export cleanly', async () => {
+  const maker = createWorkbenchController();
+  const csv = 'id,zh,en\r\n1,今汐,Jinhsi\r\n2,声骸,Echo\r\n';
+  await maker.importFile(fileOf('table.csv', csv));
+  maker.editText('target', 'Jinhsi edited\n\nEcho edited');
+  const savedText = maker.save().content;
+  const savedV6 = JSON.parse(savedText);
+
+  setSharedTextKernelClientOverride({
+    formatsParse: async () => ({ ok: false, reason: 'wasm_load_failed' }),
+  });
+  try {
+    assert.deepEqual(
+      await restoreFormatEnvelope(savedV6.format_envelope),
+      { status: 'kernel_unavailable', envelope: savedV6.format_envelope },
+    );
+
+    const reopened = createWorkbenchController();
+    assert.equal((await reopened.importFile(fileOf('wuwaterm-manuscript.json', savedText))).status, 'imported');
+    const snap = reopened.getSnapshot();
+    assert.equal(snap.structuredFormat, null, 'original-format export skeleton is disabled while kernel is unavailable');
+    assert.deepEqual(snap.formatEnvelope, savedV6.format_envelope, 'valid formatEnvelope must be preserved, never discarded');
+    assert.equal(snap.notice, 'manuscriptSkeletonKernelUnavailable');
+    assert.equal(await reopened.exportStructured(), null);
+    assert.equal(reopened.save().content, savedText, 're-saving must keep the exact v6 format_envelope intact');
+  } finally {
+    setSharedTextKernelClientOverride(null);
+  }
 });

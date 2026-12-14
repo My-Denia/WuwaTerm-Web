@@ -899,6 +899,7 @@ const zh = {
     consistencyPropagated: '已按跨段一致性批量统一译文；按「撤销修订」可单步恢复。',
     autoPropagated: '已将确认译文同步至同上下文的未改写段落；按「撤销修订」可单步恢复。',
     manuscriptSkeletonRejected: '稿件的原格式骨架校验失败（原文摘要或槽位不一致），已安全打开双语译稿；原格式导出暂不可用，可重新导入原文件。',
+    manuscriptSkeletonKernelUnavailable: '本地文本引擎暂时不可用，已安全打开双语译稿并保留原格式骨架；原格式导出暂不可用，保存稿件不会丢失骨架，请稍后重试或刷新页面后重新打开。',
     savedCompatibleCopy: '已另存不含原格式骨架与保护段的兼容副本（旧版客户端可打开）；当前稿件的保存状态不变。',
   },
   segmentFilter: {
@@ -965,6 +966,8 @@ const zh = {
     feedbackApplied: '已将「{source}」统一为「{target}」：更新 {applied} 段（按「撤销修订」可恢复）。',
     feedbackAppliedWithSkipped: '已将「{source}」统一为「{target}」：更新 {applied} 段，跳过 {skipped} 段无法安全唯一定位的段落（按「撤销修订」可恢复）。',
     feedbackNoneApplied: '「{source}」未能自动替换：跳过 {skipped} 段无法安全唯一定位的段落，请点击段号手动核对。',
+    scanFailed: '本地一致性扫描暂时失败（本地引擎不可用），已隐藏过期提示且未向服务器发送任何内容；请稍后重试或编辑后自动重试。',
+    propagateFailed: '本地一键统一暂时失败（本地引擎不可用），当前稿件未被修改；请稍后重试。',
     moreIssues: '仅显示前 {shown} 项，共 {total} 项。',
   },
   structured: {
@@ -2127,6 +2130,7 @@ const en: typeof zh = {
     consistencyPropagated: 'Unified cross-segment renderings; click “Undo edit” to revert in one step.',
     autoPropagated: 'Synced confirmed translation to identical same-context untouched segments; click “Undo edit” to revert in one step.',
     manuscriptSkeletonRejected: 'The manuscript\'s original-format skeleton failed verification (raw digest or slots differ), so the bilingual translation was opened safely; original-format export is unavailable until you import the source file again.',
+    manuscriptSkeletonKernelUnavailable: 'The local text engine is temporarily unavailable. Your bilingual translation was opened and the original-format skeleton is preserved for saving, but original-format export is temporarily disabled; retry or reload and reopen the file.',
     savedCompatibleCopy: 'Saved a compatible copy without the original-format skeleton or protected paragraphs (older clients can open it); the current manuscript save state is unchanged.',
   },
   segmentFilter: {
@@ -2193,6 +2197,8 @@ const en: typeof zh = {
     feedbackApplied: 'Unified “{source}” to “{target}”: updated {applied} segment(s) (undoable in one step).',
     feedbackAppliedWithSkipped: 'Unified “{source}” to “{target}”: updated {applied} segment(s), skipped {skipped} segment(s) that could not be uniquely located (undoable in one step).',
     feedbackNoneApplied: 'Could not safely auto-replace “{source}”: skipped {skipped} segment(s) without a unique match; jump to each segment to review manually.',
+    scanFailed: 'Local consistency scan failed because the local text engine is temporarily unavailable. Stale findings were cleared and nothing was sent to the server; retry or edit to scan again.',
+    propagateFailed: 'Local consistency propagation failed because the local text engine is temporarily unavailable; your manuscript was not modified. Please retry.',
     moreIssues: 'Showing the first {shown} of {total} items.',
   },
   structured: {

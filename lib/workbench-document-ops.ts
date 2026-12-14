@@ -641,6 +641,7 @@ export async function setStructuredCsvColumns(
   targetColIndex: number,
   options: { force?: boolean } = {},
 ): Promise<StructuredColumnChangeOutcome> {
+  const attempt = ++host.rt.columnChangeAttempt;
   const state = host.getState();
   const current = state.structuredFormat;
   if (!current || (current.kind !== 'csv' && current.kind !== 'tsv')) return { status: 'error' };
@@ -649,11 +650,14 @@ export async function setStructuredCsvColumns(
   }
   const mineGen = host.rt.docGeneration;
   const mineEpoch = host.rt.documentEpoch;
+  const mineImport = host.rt.importAttempt;
   try {
     const next = await reconfigureCsvColumns(current, sourceColIndex, targetColIndex);
     const live = host.getState();
     if (
       host.rt.disposed
+      || host.rt.columnChangeAttempt !== attempt
+      || host.rt.importAttempt !== mineImport
       || host.rt.docGeneration !== mineGen
       || host.rt.documentEpoch !== mineEpoch
       || live.structuredFormat !== current
@@ -708,6 +712,8 @@ export async function setStructuredCsvColumns(
     const live = host.getState();
     if (
       !host.rt.disposed
+      && host.rt.columnChangeAttempt === attempt
+      && host.rt.importAttempt === mineImport
       && host.rt.docGeneration === mineGen
       && host.rt.documentEpoch === mineEpoch
       && live.structuredFormat === current

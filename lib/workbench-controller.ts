@@ -228,6 +228,7 @@ export class WorkbenchController {
       docAbort: null,
       docGeneration: 0,
       importAttempt: 0,
+      columnChangeAttempt: 0,
       historySerial: 0,
       activeTypingTx: null,
       future: [],
@@ -483,6 +484,7 @@ export class WorkbenchController {
     this.rt.docAbort?.abort();
     this.rt.docAbort = null;
     this.rt.docGeneration += 1;
+    this.rt.columnChangeAttempt += 1;
     this.abortRunInternal();
     this.rt.documentEpoch += 1;
     this.setState({

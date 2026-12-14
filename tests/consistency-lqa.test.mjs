@@ -232,3 +232,34 @@ test('collectSessionOfficialTerms, NFKC findOfficialTermCollision, and extractCo
   assert.equal(protectedPlan.patches.length, 0);
   assert.deepEqual(protectedPlan.skippedSegments, [{ segmentIndex: 1, reason: 'protected' }]);
 });
+
+test('more than 2,000 official terms marks snapshot truncated and blocks all propagation patches fail-closed', async () => {
+  const officialTerms = [
+    ...Array.from({ length: 2000 }, (_, i) => ({ zh: `无关官方词${i}`, en: `OfficialTerm${i}` })),
+    { zh: '秧秧', en: 'Yangyang' },
+  ];
+  const tb = [makeTermbaseEntry({ id: 'tb-yy', source: '秧秧', target: 'ZZ', direction: 'en', kind: 'preferred_term' })];
+  const draft = makeDraft('秧秧：一。\n\n秧秧：二。', 'Yangyang: One.\n\nYangyang: Two.', 'en');
+
+  const scan = await scanConsistencyLqa(draft, { termbaseEntries: tb, officialTerms });
+  assert.equal(scan.truncated, true);
+
+  const plan = await planConsistencyPropagation(
+    draft,
+    { kind: 'termbase_drift', entryId: 'tb-yy', source: '秧秧', rawTarget: 'ZZ', expectedTarget: 'ZZ', entryKind: 'preferred_term' },
+    { termbaseEntries: tb, officialTerms },
+  );
+  assert.equal(plan.truncated, true);
+  assert.deepEqual(plan.patches, []);
+  assert.equal(plan.skippedSegments.length > 0 && plan.skippedSegments.every(s => s.reason === 'truncated'), true);
+
+  const doc = createWorkbenchController({ disableLocalStructureWorker: true, getTermbaseEntries: () => tb });
+  loadDraft(doc, draft);
+  const out = await doc.propagateConsistencyFix(
+    { kind: 'termbase_drift', entryId: 'tb-yy', source: '秧秧', rawTarget: 'ZZ', expectedTarget: 'ZZ', entryKind: 'preferred_term' },
+    { officialTerms },
+  );
+  assert.equal(out.applied, 0);
+  assert.equal(doc.getSnapshot().draft.target, draft.target);
+  doc.dispose();
+});

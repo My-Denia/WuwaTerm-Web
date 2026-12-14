@@ -446,6 +446,7 @@ export function ConsistencyLqaLayer({
   lang,
   locate,
   scan,
+  scanError = false,
   officialTerms,
   active = true,
 }: {
@@ -454,6 +455,7 @@ export function ConsistencyLqaLayer({
   lang: UiLanguage;
   locate: (side: 'source' | 'target', span: Span) => void;
   scan: ConsistencyScanResult;
+  scanError?: boolean;
   officialTerms: OfficialTermIndex;
   active?: boolean;
 }) {
@@ -463,6 +465,12 @@ export function ConsistencyLqaLayer({
     applied: number;
     text: string;
   } | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   const activeFeedback = feedback !== null
     && feedback.documentEpoch === snapshot.documentEpoch
@@ -470,7 +478,7 @@ export function ConsistencyLqaLayer({
     ? feedback
     : null;
 
-  if (!active || (scan.issues.length === 0 && !activeFeedback)) return null;
+  if (!active || (scan.issues.length === 0 && !activeFeedback && !scanError)) return null;
 
   const c = msg(lang).consistency;
   const shown = scan.issues.slice(0, CONSISTENCY_SHOWN);
@@ -479,6 +487,7 @@ export function ConsistencyLqaLayer({
     indices.map(index => String(index + 1)).join(c.segmentJoiner);
 
   const recordOutcome = (source: string, target: string, outcome: ConsistencyPropagationResult) => {
+    if (!mountedRef.current) return;
     const live = doc.getSnapshot();
     const text = outcome.applied === 0
       ? fill(c.feedbackNoneApplied, { source, skipped: outcome.skipped })
@@ -490,6 +499,17 @@ export function ConsistencyLqaLayer({
       targetRevision: live.targetRevision,
       applied: outcome.applied,
       text,
+    });
+  };
+
+  const recordFailure = () => {
+    if (!mountedRef.current) return;
+    const live = doc.getSnapshot();
+    setFeedback({
+      documentEpoch: live.documentEpoch,
+      targetRevision: live.targetRevision,
+      applied: 0,
+      text: c.propagateFailed,
     });
   };
 
@@ -526,7 +546,10 @@ export function ConsistencyLqaLayer({
                     void doc.propagateConsistencyFix(
                       { kind: 'source_rendering_inconsistency', source: issue.source, chosenTarget: variant.display },
                       { officialTerms },
-                    ).then(out => recordOutcome(issue.source, variant.display, out));
+                    ).then(
+                      out => recordOutcome(issue.source, variant.display, out),
+                      () => recordFailure(),
+                    );
                   }}
                 >
                   {fill(c.unifyTo, { target: variant.display })}
@@ -575,7 +598,10 @@ export function ConsistencyLqaLayer({
                 entryKind: issue.entryKind,
               },
               { officialTerms },
-            ).then(out => recordOutcome(issue.source, issue.expectedTarget, out));
+            ).then(
+              out => recordOutcome(issue.source, issue.expectedTarget, out),
+              () => recordFailure(),
+            );
           }}
         >
           {fill(c.applyTermbase, { target: issue.expectedTarget })}
@@ -600,6 +626,11 @@ export function ConsistencyLqaLayer({
       <h3 id="consistency-lqa-title">{fill(c.title, { n: scan.issues.length })}</h3>
       <p className="track-note">{c.note}</p>
     </div>}
+    {scanError && (
+      <p className="track-note" role="alert">
+        {c.scanFailed}
+      </p>
+    )}
     {activeFeedback && (
       <p className={activeFeedback.applied > 0 ? 'review-current' : 'track-note'} role="status" aria-live="polite">
         {activeFeedback.text}

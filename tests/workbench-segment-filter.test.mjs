@@ -6,6 +6,7 @@ import { segmentInputs } from '../lib/long-review.ts';
 import { freshSemantic } from '../lib/semantic-state.js';
 import { structureViews } from '../lib/structure-layer.ts';
 import {
+  MAX_TM_BYTES,
   MAX_TM_ENTRIES,
   TM_FORMAT,
   TM_ORIGIN_HUMAN,
@@ -291,6 +292,72 @@ test('batch confirm filters eligible segments, deduplicates identical contexts, 
     entries: capOutcome.batchEntries,
   }));
   assert.equal(reparsed.entries.length, 2);
+});
+
+test('batch confirm accepts an exact 8 MiB (8,388,608-byte) TM document and rejects 8,388,609 bytes', () => {
+  const fixedNow = new Date('2026-12-14T12:00:00Z');
+  const stamp = tmNow(fixedNow);
+  const encoder = new TextEncoder();
+
+  // Build existing entries (~8 MiB minus ~1,200 bytes) using 2,000-char source/target entries (~4,375 bytes each).
+  const chunkCount = 1917;
+  const existing = Array.from({ length: chunkCount }, (_, i) => {
+    const tag = String(i).padStart(4, '0');
+    return {
+      direction: 'en',
+      source_text: `S${tag}${'a'.repeat(1995)}`,
+      target_text: `T${tag}${'b'.repeat(1995)}`,
+      prev_source_hash: null,
+      next_source_hash: null,
+      origin: TM_ORIGIN_HUMAN,
+      terms_db_revision: null,
+      game_version: null,
+      note: '',
+      use_count: 1,
+      created_at: stamp,
+      updated_at: stamp,
+    };
+  });
+
+  // Measure the serialized size of existing + a probe candidate, then pad the final candidate's target_text
+  // so total canonical serialized UTF-8 byte length is EXACTLY MAX_TM_BYTES (8,388,608).
+  const probeRow = buildSegmentStatusRows({
+    draft: makeDraft('exact-cap-source', 'x', 'en'),
+  })[0];
+  const probeMerged = batchConfirmSegmentsToTm(existing, [probeRow], { direction: 'en', now: fixedNow });
+  assert.equal(probeMerged.stoppedError, null);
+  const probeBytes = encoder.encode(serializeTranslationMemory({
+    format: TM_FORMAT,
+    schema_version: TM_SCHEMA_VERSION,
+    exported_at: stamp,
+    entries: probeMerged.entries,
+  })).byteLength;
+
+  const deltaNeeded = MAX_TM_BYTES - probeBytes;
+  assert.equal(deltaNeeded > 0 && deltaNeeded < 1999, true, `unexpected deltaNeeded=${deltaNeeded}`);
+
+  const exactFitRow = buildSegmentStatusRows({
+    draft: makeDraft('exact-cap-source', `x${'z'.repeat(deltaNeeded)}`, 'en'),
+  })[0];
+  const exactOutcome = batchConfirmSegmentsToTm(existing, [exactFitRow], { direction: 'en', now: fixedNow });
+  assert.equal(exactOutcome.stoppedError, null);
+  assert.deepEqual(exactOutcome.confirmedIndices, [0]);
+  const exactSerialized = serializeTranslationMemory({
+    format: TM_FORMAT,
+    schema_version: TM_SCHEMA_VERSION,
+    exported_at: stamp,
+    entries: exactOutcome.entries,
+  });
+  assert.equal(encoder.encode(exactSerialized).byteLength, MAX_TM_BYTES);
+
+  // Adding 1 single extra byte (8,388,609 bytes total) MUST be rejected with list_too_large.
+  const oneByteOverRow = buildSegmentStatusRows({
+    draft: makeDraft('exact-cap-source', `x${'z'.repeat(deltaNeeded + 1)}`, 'en'),
+  })[0];
+  const overOutcome = batchConfirmSegmentsToTm(existing, [oneByteOverRow], { direction: 'en', now: fixedNow });
+  assert.equal(overOutcome.stoppedError, 'list_too_large');
+  assert.deepEqual(overOutcome.confirmedIndices, []);
+  assert.equal(overOutcome.entries.length, existing.length);
 });
 
 test('cross-session whitelist protects reopened targets and context safety gate skips different-context duplicates', async () => {

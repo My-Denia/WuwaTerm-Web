@@ -482,13 +482,18 @@ function buildLqaSnapshot(
 
   const officialPairs: RenderingPair[] = [];
   const seenOfficial = new Set<string>();
+  let snapshotTruncated = false;
   const pushOfficial = (src: string, tgt: string) => {
     const s = src.trim();
     const t = tgt.trim();
-    if (!s || !t || officialPairs.length >= MAX_LQA_OFFICIAL_PAIRS) return;
+    if (!s || !t) return;
     const key = `${s.toLowerCase()}\u0000${t.toLowerCase()}`;
     if (seenOfficial.has(key)) return;
     seenOfficial.add(key);
+    if (officialPairs.length >= MAX_LQA_OFFICIAL_PAIRS) {
+      snapshotTruncated = true;
+      return;
+    }
     officialPairs.push([s, t]);
   };
   for (const term of officialIndex.terms) {
@@ -503,12 +508,13 @@ function buildLqaSnapshot(
   // Deduplicate active personal termbase rules for `direction` (first-entry-wins,
   // matching `lib/termbase-csv.ts`) so the kernel never errors with `duplicate_term`
   // or `invalid_term`; official collision filtering is performed authoritatively by
-  // the kernel's NFKC collision gate.
+  // the kernel's NFKC collision gate. Never silently drop entries past the kernel
+  // cap: mark `snapshot.truncated = true` so inspection stays explicit and patches
+  // fail closed.
   const terms: NonNullable<LqaSnapshot['terms']> = [];
   const sentEntries: PreparedSnapshot['sentEntries'] = [];
   const seenSources = new Set<string>();
   for (const entry of options.termbaseEntries ?? []) {
-    if (terms.length >= MAX_LQA_TERMS) break;
     if (entry.direction !== direction) continue;
     const source = cleanControlText(entry.source).trim();
     const rawTarget = cleanControlText(entry.target).trim();
@@ -517,6 +523,10 @@ function buildLqaSnapshot(
     const sourceKey = normalizeSourceKey(source);
     if (!sourceKey || seenSources.has(sourceKey)) continue;
     seenSources.add(sourceKey);
+    if (terms.length >= MAX_LQA_TERMS) {
+      snapshotTruncated = true;
+      continue;
+    }
     terms.push({
       direction,
       source,
@@ -536,6 +546,7 @@ function buildLqaSnapshot(
       })),
       ...(terms.length > 0 ? { terms } : {}),
       ...(officialPairs.length > 0 ? { official_pairs: officialPairs } : {}),
+      ...(snapshotTruncated ? { truncated: true } : {}),
     },
     sentEntries,
   };

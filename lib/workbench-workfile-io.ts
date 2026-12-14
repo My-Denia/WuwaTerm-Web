@@ -75,6 +75,7 @@ function structuredImportNotice(kind: StructuredFormatKind): string {
 export async function importFile(host: WorkbenchHost, file?: ImportFileLike): Promise<ImportOutcome> {
   if (!file) return { status: 'ignored' };
   const attempt = ++host.rt.importAttempt;
+  host.rt.columnChangeAttempt += 1;
   const curr = host.getState().error;
   if (
     curr
@@ -227,6 +228,11 @@ export async function importFile(host: WorkbenchHost, file?: ImportFileLike): Pr
         structuredFormat = restored.structured;
         formatEnvelope = restored.envelope;
         warmupTextKernel();
+      } else if (restored.status === 'kernel_unavailable') {
+        // Keep the verified v6 envelope intact so saving never destroys it while the local kernel is unavailable.
+        structuredFormat = null;
+        formatEnvelope = restored.envelope;
+        v6Notice = 'manuscriptSkeletonKernelUnavailable';
       } else if (restored.status === 'rejected') {
         v6Notice = 'manuscriptSkeletonRejected';
       }

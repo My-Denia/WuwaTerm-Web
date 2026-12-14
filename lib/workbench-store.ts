@@ -315,6 +315,7 @@ export type WorkbenchRuntimeState = {
   docAbort: AbortController | null;
   docGeneration: number;
   importAttempt: number;
+  columnChangeAttempt: number;
   historySerial: number;
   activeTypingTx: { side: 'source' | 'target'; at: number; serial: number } | null;
   future: UndoEntry[];

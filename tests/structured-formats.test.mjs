@@ -1,7 +1,12 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { serializeWorkfile } from '../lib/manuscript.js';
+import { setSharedTextKernelClientOverride } from '../lib/structure-worker-client.ts';
+import { loadKernel } from '../lib/wasm/index.mjs';
 import {
   StructuredFormatError,
   exportStructuredDocument,
@@ -169,4 +174,45 @@ test('WorkbenchController fails closed on alignment mismatch and discards stale 
   assert.equal((await pendingColSwitch).status, 'unchanged');
   assert.equal(raceDoc.getSnapshot().structuredFormat, null);
   assert.equal(raceDoc.getSnapshot().draft.source, '全新纯文本');
+});
+
+test('concurrent async CSV column switches converge to the latest selection (including switching back to the current column)', async () => {
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const kernel = await loadKernel(readFileSync(join(root, 'public', 'wasm', 'wuwaterm_text_kernel_wasm.wasm')));
+  const doc = createWorkbenchController({ post: async () => { throw new Error('unexpected network call'); } });
+  const csv = 'id,zh,fr,de\n1,今汐,FR-1,DE-1\n2,声骸,FR-2,DE-2\n';
+  assert.equal((await doc.importFile(fileFromText('multi.csv', csv))).status, 'imported');
+  assert.equal(doc.getSnapshot().structuredFormat?.sourceColIndex, 1);
+
+  const gates = [];
+  setSharedTextKernelClientOverride({
+    formatsParse: (req) => new Promise(resolve => {
+      gates.push(() => resolve({ ok: true, result: kernel.formatsParse(req) }));
+    }),
+  });
+  try {
+    // 1. User selects col 2 (FR), then concurrently selects col 3 (DE); FR resolves first -> DE must win.
+    const pFr = doc.setStructuredCsvColumns(1, 2);
+    const pDe = doc.setStructuredCsvColumns(1, 3);
+    assert.equal(gates.length, 2);
+    gates[0]();
+    assert.deepEqual(await pFr, { status: 'unchanged' });
+    gates[1]();
+    assert.deepEqual(await pDe, { status: 'updated' });
+    assert.equal(doc.getSnapshot().draft.target, 'DE-1\n\nDE-2');
+    assert.equal(doc.getSnapshot().structuredFormat?.targetColIndex, 3);
+
+    // 2. User selects col 2 (FR), then immediately selects back to current col 3 (DE) -> FR must be invalidated.
+    gates.length = 0;
+    const pFr2 = doc.setStructuredCsvColumns(1, 2);
+    const pBackToDe = doc.setStructuredCsvColumns(1, 3);
+    assert.deepEqual(await pBackToDe, { status: 'unchanged' });
+    assert.equal(gates.length, 1);
+    gates[0]();
+    assert.deepEqual(await pFr2, { status: 'unchanged' });
+    assert.equal(doc.getSnapshot().draft.target, 'DE-1\n\nDE-2');
+    assert.equal(doc.getSnapshot().structuredFormat?.targetColIndex, 3);
+  } finally {
+    setSharedTextKernelClientOverride(null);
+  }
 });

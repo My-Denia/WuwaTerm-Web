@@ -313,6 +313,7 @@ export function createStructureKernelClient(options: StructureKernelClientOption
 // ---- Shared runtime facade (Browser Web Worker + direct Node / no-Worker real WASM) ----
 
 let sharedWorkerClient: StructureKernelClient | null = null;
+let sharedClientOverride: StructureKernelClient | null = null;
 let directKernelPromise: Promise<WuwaTermTextKernel> | null = null;
 
 function verifyKernelInfo(kernel: WuwaTermTextKernel): void {
@@ -389,7 +390,7 @@ function hasInconsistencyConflict(report: LqaReport): boolean {
   return false;
 }
 
-function useBrowserWorker(): boolean {
+function canUseBrowserWorker(): boolean {
   return typeof window !== 'undefined' && typeof Worker !== 'undefined';
 }
 
@@ -399,11 +400,19 @@ function getSharedWorkerClient(): StructureKernelClient {
 }
 
 /**
+ * Installs or clears a custom `StructureKernelClient` override for deterministic
+ * unit tests (e.g. simulating Worker load failures or out-of-order async replies).
+ */
+export function setSharedTextKernelClientOverride(client: StructureKernelClient | null): void {
+  sharedClientOverride = client;
+}
+
+/**
  * Best-effort background warm-up of the shared WASM Worker in browser sessions.
  * Safe no-op in Node/SSR and never throws.
  */
 export function warmupTextKernel(): void {
-  if (!useBrowserWorker()) return;
+  if (!canUseBrowserWorker()) return;
   void getSharedWorkerClient().warmup().catch(() => {});
 }
 
@@ -425,7 +434,14 @@ async function runSharedOp<T>(
   if (signal?.aborted) {
     throw new TextKernelUnavailableError('aborted', 'Operation aborted');
   }
-  if (useBrowserWorker()) {
+  if (sharedClientOverride) {
+    const out = await workerCall(sharedClientOverride);
+    if (!out.ok) {
+      throw new TextKernelUnavailableError(out.reason);
+    }
+    return out.result;
+  }
+  if (canUseBrowserWorker()) {
     const out = await workerCall(getSharedWorkerClient());
     if (!out.ok) {
       throw new TextKernelUnavailableError(out.reason);

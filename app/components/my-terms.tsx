@@ -9,7 +9,6 @@ import {
 } from '../../lib/consistency-lqa';
 import { downloadFile } from '../../lib/download-file';
 import { fill, msg } from '../../lib/messages';
-import { warmupTextKernel } from '../../lib/structure-worker-client';
 import {
   MAX_TERMBASE_BYTES, MAX_TERMBASE_ENTRIES, MATCH_TEXT_LIMIT, TERMBASE_DIRECTION_VALUES, TERMBASE_FORMAT, TERMBASE_KIND_VALUES,
   TermbaseError, matchTermbase, nextEntryId, parseTermbaseBytes, serializeTermbase, termbaseNow, validateTermbase,
@@ -112,16 +111,17 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
   const sourceInput = useRef<HTMLInputElement>(null);
   const targetInput = useRef<HTMLInputElement>(null);
   const importAttemptRef = useRef(0);
+  const entriesRef = useRef<TermbaseEntry[]>(entries);
   const mountedRef = useRef(true);
+
+  useEffect(() => {
+    entriesRef.current = entries;
+  }, [entries]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
   }, []);
-
-  useEffect(() => {
-    if (open) warmupTextKernel();
-  }, [open]);
 
   useEffect(() => {
     if (!draftSeed || draftSeed.key === seenSeed) return;
@@ -228,6 +228,7 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
   }
 
   function applyImport(termbase: Termbase) {
+    entriesRef.current = termbase.entries;
     setEntries(termbase.entries);
     setEditing(null);
     setDraft(BLANK);
@@ -237,7 +238,8 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
 
   function applyMerge(termbase: Termbase) {
     try {
-      const merged = mergeTermbaseEntries(entries, termbase.entries);
+      const merged = mergeTermbaseEntries(entriesRef.current, termbase.entries);
+      entriesRef.current = merged.entries;
       setEntries(merged.entries);
       setEditing(null);
       setDraft(BLANK);
@@ -268,7 +270,18 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
   async function importFile(file?: File) {
     if (!file) return;
     const attempt = ++importAttemptRef.current;
+    const startEntries = entriesRef.current;
     setPending(null);
+    const finishImport = (incoming: Termbase) => {
+      const liveEntries = entriesRef.current;
+      // Never blindly overwrite entries added/modified while async file reading or WASM parsing was in flight.
+      if (liveEntries.length > 0 || liveEntries !== startEntries) {
+        setPending(incoming);
+        setFeedback(null);
+      } else {
+        applyImport(incoming);
+      }
+    };
     try {
       if (file.size > MAX_TERMBASE_BYTES) throw new TermbaseError('termbase_too_large', `${file.size} bytes`);
       const bytes = new Uint8Array(await file.arrayBuffer());
@@ -280,11 +293,11 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
           reportCsvFailure(parsed);
           return;
         }
-        if (entries.length > 0) { setPending(parsed.termbase); setFeedback(null); } else applyImport(parsed.termbase);
+        finishImport(parsed.termbase);
         return;
       }
       const termbase = parseTermbaseBytes(bytes);
-      if (entries.length > 0) { setPending(termbase); setFeedback(null); } else applyImport(termbase);
+      finishImport(termbase);
     } catch (error) {
       if (!mountedRef.current || importAttemptRef.current !== attempt) return;
       failure(errorText(error));
@@ -342,7 +355,9 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
       failure(error instanceof TermbaseError && error.code === 'termbase_too_large' ? t.errors.listTooLarge : errorText(error));
       return;
     }
-    setEntries(validateTermbase({ format: TERMBASE_FORMAT, schema_version: 1, updated_at: stamp, entries: next }).entries);
+    const validated = validateTermbase({ format: TERMBASE_FORMAT, schema_version: 1, updated_at: stamp, entries: next }).entries;
+    entriesRef.current = validated;
+    setEntries(validated);
     notice(editing === null ? t.notices.added : t.notices.updated);
     setEditing(null);
     setDraft(BLANK);
@@ -361,7 +376,9 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
   }
 
   function remove(id: string) {
-    setEntries(list => list.filter(e => e.id !== id));
+    const next = entriesRef.current.filter(e => e.id !== id);
+    entriesRef.current = next;
+    setEntries(next);
     if (editing === id) cancelEdit();
     notice(t.notices.removed);
   }
