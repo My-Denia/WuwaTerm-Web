@@ -2,10 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createWorkbenchController } from '../lib/workbench-controller.ts';
 import { sha256Hex } from '../lib/sha256.js';
-import { textSha256 } from '../lib/manuscript.js';
 import {
   addParagraphProtection, formatEnvelopeOf, languageDirectionOf, paragraphProtectionForSave, protectedParagraphIndices,
-  protectEditedTarget, restoreFormatEnvelope, restoreParagraphProtection,
+  paragraphProtectionNeeded, remapParagraphProtection, restoreFormatEnvelope, restoreParagraphProtection, sourceSlotsSha256, textSha256,
 } from '../lib/workbench-protection.ts';
 import { applyAutoPropagateToDraft } from '../lib/workbench-segment-filter.ts';
 import { parseCsv, parseSrt, parseStructuredJson } from '../lib/structured-formats.ts';
@@ -43,6 +42,11 @@ test('a format envelope round-trips each structured kind and rejects a tampered 
     assert.equal(restoreFormatEnvelope({ ...stored, source_slots_sha256: '0'.repeat(64) }).reason, 'source_slots_sha256');
     assert.equal(restoreFormatEnvelope({ ...stored, slot_count: stored.slot_count + 1 }).reason, 'slot_count');
     assert.equal(restoreFormatEnvelope({ ...stored, raw: `${raw}broken` }).reason, 'raw_sha256');
+    if (stored.columns !== null) {
+      // A column the table does not have is clamped by the parser; the envelope must not silently accept it.
+      assert.deepEqual(restoreFormatEnvelope({ ...stored, columns: { ...stored.columns, target: 99 } }), { status: 'rejected', reason: 'parse' });
+      assert.deepEqual(restoreFormatEnvelope({ ...stored, columns: { ...stored.columns, source: 99 } }), { status: 'rejected', reason: 'parse' });
+    }
   }
   assert.equal(restoreFormatEnvelope(null).status, 'absent');
   assert.equal(restoreFormatEnvelope({ ...formatEnvelopeOf(cases[0][0], srtRaw), kind: 'csv' }).status, 'rejected');
@@ -58,27 +62,50 @@ test('protection restores exact indices, relocates a unique hash, keeps an unres
   // The second paragraph moved to index 0: its hash is unique, so protection follows it.
   const moved = restoreParagraphProtection([entry(1, second.text)], `${second.text}\n\n今汐出发。\n\n守岸人等待。`);
   assert.deepEqual(moved.map(e => e.target_index), [0]);
-  // Its text is gone: the original index stays protected with the current hash (fail-safe, never silently unprotected).
-  const kept = restoreParagraphProtection([entry(1, second.text)], target.replace(second.text, '改过的译文。'));
+  // Even an out-of-range index first tries a unique hash relocation.
+  assert.deepEqual(restoreParagraphProtection([entry(9, second.text)], target).map(e => e.target_index), [1]);
+  // Its text is gone: the original index stays protected with the current hash, downgraded to manual (fail-safe,
+  // never silently unprotected and never still labelled confirmed).
+  const kept = restoreParagraphProtection([entry(1, second.text, 'confirmed', { source: '声骸出现。', direction: 'en' })],
+    target.replace(second.text, '改过的译文。'));
   assert.equal(kept.length, 1);
   assert.equal(kept[0].target_index, 1);
   assert.equal(kept[0].target_hash, sha256Hex('改过的译文。'));
-  assert.deepEqual(restoreParagraphProtection([entry(9, second.text)], target), []);
+  assert.equal(kept[0].origin, 'manual');
+  assert.equal(kept[0].source_hash, null);
+  assert.equal(kept[0].direction, null);
+  assert.deepEqual(restoreParagraphProtection([entry(9, 'nowhere at all')], target), []);
   // Entries that resolve to one index keep the strongest origin.
   const merged = restoreParagraphProtection([entry(0, first.text), entry(0, first.text, 'confirmed', { source: '今汐出发。', direction: 'en' })], target);
   assert.equal(merged.length, 1);
   assert.equal(merged[0].origin, 'confirmed');
 });
 
-test('a manual target edit protects the touched paragraphs and save re-anchors every hash', () => {
+test('protection remaps across inserts, splits and deletes without re-anchoring another paragraph', () => {
   const before = '一。\n\n二。\n\n三。';
-  const after = '一。\n\n二改。\n\n三。';
-  const protection = protectEditedTarget([], before, after);
-  assert.deepEqual(protection.map(e => [e.target_index, e.origin]), [[1, 'manual']]);
-  assert.equal(protection[0].target_hash, sha256Hex('二改。'));
-  const saved = paragraphProtectionForSave([...protection, entry(7, 'gone')], after);
-  assert.deepEqual(saved.map(e => e.target_index), [1]);
-  assert.deepEqual(paragraphProtectionForSave([], after), []);
+  const held = addParagraphProtection([], before, [1], 'confirmed', { source: '二原文。', direction: 'en' });
+  // Inserting above shifts the entry; it keeps its confirmed origin because its paragraph is unchanged.
+  const inserted = remapParagraphProtection(before, '新。\n\n一。\n\n二。\n\n三。', held);
+  assert.deepEqual(inserted.map(e => [e.target_index, e.origin]), [[2, 'confirmed']]);
+  assert.equal(inserted[0].target_hash, held[0].target_hash);
+  // Deleting a paragraph above shifts it back.
+  assert.deepEqual(remapParagraphProtection(before, '二。\n\n三。', held).map(e => [e.target_index, e.origin]), [[0, 'confirmed']]);
+  // Splitting the protected paragraph protects both halves, downgraded because their text changed.
+  const split = remapParagraphProtection(before, '一。\n\n二前。\n\n二后。\n\n三。', held);
+  assert.deepEqual(split.map(e => [e.target_index, e.origin]), [[1, 'manual'], [2, 'manual']]);
+  assert.ok(split.every(e => e.source_hash === null && e.direction === null));
+  // A touched paragraph becomes protected only when asked (ordinary typing does not create protection).
+  assert.deepEqual(remapParagraphProtection(before, '一。\n\n二改。\n\n三。', []), []);
+  const protectedEdit = remapParagraphProtection(before, '一。\n\n二改。\n\n三。', [], { protectTouched: true });
+  assert.deepEqual(protectedEdit.map(e => [e.target_index, e.origin]), [[1, 'manual']]);
+  assert.equal(protectedEdit[0].target_hash, sha256Hex('二改。'));
+  // Save re-anchors hashes and drops entries with no paragraph; a changed confirmed paragraph is downgraded.
+  const saved = paragraphProtectionForSave([...held, entry(7, 'gone')], '一。\n\n二改。\n\n三。');
+  assert.deepEqual(saved.map(e => [e.target_index, e.origin]), [[1, 'manual']]);
+  assert.deepEqual(paragraphProtectionForSave([], before), []);
+  assert.equal(paragraphProtectionNeeded({ formatEnvelope: null, paragraphProtection: [], untouchedMachineTargetSegments: [] }), false);
+  assert.equal(paragraphProtectionNeeded({ formatEnvelope: null, paragraphProtection: [], untouchedMachineTargetSegments: [0] }), true);
+  assert.equal(paragraphProtectionNeeded({ formatEnvelope: formatEnvelopeOf(parseSrt('1\n00:00:01,000 --> 00:00:02,000\n今汐\n').envelope, '1\n00:00:01,000 --> 00:00:02,000\n今汐\n'), paragraphProtection: [] }), true);
 });
 
 test('protected paragraphs are never overwritten by automatic propagation, even when the target is machine-untouched', () => {
@@ -204,4 +231,42 @@ test('a confirmed segment is held as confirmed protection with its source hash a
   assert.equal(held.direction, 'zh-en');
   assert.equal(doc.recordConfirmedTargetProtection(0, '今汐'), false, 'an identical confirmation changes nothing');
   assert.equal(doc.recordConfirmedTargetProtection(9, '今汐'), false, 'an unknown segment changes nothing');
+});
+
+test('ordinary target typing never creates protection, so an ordinary manuscript keeps its lowest format', () => {
+  const doc = createWorkbenchController();
+  doc.replaceWithText('今汐出发。\n\n声骸出现。');
+  doc.editText('target', 'Jinhsi.\n\nEcho.');
+  const snapshot = doc.getSnapshot();
+  assert.deepEqual(snapshot.paragraphProtection, []);
+  assert.equal(snapshot.formatEnvelope, null);
+  assert.equal(JSON.parse(doc.save().content).format, 'wuwaterm-manuscript-v1');
+  // A structured skeleton is one of the four cases that do maintain protection.
+  const structured = createWorkbenchController();
+  return structured.importFile(fileOf('table.csv', 'id,zh,en\n1,今汐,Jinhsi\n')).then(() => {
+    structured.editText('target', 'Jinhsi edited');
+    assert.equal(structured.getSnapshot().paragraphProtection.length, 1);
+    assert.equal(JSON.parse(structured.save().content).format, 'wuwaterm-manuscript-v6');
+  });
+});
+
+test('whole-document machine translation replaces the target and clears old protection', async () => {
+  const maker = createWorkbenchController();
+  await maker.importFile(fileOf('table.csv', 'id,zh,en\n1,今汐,Jinhsi\n2,声骸,Echo\n'));
+  maker.editText('target', 'Jinhsi edited\n\nEcho edited');
+  const v6 = maker.save().content;
+  assert.equal(JSON.parse(v6).paragraph_protection.length, 2);
+
+  const doc = createWorkbenchController({
+    post: async () => ({
+      response: new Response(JSON.stringify({ text: 'Machine target.' }), { status: 200, headers: { 'content-type': 'application/json' } }),
+      value: { text: 'Machine target.' },
+    }),
+  });
+  await doc.importFile(fileOf('wuwaterm-manuscript.json', v6));
+  assert.equal(doc.getSnapshot().paragraphProtection.length, 2);
+  await doc.translateInReview();
+  const after = doc.getSnapshot();
+  assert.equal(after.draft.target, 'Machine target.');
+  assert.deepEqual(after.paragraphProtection, [], 'old anchors cannot survive a replaced target');
 });

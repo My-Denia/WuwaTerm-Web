@@ -28,7 +28,7 @@ import {
 } from './structured-formats.ts';
 import type { UiLanguage } from './ui-language.ts';
 import { replaceWithStructured, replaceWithText, replaceWithWorkfile } from './workbench-document-ops.ts';
-import { formatEnvelopeOf, paragraphProtectionForSave, restoreFormatEnvelope, restoreParagraphProtection } from './workbench-protection.ts';
+import { formatEnvelopeOf, restoreFormatEnvelope, restoreParagraphProtection } from './workbench-protection.ts';
 import type {
   Draft, ExportArtifact, ImportFileLike, ImportOutcome, PendingStructuredImport, PendingWorkfile,
   Report, Resolution, SemanticState, Snapshot,
@@ -47,12 +47,12 @@ import {
 export function shouldConfirmImport(host: WorkbenchHost): boolean {
   const { draft, choices, reports, semantic, basis, importedCanonical, downloadedCanonical, formatEnvelope, paragraphProtection } = host.getState();
   const canonical = canonicalOf(draft, choices, reports, semantic, basis, workfileExtras(formatEnvelope, paragraphProtection));
-  const holdsWork = workPresent(draft, choices, reports, semantic, paragraphProtection);
+  const holdsWork = workPresent(draft, choices, reports, semantic, paragraphProtection, formatEnvelope);
   const saveView = manuscriptSaveView({ holdsWork, canonical, importedCanonical, downloadedCanonical });
   return leaveGuardActive({ view: saveView });
 }
 
-/** The v6 fields as a save writes them: the envelope as held, and the protection as Save anchors it. */
+/** The v6 fields the canonical payload carries; manuscriptBody anchors the protection to the target. */
 function workfileExtras(
   formatEnvelope: import('./workbench-model.ts').FormatEnvelopeV6 | null,
   paragraphProtection: readonly import('./workbench-model.ts').ParagraphProtectionEntry[],
@@ -244,13 +244,10 @@ export async function importFile(host: WorkbenchHost, file?: ImportFileLike): Pr
 export function saveWorkfile(host: WorkbenchHost): ExportArtifact | null {
   const { draft, choices, reports, semantic, basis, formatEnvelope, paragraphProtection } = host.getState();
   try {
-    // One save is where protection is re-anchored to the current target; the runtime list is updated to match, so the
-    // leave guard and the saved bytes agree.
-    const anchored = paragraphProtectionForSave(paragraphProtection, draft.target);
     const content = serializeWorkfile(manuscriptBody(draft, choices, reports, semantic, basis,
-      workfileExtras(formatEnvelope, anchored)));
+      workfileExtras(formatEnvelope, paragraphProtection)));
     host.rt.activeTypingTx = null;
-    host.setState({ downloadedCanonical: content, paragraphProtection: anchored, error: null, notice: 'saved' });
+    host.setState({ downloadedCanonical: content, error: null, notice: 'saved' });
     return { filename: 'wuwaterm-manuscript.json', content, mimeType: 'application/json' };
   } catch (cause) {
     const parsed = errorFrom(cause, 'saveFailed');
@@ -263,8 +260,7 @@ export function saveWorkfile(host: WorkbenchHost): ExportArtifact | null {
 
 export function resolveConflictingChoicesAndSave(host: WorkbenchHost): ExportArtifact | null {
   const state = host.getState();
-  const { draft, choices, reports, semantic, basis, formatEnvelope } = state;
-  const paragraphProtection = paragraphProtectionForSave(state.paragraphProtection, draft.target);
+  const { draft, choices, reports, semantic, basis, formatEnvelope, paragraphProtection } = state;
   const cleaned = sanitizeDuplicateChoices({
     source: draft.source,
     direction: draft.direction,
@@ -296,7 +292,6 @@ export function resolveConflictingChoicesAndSave(host: WorkbenchHost): ExportArt
       choices: cleaned.choices,
       imported: state.imported.filter(c => cleaned.choices.includes(c)),
       semantic: nextSemantic,
-      paragraphProtection,
       downloadedCanonical: content,
       error: null,
       notice: 'resolvedConflictsSaved',

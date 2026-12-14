@@ -151,14 +151,24 @@ order, committing state only once at the end:
      skeleton is kept and the existing export alignment check fails closed when the
      user exports.
 2. If `paragraph_protection` is not empty, hash the current non-empty target paragraph
-   cores and restore the entries:
+   cores and restore the entries, in this order:
    - an entry whose index holds its hash is restored as is;
-   - an entry whose hash is found at exactly one other index is moved there;
-   - an entry whose hash is nowhere keeps protecting its original index (fail-safe:
-     never silently re-enable automatic overwrite);
-   - an entry past the current paragraph count is dropped.
+   - an entry whose hash is found at exactly one index is moved there, even from an
+     index past the current paragraph count (the text moved);
+   - an entry whose hash is nowhere keeps protecting its original index, but drops to
+     `origin: "manual"` with null `source_hash` and `direction`: the text is no longer
+     the confirmed one, so it must not still claim to be;
+   - an entry that resolves nowhere and is past the current paragraph count is dropped.
 3. The protection list only restricts automatic propagation. It does not forge a
    memory record or a trusted report.
+4. A client maintains the list only when the document needs it: it has a format
+   envelope, a protection entry already, or a session that mixed machine output with
+   human edits (an untouched-machine whitelist or an automatic propagation). Ordinary
+   typing in an ordinary manuscript creates no entry, so that manuscript keeps its
+   lower format. A client that edits or rearranges target paragraphs carries existing
+   entries across the change by content, never by a bare index, and downgrades an entry
+   whose paragraph text changed. Whole-document machine translation replaces the target
+   and clears the list.
 
 A new, cleared or replaced manuscript clears both the envelope and the protection
 list. Column changes and protection changes make the manuscript dirty, and are carried

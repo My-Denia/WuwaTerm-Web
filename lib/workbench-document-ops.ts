@@ -20,7 +20,7 @@ import { highlightSegments, revisionOf } from './review-report.js';
 import { diffSplice, fitRequestBody } from './semantic-run.js';
 import { emptySemantic, freshSemantic, longHoldsWork, mapSemanticEdit } from './semantic-state.js';
 import { reconfigureCsvColumns } from './structured-formats.ts';
-import { formatEnvelopeOf, protectEditedTarget } from './workbench-protection.ts';
+import { formatEnvelopeOf, paragraphProtectionNeeded, remapParagraphProtection } from './workbench-protection.ts';
 import { spliceOccurrence } from './target-revision.js';
 import { inferDirection } from './termbase.ts';
 import { applySegmentSuggestionResult, segmentParagraphs, type TmApplySegmentResult } from './tm-segment.ts';
@@ -120,6 +120,11 @@ export function editText(
   const message = alignmentNotice(base.alignments, remap) ?? (latest ? 'editedText' : '');
   const now = host.clock.now();
   const splice = diffSplice(before[side], value, rangeHint);
+  // Protection is only maintained when the document needs it (a skeleton, existing protection, or a mixed session);
+  // ordinary typing therefore never turns a manifest into v6.
+  const nextProtection = side === 'target'
+    ? remapParagraphProtection(before.target, next.target, state.paragraphProtection, { splice, protectTouched: paragraphProtectionNeeded(state) })
+    : state.paragraphProtection;
   const deltaLen = splice ? Math.max(splice.oldEnd - splice.start, splice.newEnd - splice.start) : 0;
   const top = state.history.at(-1);
   const typing = host.rt.activeTypingTx;
@@ -159,7 +164,6 @@ export function editText(
         splice,
       })
     : state.untouchedMachineTargetSegments;
-  const nextProtection = side === 'target' ? protectEditedTarget(state.paragraphProtection, before.target, next.target) : state.paragraphProtection;
   host.setState({
     history,
     phase: 'idle',
@@ -251,7 +255,8 @@ export function applyMemorySuggestion(host: WorkbenchHost, activeIndex: number, 
     notice: message,
     remember: true,
     extraPatch: () => {
-      const paragraphProtection = protectEditedTarget(state.paragraphProtection, draft.target, nextDraft.target);
+      const paragraphProtection = remapParagraphProtection(draft.target, nextDraft.target, state.paragraphProtection,
+        { splice: outcome.splice, protectTouched: paragraphProtectionNeeded(state) });
       if (!recordPromptRef) return { tmReceipt: null, paragraphProtection };
       const segRecord: PromptReferenceRecord = {
         scope: 'segment',
@@ -422,7 +427,8 @@ function commitTargetSplice(host: WorkbenchHost, nextTarget: string, spliceStart
     draft: next,
     semantic: nextSemantic,
     untouchedMachineTargetSegments: nextUntouchedMachine,
-    paragraphProtection: protectEditedTarget(state.paragraphProtection, draft.target, next.target),
+    paragraphProtection: remapParagraphProtection(draft.target, next.target, state.paragraphProtection,
+      { splice: targetSplice, protectTouched: paragraphProtectionNeeded(state) }),
     alignmentInvalidations: appendInvalidations(state.alignmentInvalidations, remap.invalidated),
     sourceDirtyForTranslation: false,
     notice: message,
@@ -654,6 +660,7 @@ export function setStructuredCsvColumns(
     const hasUnsavedColumnEdits = !options.force && (
       state.draft.source !== current.initialSource
       || state.draft.target !== current.initialTarget
+      || state.paragraphProtection.length > 0
       || state.choices.length > 0
       || state.reports.length > 0
       || state.semantic.decisions.length > 0
@@ -712,8 +719,8 @@ export function replaceWithWorkfile(host: WorkbenchHost, pending: PendingWorkfil
 }
 
 export function clearDraft(host: WorkbenchHost): boolean {
-  const { draft, choices, reports, semantic } = host.getState();
-  if (!workPresent(draft, choices, reports, semantic)) return false;
+  const { draft, choices, reports, semantic, paragraphProtection, formatEnvelope } = host.getState();
+  if (!workPresent(draft, choices, reports, semantic, paragraphProtection, formatEnvelope)) return false;
   const { history: nextHistory, checkpoint } = host.pushDocumentUndo('clear');
   host.replaceDocumentState({
     draft: EMPTY_DRAFT,
@@ -925,6 +932,7 @@ export async function translateInReviewDocument(host: WorkbenchHost, options: { 
       history,
       draft: translatedDraft,
       semantic: nextSemantic,
+      paragraphProtection: [],
       untouchedMachineTargetSegments: Array.from({ length: tgtParas.length }, (_, i) => i),
       translating: false,
       inFlight: false,

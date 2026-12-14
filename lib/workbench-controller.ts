@@ -131,6 +131,7 @@ import {
   remapUntouchedMachineTargetParagraphs,
   type SegmentRowSnapshotStamp,
 } from './workbench-segment-filter.ts';
+import { paragraphProtectionNeeded, remapParagraphProtection } from './workbench-protection.ts';
 import {
   hasResumableTranslate as tmHasResumableTranslate,
   sendTranslate,
@@ -529,7 +530,7 @@ export class WorkbenchController {
     this.rt.composition = null;
     this.rt.future = [];
     const serial = ++this.rt.historySerial;
-    const { draft, choices, imported, semantic, history, alignmentInvalidations: invalidations, structuredFormat, formatEnvelope, paragraphProtection, untouchedMachineTargetSegments } = this.state;
+    const { draft, choices, imported, semantic, history, alignmentInvalidations: invalidations, formatEnvelope, paragraphProtection, untouchedMachineTargetSegments } = this.state;
     return {
       serial,
       history: [...history.slice(-(MAX_UNDO - 1)), {
@@ -567,7 +568,7 @@ export class WorkbenchController {
       untouchedMachineTargetSegments: [...untouchedMachineTargetSegments],
     };
     const nextHistory = [...history.slice(-(MAX_UNDO - 1)), saved];
-    const checkpoint = kind && workPresent(draft, choices, reports, semantic, paragraphProtection)
+    const checkpoint = kind && workPresent(draft, choices, reports, semantic, paragraphProtection, formatEnvelope)
       ? { entry: saved, kind, createdAt: this.clock.now() }
       : documentCheckpoint;
     return { history: nextHistory, checkpoint };
@@ -638,11 +639,22 @@ export class WorkbenchController {
           ),
         }
       : {};
+    const autoRemappedProtection = next && next !== before.draft && next.target !== before.draft.target && extra.paragraphProtection === undefined
+      ? {
+          paragraphProtection: remapParagraphProtection(
+            before.draft.target,
+            next.target,
+            before.paragraphProtection,
+            { splice: splices?.target ?? null, protectTouched: paragraphProtectionNeeded(before) },
+          ),
+        }
+      : {};
     this.setState({
       history,
       draft: nextDraft,
       semantic: nextSemantic,
       ...autoRemappedMachine,
+      ...autoRemappedProtection,
       ...(invalidated && invalidated.length ? { alignmentInvalidations: appendInvalidations(before.alignmentInvalidations, invalidated) } : {}),
       sourceDirtyForTranslation,
       phase,

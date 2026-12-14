@@ -24,6 +24,7 @@ import {
   type InvalidatedAlignment,
 } from './manuscript.js';
 import { msg } from './messages.ts';
+import { paragraphProtectionForSave } from './workbench-protection.ts';
 import { CAPABILITY_TRANSLATION_CONTEXT } from './semantic-review.js';
 import { longHoldsWork } from './semantic-state.js';
 import type { StructureState } from './structure-layer.ts';
@@ -204,7 +205,7 @@ export type WorkbenchSnapshot = {
   documentPromptReference: PromptReferenceRecord | null;
   /** Session-only prompt-references records keyed by 0-based segment index; never persisted. */
   segmentPromptReferences: Record<number, PromptReferenceRecord>;
-  /** Session-only structured localization format envelope (SRT/CSV/TSV/KV JSON); never written to workfiles or browser storage. */
+  /** Session-only parsed structured localization skeleton (SRT/CSV/TSV/KV JSON); its persisted form is `formatEnvelope`. Never written to browser storage. */
   structuredFormat: StructuredFormatEnvelope | null;
   /**
    * The persisted form of `structuredFormat` (the v6 format envelope), with its content digests computed once when the
@@ -512,7 +513,8 @@ export function manuscriptBody(
     ...parts,
     // Empty extras write no key, so an ordinary manuscript keeps its lower format and its exact bytes.
     ...(extras.formatEnvelope ? { format_envelope: extras.formatEnvelope } : {}),
-    ...(extras.paragraphProtection?.length ? { paragraph_protection: [...extras.paragraphProtection] } : {}),
+    // Anchored the same way for the leave guard and for a save, so the two can never disagree.
+    ...(extras.paragraphProtection?.length ? { paragraph_protection: paragraphProtectionForSave(extras.paragraphProtection, nextDraft.target) } : {}),
   };
   return semanticWorkfileParts(base, semantic);
 }
@@ -522,11 +524,19 @@ export function manuscriptBody(
  * semantic decisions and results, and the long-mode records, choices and choice history. One predicate for the save
  * state, clearing and a received draft, so they cannot disagree.
  */
-export function workPresent(draft: Draft, choices: Choice[], reports: Snapshot[], semantic: SemanticState, protection: readonly ParagraphProtectionEntry[] = []): boolean {
+export function workPresent(
+  draft: Draft,
+  choices: Choice[],
+  reports: Snapshot[],
+  semantic: SemanticState,
+  protection: readonly ParagraphProtectionEntry[] = [],
+  envelope: FormatEnvelopeV6 | null = null,
+): boolean {
   return recoverableWorkPresent({ ...draft, choices, reports })
     || semantic.decisions.length > 0
     || semantic.results.length > 0
     || protection.length > 0
+    || envelope !== null
     || longHoldsWork(semantic.long);
 }
 

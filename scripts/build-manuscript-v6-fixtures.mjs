@@ -4,7 +4,8 @@
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { WORKFILE_FORMAT_V5, WORKFILE_FORMAT_V6, sourceSlotsSha256 } from '../lib/manuscript.js';
+import { WORKFILE_FORMAT_V5, WORKFILE_FORMAT_V6 } from '../lib/manuscript.js';
+import { sourceSlotsSha256 } from '../lib/workbench-protection.ts';
 import { sha256Hex } from '../lib/sha256.js';
 import { parseCsv, parseSrt, parseStructuredJson, parseTsv } from '../lib/structured-formats.ts';
 import { segmentParagraphs } from '../lib/tm-segment.ts';

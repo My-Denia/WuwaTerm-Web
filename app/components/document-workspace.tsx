@@ -237,8 +237,8 @@ export function DocumentWorkspace() {
     [latest, choices],
   );
   const holdsWork = useMemo(
-    () => workPresent(draft, choices, reports, semantic, paragraphProtection),
-    [draft, choices, reports, semantic, paragraphProtection],
+    () => workPresent(draft, choices, reports, semantic, paragraphProtection, formatEnvelope),
+    [draft, choices, reports, semantic, paragraphProtection, formatEnvelope],
   );
   const semanticRunActive = isRunActive(run, pairTranslating);
   const checkInFlight = phase === 'loading' || translating || semanticRunActive;

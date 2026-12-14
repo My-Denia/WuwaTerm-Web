@@ -47,7 +47,7 @@ export function shouldOffloadCanonicalToWorker(
   input: CanonicalInput,
   charThreshold = WORKER_OFFLOAD_CHAR_THRESHOLD,
 ): boolean {
-  const textLen = input.draft.source.length + input.draft.target.length;
+  const textLen = input.draft.source.length + input.draft.target.length + (input.formatEnvelope?.raw.length ?? 0);
   return textLen >= charThreshold
     || input.reports.length > 2
     || input.semantic.long.records.length > 0

@@ -5,7 +5,7 @@ import type { ConsistencyScanResult } from './consistency-lqa.ts';
 import { scalarLength } from './editor-coords.ts';
 import { isAmbiguousMention, sameAlignments, segmentInputs } from './long-review.ts';
 import { validAlignments, type InvalidatedAlignment } from './manuscript.js';
-import { addParagraphProtection, protectedParagraphIndices } from './workbench-protection.ts';
+import { addParagraphProtection, protectedParagraphIndices, remapParagraphProtection } from './workbench-protection.ts';
 import { core } from './segmentation.ts';
 import { diffSplice } from './semantic-run.js';
 import { judgedReport, type StructureView } from './structure-layer.ts';
@@ -1342,7 +1342,7 @@ export function applyAutoPropagateToDraft(options: {
         untouchedMachineSet,
       ),
       paragraphProtection: addParagraphProtection(
-        options.paragraphProtection ?? [],
+        remapParagraphProtection(draft.target, nextDraft.target, options.paragraphProtection ?? [], { protectTouched: false }),
         nextDraft.target,
         [...appliedTargetIndices],
         'manual',

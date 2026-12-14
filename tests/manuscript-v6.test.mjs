@@ -4,12 +4,13 @@ import test from 'node:test';
 import { parseWorkfile as parseWeb045 } from './legacy/web-0.4.5/manuscript.js';
 import {
   FORMAT_ENVELOPE_KINDS, LANGUAGE_DIRECTIONS_V6, MAX_FORMAT_ENVELOPE_RAW_BYTES, MAX_PROTECTED_PARAGRAPHS, MAX_V6_WORKFILE_BYTES,
-  PARAGRAPH_PROTECTION_ORIGINS, WORKFILE_FORMAT_V6, parseWorkfile, serializeWorkfile, sourceSlotsSha256, textSha256,
+  PARAGRAPH_PROTECTION_ORIGINS, WORKFILE_FORMAT_V6, parseWorkfile, serializeWorkfile,
   validFormatEnvelope, validParagraphProtection,
 } from '../lib/manuscript.js';
 import {
   FORMAT_ENVELOPE_KIND_VALUES, LANGUAGE_DIRECTION_V6_VALUES, PARAGRAPH_PROTECTION_ORIGIN_VALUES,
 } from '../lib/generated/manuscript-contract.ts';
+import { sourceSlotsSha256, textSha256 } from '../lib/workbench-protection.ts';
 import { buildFixtures } from '../scripts/build-manuscript-v6-fixtures.mjs';
 import { parseCsv, parseSrt } from '../lib/structured-formats.ts';
 import { validateJsonSchema } from '../scripts/validate-json-schema.mjs';
@@ -134,6 +135,16 @@ test('i. duplicate keys in a v6 text are rejected before JSON.parse can hide one
   const dangerous = content.replace('{"format"', '{"__proto__":{"polluted":true},"format"');
   assert.throws(() => parseWorkfile(dangerous), { code: 'workfile_forbidden_field' });
   assert.equal({}.polluted, undefined);
+  // A repeated dangerous key is a forbidden field, not merely a duplicate.
+  assert.throws(() => parseWorkfile(content.replace('{"format"', '{"__proto__":{},"__proto__":{},"format"')),
+    { code: 'workfile_forbidden_field' });
+  // The v6 label first and v5 last must not skip the scan.
+  assert.throws(() => parseWorkfile(`{"format":"wuwaterm-manuscript-v6","format":"wuwaterm-manuscript-v5",${content.slice(1)}`),
+    { code: 'workfile_invalid_content' });
+  // Depth 16 (the safeTree limit) is legal for the key scanner: the error is the progress check, never too_deep.
+  const deep = JSON.parse(content);
+  deep.progress.completed = [JSON.parse('['.repeat(14) + ']'.repeat(14))];
+  assert.throws(() => parseWorkfile(JSON.stringify(deep)), { code: 'workfile_progress_invalid' });
 });
 
 test('j. the envelope and protection validators reject each boundary the SPEC names', () => {
