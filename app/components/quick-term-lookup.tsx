@@ -471,7 +471,11 @@ function useCopyFeedback(scope: object | null) {
 function TermsView({ state, quick, onUseQuery, onInsert }: { state: State; quick: boolean; onUseQuery: () => void; onInsert: (text: string) => void }) {
   const { lang } = useUiLanguage();
   const m = msg(lang);
-  const activeScope = state.kind === 'success' ? state : null;
+  const activeScope = state.kind === 'success'
+    ? state.data
+    : state.kind === 'loading'
+      ? (state.previous ?? null)
+      : null;
   const { copyText, isCopied, copyFailed } = useCopyFeedback(activeScope);
 
   if (state.kind === 'idle') return <p className="lookup-empty">{m.terms.emptyBody}</p>;
@@ -506,7 +510,11 @@ function TermsView({ state, quick, onUseQuery, onInsert }: { state: State; quick
 function LocalizedTermsView({ state }: { state: LocalizedTermLookupState }) {
   const { lang } = useUiLanguage();
   const m = msg(lang);
-  const activeScope = state.kind === 'success' ? state : null;
+  const activeScope = state.kind === 'success'
+    ? state.data
+    : state.kind === 'loading'
+      ? (state.previous ?? null)
+      : null;
   const { copyText, isCopied, copyFailed } = useCopyFeedback(activeScope);
 
   if (state.kind === 'idle') return <p className="lookup-empty">{m.terms.localizedEmptyBody}</p>;

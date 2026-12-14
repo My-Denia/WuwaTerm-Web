@@ -146,7 +146,8 @@ test('copy feedback resets on new query and surfaces a visible notice when clipb
   await page.locator('#term-query').fill('音骸');
   await page.locator('.term-lookup').getByRole('button', { name: '查术语', exact: true }).click();
   await expect(card.locator('[data-lang="ja"] dd')).toHaveText('音骸');
-  await expect(card.getByRole('button', { name: '已复制', exact: true })).toHaveCount(0);
+  // Immediate (non-retrying) assertion: prior "Copied" state must clear the instant the new result renders.
+  expect(await card.getByRole('button', { name: '已复制', exact: true }).count()).toBe(0);
   await expect(card.getByRole('button', { name: '复制日文', exact: true })).toBeVisible();
 
   // Clipboard failure shows a visible manual-copy notice instead of silently doing nothing.
