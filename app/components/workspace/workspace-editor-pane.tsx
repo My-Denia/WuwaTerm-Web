@@ -46,6 +46,7 @@ type Props = {
   markdownPreview: boolean;
   onToggleMarkdownPreview: () => void;
   onPromoteSelection: () => void;
+  onConcordanceSelection: () => void;
   activeTmSegment: TmActiveSegment;
   sourceHighlights: readonly EditorHighlight[] | null | undefined;
   targetHighlights: readonly EditorHighlight[] | null | undefined;
@@ -106,6 +107,7 @@ export function WorkspaceEditorPane({
   markdownPreview,
   onToggleMarkdownPreview,
   onPromoteSelection,
+  onConcordanceSelection,
   activeTmSegment,
   sourceHighlights,
   targetHighlights,
@@ -232,6 +234,15 @@ export function WorkspaceEditorPane({
           onClick={onPromoteSelection}
         >
           {m.termbase.promoteSelection}
+        </button>
+        <button
+          type="button"
+          className="secondary-button toolbar-toggle"
+          data-testid="toolbar-concordance-btn"
+          title={m.concordance.toolbarTitle}
+          onClick={onConcordanceSelection}
+        >
+          {m.concordance.toolbarButton}
         </button>
         {!quick && structuredPillText && (
           <span className="toolbar-format-pill" data-testid="structured-format-pill">

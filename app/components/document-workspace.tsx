@@ -9,7 +9,7 @@ import {
 import {
   FILTERS, filterFindings, findingVerdictCounts, reconcileActiveId,
 } from '../../lib/review-navigation.js';
-import { summarizeReviewParts } from '../../lib/review-report.js';
+import { scalarToUtf16, summarizeReviewParts } from '../../lib/review-report.js';
 import {
   basisOf, compareReports, reconcileChoices, sameBasis,
 } from '../../lib/manuscript.js';
@@ -28,7 +28,13 @@ import { resolveTmAutoReuseBasisFromRuntime, tmDisplayMatchBasis } from '../../l
 import { semanticSegmentViews } from '../../lib/semantic-state.js';
 import { semanticMsg } from '../../lib/semantic-messages';
 import { createWorkbenchController, isRunActive, snapshotMatchesDocument, workPresent } from '../../lib/workbench-controller';
-import type { Finding, PairView, PendingStructuredImport, PendingWorkfile, Resolution, Span } from '../../lib/workbench-model';
+import { scalarOffset, type Finding, type PairView, type PendingStructuredImport, type PendingWorkfile, type Resolution, type ScalarOffset, type Span } from '../../lib/workbench-model';
+import {
+  INITIAL_CONCORDANCE_PERSISTED,
+  type ConcordancePersisted,
+  type ConcordanceRequestManager,
+  type ConcordanceSeed,
+} from './concordance-panel';
 import type { EditorEdit, EditorSurfaceHandle } from './editor-surface';
 import { INITIAL_KNOWLEDGE_PERSISTED, type KnowledgeLookupPersisted, type KnowledgeLookupRequestManager } from './knowledge-lookup';
 import { INITIAL_MY_TERMS_PERSISTED, type MyTermsPersisted } from './my-terms';
@@ -118,11 +124,25 @@ export function DocumentWorkspace() {
     isCurrent(controller) { return knowledgeControllerRef.current === controller; },
     clearIfCurrent(controller) { if (knowledgeControllerRef.current === controller) knowledgeControllerRef.current = null; },
   }), []);
+  const [concordanceOpen, setConcordanceOpen] = useState(false);
+  const [concordanceSeed, setConcordanceSeed] = useState<ConcordanceSeed | null>(null);
+  const concordanceSeedSeq = useRef(0);
+  const [concordancePersisted, setConcordancePersisted] = useState<ConcordancePersisted>(INITIAL_CONCORDANCE_PERSISTED);
+  const concordanceControllerRef = useRef<AbortController | null>(null);
+  const concordanceRequestManager = useMemo<ConcordanceRequestManager>(() => ({
+    set(next) { concordanceControllerRef.current?.abort(); concordanceControllerRef.current = next; },
+    isCurrent(controller) { return concordanceControllerRef.current === controller; },
+    clearIfCurrent(controller) { if (concordanceControllerRef.current === controller) concordanceControllerRef.current = null; },
+  }), []);
+  const lastTargetCaretRef = useRef<ScalarOffset | null>(null);
+  useEffect(() => { lastTargetCaretRef.current = null; }, [snapshot.resetSignal]);
   useEffect(() => () => {
     lookupControllerRef.current?.abort();
     lookupControllerRef.current = null;
     knowledgeControllerRef.current?.abort();
     knowledgeControllerRef.current = null;
+    concordanceControllerRef.current?.abort();
+    concordanceControllerRef.current = null;
   }, []);
 
   const syncSuspended = useRef(false);
@@ -332,6 +352,87 @@ export function DocumentWorkspace() {
     doc.editText('source', cur ? cur + ' ' + text : text);
     sourceEditor.current?.focus();
   }
+  const insertConcordanceTarget = useCallback((snippet: string) => {
+    if (!snippet) return;
+    const cur = doc.getSnapshot().draft.target;
+    const selected = targetEditor.current?.selection() ?? null;
+    let nextTarget: string;
+    let nextCaretPrefix: string | null = null;
+    if (selected) {
+      const from = scalarToUtf16(cur, selected.start);
+      const to = scalarToUtf16(cur, selected.end);
+      if (from !== null && to !== null && from <= to) {
+        const before = cur.slice(0, from);
+        nextTarget = before + snippet + cur.slice(to);
+        nextCaretPrefix = before + snippet;
+      } else {
+        nextTarget = cur ? `${cur} ${snippet}` : snippet;
+        nextCaretPrefix = nextTarget;
+      }
+    } else if (lastTargetCaretRef.current !== null && cur.length > 0) {
+      const at = scalarToUtf16(cur, lastTargetCaretRef.current);
+      if (at !== null && at >= 0 && at <= cur.length) {
+        const before = cur.slice(0, at);
+        nextTarget = before + snippet + cur.slice(at);
+        nextCaretPrefix = before + snippet;
+      } else {
+        nextTarget = `${cur} ${snippet}`;
+        nextCaretPrefix = nextTarget;
+      }
+    } else if (!cur) {
+      nextTarget = snippet;
+      nextCaretPrefix = nextTarget;
+    } else {
+      const needsSpace = !/[\s\u3000]$/.test(cur) && !/^[\s\u3000]/.test(snippet) && /[A-Za-z0-9]$/.test(cur) && /^[A-Za-z0-9]/.test(snippet);
+      nextTarget = needsSpace ? `${cur} ${snippet}` : `${cur}${snippet}`;
+      nextCaretPrefix = nextTarget;
+    }
+    const nextCaret = nextCaretPrefix !== null ? scalarOffset(scalarLength(nextCaretPrefix)) : null;
+    if (nextCaret !== null) {
+      lastTargetCaretRef.current = nextCaret;
+      targetEditor.current?.setCaret(nextCaret, nextTarget);
+    }
+    doc.editText('target', nextTarget, { coalesce: false });
+    targetEditor.current?.focus();
+  }, [doc]);
+  const openConcordanceFromSelection = useCallback(() => {
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const targetFocused = Boolean(activeEl && activeEl.closest?.('[data-editor-id="review-target"], #review-target'));
+    const sourceSel = sourceEditor.current?.selection()?.text.trim() ?? '';
+    const targetSel = targetEditor.current?.selection()?.text.trim() ?? '';
+    let picked = '';
+    let scope: 'both' | 'source' | 'target' | undefined;
+    if (targetFocused && targetSel) {
+      picked = targetSel;
+      scope = 'target';
+    } else if (sourceSel) {
+      picked = sourceSel;
+      scope = 'source';
+    } else if (targetSel) {
+      picked = targetSel;
+      scope = 'target';
+    } else if (typeof window !== 'undefined') {
+      picked = window.getSelection()?.toString().trim() ?? '';
+    }
+    setConcordanceOpen(true);
+    if (!quick) setInspectorTab('memory');
+    concordanceSeedSeq.current += 1;
+    setConcordanceSeed({
+      key: concordanceSeedSeq.current,
+      query: picked,
+      ...(scope ? { scope } : {}),
+    });
+  }, [quick]);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.code !== 'KeyK') return;
+      if (document.querySelector('dialog[open]')) return;
+      event.preventDefault();
+      openConcordanceFromSelection();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [openConcordanceFromSelection]);
   function moveQueryToSource(text: string) {
     if (!text.trim()) return;
     if (doc.replacementNeedsConfirm()) { setPendingImport({ kind: 'query', text }); return; }
@@ -425,6 +526,9 @@ export function DocumentWorkspace() {
     tmPersistence: tm.tmPersistence, tmEntries: tm.tmEntries, onTmEntriesChange: tm.setTmEntries,
     onApplyMemorySuggestion: tm.applyMemorySuggestion, onSelectTmSegment: index => tm.setTmCursor({ kind: 'index', index }),
     tmOpen: tm.tmOpen, onTmOpenChange: tm.setTmOpen,
+    concordanceOpen, onConcordanceOpenChange: setConcordanceOpen,
+    concordanceSeed, concordancePersisted, onConcordancePersistedChange: setConcordancePersisted,
+    concordanceRequestManager, onInsertConcordanceTarget: insertConcordanceTarget,
     documentEpoch: snapshot.documentEpoch,
     getDocumentEpoch: tm.getDocumentEpoch,
     getTermPromoteContext: tm.getTermPromoteContext,
@@ -484,6 +588,7 @@ export function DocumentWorkspace() {
           syncScroll={syncScroll} onToggleSyncScroll={() => setSyncScroll(value => !value)}
           markdownPreview={markdownPreview} onToggleMarkdownPreview={toggleMarkdownPreview}
           onPromoteSelection={() => termbase.promoteSelectionToTermbase(() => sourceEditor.current?.selection() ?? null, () => targetEditor.current?.selection() ?? null)}
+          onConcordanceSelection={openConcordanceFromSelection}
           activeTmSegment={tm.activeTmSegment} sourceHighlights={sourceHighlights} targetHighlights={targetHighlights}
           sourceEditor={sourceEditor} targetEditor={targetEditor} fileBox={fileBox}
           onSubmit={(e: FormEvent) => { e.preventDefault(); void doc.check(true, { reviewsClosed }); }}
@@ -491,7 +596,10 @@ export function DocumentWorkspace() {
           onCheckFreshBasis={() => void doc.check(false, { reviewsClosed })}
           onTranslateInReview={() => { setCopied(null); void doc.translateInReview({ translationClosed }); }}
           onEditorScroll={handleEditorScroll}
-          onCursorChange={(side, offset) => tm.setTmCursor(prev => (prev?.kind === 'offset' && prev.side === side && prev.offset === offset ? prev : { kind: 'offset', side, offset }))}
+          onCursorChange={(side, offset) => {
+            if (side === 'target') lastTargetCaretRef.current = offset;
+            tm.setTmCursor(prev => (prev?.kind === 'offset' && prev.side === side && prev.offset === offset ? prev : { kind: 'offset', side, offset }));
+          }}
           onEditSide={editSide} onCopyTranslation={() => void copyTranslation()} onAddAlignment={addAlignment}
           onImportFile={file => void importFile(file)}
           onClearDraft={() => { if (doc.clearDraft()) sourceEditor.current?.focus(); }}

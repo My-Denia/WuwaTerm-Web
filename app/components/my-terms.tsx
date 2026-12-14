@@ -14,12 +14,20 @@ import {
   TermbaseError, matchTermbase, nextEntryId, parseTermbaseBytes, serializeTermbase, termbaseNow, validateTermbase,
 } from '../../lib/termbase';
 import type { Termbase, TermbaseDirection, TermbaseEntry, TermbaseKind } from '../../lib/termbase';
+import {
+  mergeTermbaseEntries,
+  parseTermbaseCsvBytes,
+  serializeTermbaseCsv,
+  summarizeTermbaseImport,
+  type ParseTermbaseCsvResult,
+  type TermbaseCsvRowError,
+} from '../../lib/termbase-csv';
 import { TERMBASE_LIMITS } from '../../lib/generated/termbase-contract';
 import { useUiLanguage } from './ui-language-context';
 
 export type MyTermsDraft = { source: string; target: string; direction: TermbaseDirection | null; kind: TermbaseKind; note: string };
 type Draft = MyTermsDraft;
-type Feedback = { kind: 'notice' | 'error'; text: string } | null;
+type Feedback = { kind: 'notice' | 'error'; text: string; details?: string[] } | null;
 
 export type MyTermsPersisted = {
   draft: MyTermsDraft;
@@ -157,13 +165,55 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
     </p>;
   };
 
+  const pendingSummary = useMemo(
+    () => (pending ? summarizeTermbaseImport(entries, pending.entries, knownOfficialTerms) : null),
+    [pending, entries, knownOfficialTerms],
+  );
+
   const notice = (text: string) => setFeedback({ kind: 'notice', text });
-  const failure = (text: string) => setFeedback({ kind: 'error', text });
+  const failure = (text: string, details?: string[]) => setFeedback({ kind: 'error', text, ...(details && details.length > 0 ? { details } : {}) });
   const errorText = (error: unknown) => {
     if (!(error instanceof TermbaseError)) return t.errors.importFailed;
     const base = (t.errors as Record<string, string>)[error.code] ?? t.errors.importFailed;
     return `${base}${error.detail ? ` (${error.detail})` : ''} ${t.errors.importFailed}`;
   };
+
+  function formatCsvRowError(err: TermbaseCsvRowError): string {
+    const fieldLabel = err.field === 'target'
+      ? t.fieldTarget
+      : err.field === 'direction'
+        ? t.fieldDirection
+        : err.field === 'kind'
+          ? t.fieldKind
+          : err.field === 'note'
+            ? t.fieldNote
+            : t.fieldSource;
+    const template = t.csvRowReasons[err.reason] ?? err.reason;
+    const detail = fill(template, { field: fieldLabel, max: err.max ?? 0 });
+    return fill(t.errors.csv_row_line, { line: err.line, detail });
+  }
+
+  function reportCsvFailure(result: Extract<ParseTermbaseCsvResult, { ok: false }>) {
+    if (result.errorCode === 'csv_row_errors') {
+      const VISIBLE_ROW_ERRORS = 8;
+      const lines = result.rowErrors.slice(0, VISIBLE_ROW_ERRORS).map(formatCsvRowError);
+      const omitted = result.totalRowErrors - lines.length;
+      if (omitted > 0) lines.push(fill(t.errors.csv_row_more, { n: omitted }));
+      failure(`${fill(t.errors.csv_row_errors_header, { n: result.totalRowErrors })} ${t.errors.importFailed}`, lines);
+      return;
+    }
+    let message: string;
+    if (result.errorCode === 'csv_syntax_error') {
+      message = fill(t.errors.csv_syntax_error, { line: result.syntaxLine ?? 1 });
+    } else if (result.errorCode === 'csv_duplicate_header') {
+      message = fill(t.errors.csv_duplicate_header, { line: result.syntaxLine ?? 1 });
+    } else if (result.errorCode === 'csv_too_many_entries') {
+      message = fill(t.errors.csv_too_many_entries, { n: result.entryCount ?? 0 });
+    } else {
+      message = (t.errors as Record<string, string>)[result.errorCode] ?? t.errors.importFailed;
+    }
+    failure(`${message} ${t.errors.importFailed}`);
+  }
 
   function applyImport(termbase: Termbase) {
     setEntries(termbase.entries);
@@ -173,12 +223,52 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
     notice(fill(t.notices.imported, { n: termbase.entries.length }));
   }
 
+  function applyMerge(termbase: Termbase) {
+    try {
+      const merged = mergeTermbaseEntries(entries, termbase.entries);
+      setEntries(merged.entries);
+      setEditing(null);
+      setDraft(BLANK);
+      setPending(null);
+      notice(fill(t.notices.merged, {
+        added: merged.added,
+        updated: merged.updated,
+        total: merged.entries.length,
+      }));
+    } catch (error) {
+      failure(errorText(error));
+    }
+  }
+
+  function shouldParseAsCsv(file: File, bytes: Uint8Array): boolean {
+    const name = file.name.trim().toLowerCase();
+    if (name.endsWith('.csv') || name.endsWith('.tsv')) return true;
+    if (name.endsWith('.json') || file.type === 'application/json') return false;
+    if (file.type === 'text/csv' || file.type === 'text/tab-separated-values') return true;
+    // Fallback for extensionless uploads: peek first non-whitespace byte after optional UTF-8 BOM.
+    let offset = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
+    while (offset < bytes.length && (bytes[offset] === 0x20 || bytes[offset] === 0x09 || bytes[offset] === 0x0a || bytes[offset] === 0x0d)) {
+      offset += 1;
+    }
+    return bytes[offset] !== 0x7b; // '{'
+  }
+
   async function importFile(file?: File) {
     if (!file) return;
     setPending(null);
     try {
       if (file.size > MAX_TERMBASE_BYTES) throw new TermbaseError('termbase_too_large', `${file.size} bytes`);
-      const termbase = parseTermbaseBytes(new Uint8Array(await file.arrayBuffer()));
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (shouldParseAsCsv(file, bytes)) {
+        const parsed = parseTermbaseCsvBytes(bytes, { filename: file.name });
+        if (!parsed.ok) {
+          reportCsvFailure(parsed);
+          return;
+        }
+        if (entries.length > 0) { setPending(parsed.termbase); setFeedback(null); } else applyImport(parsed.termbase);
+        return;
+      }
+      const termbase = parseTermbaseBytes(bytes);
       if (entries.length > 0) { setPending(termbase); setFeedback(null); } else applyImport(termbase);
     } catch (error) {
       failure(errorText(error));
@@ -190,6 +280,16 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
       const text = serializeTermbase({ format: TERMBASE_FORMAT, schema_version: 1, updated_at: termbaseNow(), entries });
       downloadFile('wuwaterm-termbase.json', text);
       notice(fill(t.notices.exported, { n: entries.length }));
+    } catch (error) {
+      failure(errorText(error));
+    }
+  }
+
+  function exportCsvFile() {
+    try {
+      const text = serializeTermbaseCsv(entries);
+      downloadFile('wuwaterm-termbase.csv', text, 'text/csv;charset=utf-8');
+      notice(fill(t.notices.exportedCsv, { n: entries.length }));
     } catch (error) {
       failure(errorText(error));
     }
@@ -263,17 +363,52 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
       <div className="my-terms-actions">
         <button type="button" className="secondary-button" onClick={() => fileBox.current?.click()}>{t.importButton}</button>
         <button type="button" className="secondary-button" onClick={exportFile}>{t.exportButton}</button>
+        <button type="button" className="secondary-button" onClick={exportCsvFile}>{t.exportCsvButton}</button>
       </div>
-      <input ref={fileBox} className="visually-hidden" type="file" tabIndex={-1} accept=".json,application/json" aria-label={t.importAria}
+      <input ref={fileBox} className="visually-hidden" type="file" tabIndex={-1} accept=".json,.csv,.tsv,application/json,text/csv,text/tab-separated-values" aria-label={t.importAria}
         onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; void importFile(file); }} />
       {pending && <div className="my-terms-confirm" role="group" aria-label={t.importButton}>
         <p>{fill(t.replacePrompt, { n: entries.length })}</p>
+        {pendingSummary && (
+          <p className="my-terms-preview" data-testid="my-terms-import-preview">
+            {fill(t.importPreview, {
+              incoming: pendingSummary.incomingCount,
+              added: pendingSummary.added,
+              updated: pendingSummary.updated,
+              unchanged: pendingSummary.unchanged,
+            })}
+            {pendingSummary.officialCollisions > 0 && ` ${fill(t.importPreviewCollisions, { n: pendingSummary.officialCollisions })}`}
+          </p>
+        )}
+        {pendingSummary?.capacityError && (
+          <p className="my-terms-preview" data-testid="my-terms-merge-blocked" role="alert">
+            {(t.errors as Record<string, string>)[pendingSummary.capacityError.code] ?? t.errors.importFailed}
+            {pendingSummary.capacityError.detail ? ` (${pendingSummary.capacityError.detail})` : ''}
+          </p>
+        )}
         <div className="my-terms-actions">
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={Boolean(pendingSummary?.capacityError)}
+            onClick={() => applyMerge(pending)}
+          >
+            {t.mergeConfirm}
+          </button>
           <button type="button" className="secondary-button" onClick={() => applyImport(pending)}>{t.replaceConfirm}</button>
           <button type="button" className="secondary-button" onClick={() => setPending(null)}>{t.replaceKeep}</button>
         </div>
       </div>}
-      {feedback && <p className={feedback.kind === 'error' ? 'my-terms-feedback my-terms-error' : 'my-terms-feedback'} role={feedback.kind === 'error' ? 'alert' : 'status'}>{feedback.text}</p>}
+      {feedback && (
+        <div className={feedback.kind === 'error' ? 'my-terms-feedback my-terms-error' : 'my-terms-feedback'} role={feedback.kind === 'error' ? 'alert' : 'status'}>
+          <span>{feedback.text}</span>
+          {feedback.details && feedback.details.length > 0 && (
+            <ul className="my-terms-error-list">
+              {feedback.details.map((line, idx) => <li key={idx}>{line}</li>)}
+            </ul>
+          )}
+        </div>
+      )}
 
       <h3>{t.hitsTitle}</h3>
       <p className="field-hint">{fill(t.matchBasis, { direction: directionLabel })}</p>

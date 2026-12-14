@@ -13,6 +13,12 @@ import type { TmDirection, TmEntry } from '../../../lib/translation-memory';
 import type { UiLanguage } from '../../../lib/ui-language';
 import type { WorkbenchController, WorkbenchSnapshot } from '../../../lib/workbench-controller';
 import type { Span } from '../../../lib/workbench-model';
+import {
+  ConcordancePanel,
+  type ConcordancePersisted,
+  type ConcordanceRequestManager,
+  type ConcordanceSeed,
+} from '../concordance-panel';
 import { KnowledgeLookup, type KnowledgeLookupPersisted, type KnowledgeLookupRequestManager } from '../knowledge-lookup';
 import { MyMemory, type ApplySuggestionOutcome, type TmDictionaryStatusView, type TmPersistenceAdapter } from '../my-memory';
 import { MyTerms, type MyTermsPersisted, type TermbaseDraftSeed, type TermbaseExternalFeedback } from '../my-terms';
@@ -58,6 +64,13 @@ export type SharedToolsProps = {
   onSelectTmSegment: (index: number) => void;
   tmOpen: boolean;
   onTmOpenChange: Dispatch<SetStateAction<boolean>>;
+  concordanceOpen: boolean;
+  onConcordanceOpenChange: Dispatch<SetStateAction<boolean>>;
+  concordanceSeed: ConcordanceSeed | null;
+  concordancePersisted: ConcordancePersisted;
+  onConcordancePersistedChange: Dispatch<SetStateAction<ConcordancePersisted>>;
+  concordanceRequestManager: ConcordanceRequestManager;
+  onInsertConcordanceTarget: (text: string) => void;
   documentEpoch: number;
   getDocumentEpoch: () => number;
   getTermPromoteContext: (direction: TmDirection, sourceText: string) => {
@@ -147,11 +160,28 @@ function MemoryPanel({ tools }: { tools: SharedToolsProps }) {
   />;
 }
 
+function ConcordanceSection({ embedded, tools }: { embedded?: boolean; tools: SharedToolsProps }) {
+  return <ConcordancePanel
+    entries={tools.tmEntries}
+    preferredDirection={tools.effectiveTermbaseDirection}
+    knowledgeOn={tools.knowledgeOn}
+    embedded={embedded}
+    open={tools.concordanceOpen}
+    onOpenChange={tools.onConcordanceOpenChange}
+    seed={tools.concordanceSeed}
+    persisted={tools.concordancePersisted}
+    onPersistedChange={tools.onConcordancePersistedChange}
+    requestManager={tools.concordanceRequestManager}
+    onInsertTarget={tools.onInsertConcordanceTarget}
+  />;
+}
+
 export function WorkspaceQuickSide({ tools }: { tools: SharedToolsProps }) {
   return <div className="workspace-side">
     <LookupPanel quick tools={tools} />
     <KnowledgePanel quick tools={tools} />
     <TermsPanel tools={tools} />
+    <ConcordanceSection tools={tools} />
     <MemoryPanel tools={tools} />
   </div>;
 }
@@ -324,6 +354,7 @@ export function WorkspaceInspector({
       className="inspector-panel inspector-stack"
       hidden={inspectorTab !== 'memory'}
     >
+      <ConcordanceSection embedded tools={tools} />
       <MemoryPanel tools={tools} />
     </div>
   </aside>;
