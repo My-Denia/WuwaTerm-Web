@@ -1,6 +1,12 @@
 'use client';
 
 import { FormEvent, useDeferredValue, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import {
+  findOfficialTermCollision,
+  officialTargetForDirection,
+  type KnownOfficialTerm,
+  type OfficialTermIndex,
+} from '../../lib/consistency-lqa';
 import { downloadFile } from '../../lib/download-file';
 import { fill, msg } from '../../lib/messages';
 import {
@@ -60,6 +66,8 @@ type Props = {
   /** Optional parent-owned state so unsaved form drafts survive quick <-> manuscript layout switches. */
   persisted?: MyTermsPersisted;
   onPersistedChange?: Dispatch<SetStateAction<MyTermsPersisted>>;
+  /** Known official dictionary terms already observed in the current session (zero extra network requests). */
+  knownOfficialTerms?: OfficialTermIndex | readonly KnownOfficialTerm[];
 };
 
 const BLANK: Draft = INITIAL_MY_TERMS_PERSISTED.draft;
@@ -72,7 +80,7 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
  * explicit opt-in and only to a backend that supports personal references.
  * Matches follow the current source text and direction. Import and export are explicit file actions.
  */
-export function MyTerms({ source, direction, entries, setEntries, open: controlledOpen, onOpenChange, draftSeed, externalFeedback, persisted, onPersistedChange }: Props) {
+export function MyTerms({ source, direction, entries, setEntries, open: controlledOpen, onOpenChange, draftSeed, externalFeedback, persisted, onPersistedChange, knownOfficialTerms }: Props) {
   const { lang } = useUiLanguage();
   const t = msg(lang).termbase;
   const [localOpen, setLocalOpen] = useState(false);
@@ -131,6 +139,23 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
   const found = useMemo(() => matchTermbase(entries, deferredSource, direction), [entries, deferredSource, direction]);
   const directionLabel = direction === 'en' ? t.directionEn : t.directionZh;
   const formDirection = draft.direction ?? direction;
+  const draftOfficialCollision = useMemo(
+    () => (draft.source.trim()
+      ? findOfficialTermCollision({ source: draft.source, direction: formDirection }, knownOfficialTerms)
+      : null),
+    [draft.source, formDirection, knownOfficialTerms],
+  );
+  const renderOfficialCollision = (entry: { source: string; direction: TermbaseDirection }, collision: KnownOfficialTerm | null) => {
+    if (!collision) return null;
+    const officialTarget = officialTargetForDirection(collision, entry.direction);
+    const note = officialTarget
+      ? fill(t.officialCollisionNoteWithTarget, { official: officialTarget })
+      : t.officialCollisionNote;
+    return <p className="my-terms-official-collision" data-official-collision="true" role="note">
+      <span className="rule-badge my-terms-official-badge">{t.officialCollisionBadge}</span>{' '}
+      <span>{note}</span>
+    </p>;
+  };
 
   const notice = (text: string) => setFeedback({ kind: 'notice', text });
   const failure = (text: string) => setFeedback({ kind: 'error', text });
@@ -253,30 +278,39 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
       <h3>{t.hitsTitle}</h3>
       <p className="field-hint">{fill(t.matchBasis, { direction: directionLabel })}</p>
       <div className="my-terms-hits" aria-live="polite">
-        {found.matches.length === 0 ? <p className="lookup-empty">{t.hitsNone}</p> : found.matches.map(({ entry, count }) => <article className="my-terms-hit" key={entry.id}>
-          <div className="term-pair"><strong>{entry.source}</strong><span>{entry.target}</span></div>
-          <p className="my-terms-meta"><span className="my-terms-badge">{t.hitBadge}</span> {t.kinds[entry.kind]} · {fill(t.hitOccurrences, { n: count })}</p>
-          {entry.note && <p className="my-terms-meta">{entry.note}</p>}
-        </article>)}
+        {found.matches.length === 0 ? <p className="lookup-empty">{t.hitsNone}</p> : found.matches.map(({ entry, count }) => {
+          const collision = findOfficialTermCollision(entry, knownOfficialTerms);
+          return <article className="my-terms-hit" key={entry.id}>
+            <div className="term-pair"><strong>{entry.source}</strong><span>{entry.target}</span></div>
+            <p className="my-terms-meta"><span className="my-terms-badge">{t.hitBadge}</span> {t.kinds[entry.kind]} · {fill(t.hitOccurrences, { n: count })}</p>
+            {renderOfficialCollision(entry, collision)}
+            {entry.note && <p className="my-terms-meta">{entry.note}</p>}
+          </article>;
+        })}
       </div>
       {found.truncated && <p className="field-hint">{fill(t.hitsTruncated, { n: MATCH_TEXT_LIMIT.toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US') })}</p>}
 
       <h3>{t.listTitle}</h3>
       {entries.length === 0 ? <p className="lookup-empty">{t.listEmpty}</p> : <ul className="my-terms-list">
-        {entries.map(entry => <li key={entry.id}>
-          <div className="term-pair"><strong>{entry.source}</strong><span>{entry.target}</span></div>
-          <p className="my-terms-meta">{entry.direction === 'en' ? t.directionEn : t.directionZh} · {t.kinds[entry.kind]}</p>
-          <div className="finding-actions">
-            <button type="button" className="text-button" onClick={() => startEdit(entry)}>{t.edit}<span className="visually-hidden"> {entry.source}</span></button>
-            <button type="button" className="text-button" onClick={() => remove(entry.id)}>{t.remove}<span className="visually-hidden"> {entry.source}</span></button>
-          </div>
-        </li>)}
+        {entries.map(entry => {
+          const collision = findOfficialTermCollision(entry, knownOfficialTerms);
+          return <li key={entry.id}>
+            <div className="term-pair"><strong>{entry.source}</strong><span>{entry.target}</span></div>
+            <p className="my-terms-meta">{entry.direction === 'en' ? t.directionEn : t.directionZh} · {t.kinds[entry.kind]}</p>
+            {renderOfficialCollision(entry, collision)}
+            <div className="finding-actions">
+              <button type="button" className="text-button" onClick={() => startEdit(entry)}>{t.edit}<span className="visually-hidden"> {entry.source}</span></button>
+              <button type="button" className="text-button" onClick={() => remove(entry.id)}>{t.remove}<span className="visually-hidden"> {entry.source}</span></button>
+            </div>
+          </li>;
+        })}
       </ul>}
 
       <form className="my-terms-form" onSubmit={submit} aria-labelledby="my-terms-form-title">
         <h3 id="my-terms-form-title">{editing === null ? t.addTitle : fill(t.editTitle, { id: editing })}</h3>
         <label htmlFor="my-terms-source">{t.fieldSource}</label>
         <input ref={sourceInput} id="my-terms-source" value={draft.source} autoComplete="off" onChange={e => setDraft({ ...draft, source: e.target.value })} />
+        {renderOfficialCollision({ source: draft.source, direction: formDirection }, draftOfficialCollision)}
         <label htmlFor="my-terms-target">{t.fieldTarget}</label>
         <input ref={targetInput} id="my-terms-target" value={draft.target} autoComplete="off" onChange={e => setDraft({ ...draft, target: e.target.value })} />
         <label htmlFor="my-terms-direction">{t.fieldDirection}</label>

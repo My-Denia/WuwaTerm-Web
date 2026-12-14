@@ -1,6 +1,15 @@
 // Long-manuscript term actions, semantic decisions, manual paragraph splitting,
 // and Layer 1 structure checks for WorkbenchController. Zero React imports.
 import {
+  applyConsistencyPatchesToDraft,
+  collectSessionOfficialTerms,
+  planConsistencyPropagation,
+  type ConsistencyPropagationRequest,
+  type ConsistencyPropagationResult,
+  type KnownOfficialTerm,
+  type OfficialTermIndex,
+} from './consistency-lqa.ts';
+import {
   buildRepairPreviewRequest,
   canApplyRepairPreview,
   chooseTerm,
@@ -546,4 +555,64 @@ export function convertLinesToParagraphs(host: WorkbenchHost, scope?: { side: 's
     notice: 'sem:lines',
   });
   return true;
+}
+
+/**
+ * Applies a safe, deterministic cross-segment consistency propagation across all uniquely
+ * locatable affected segments as a single atomic undo step. Never mutates or pushes undo
+ * when zero segments can be safely replaced.
+ */
+export function propagateConsistencyFix(
+  host: WorkbenchHost,
+  request: ConsistencyPropagationRequest,
+  options: { officialTerms?: OfficialTermIndex | readonly KnownOfficialTerm[] | null } = {},
+): ConsistencyPropagationResult {
+  const state = host.getState();
+  const officialTerms = options.officialTerms !== undefined
+    ? options.officialTerms
+    : collectSessionOfficialTerms({
+        reports: state.reports,
+        longRecords: state.semantic.long.records,
+        documentPromptReference: state.documentPromptReference,
+        segmentPromptReferences: state.segmentPromptReferences,
+      });
+
+  const plan = planConsistencyPropagation(state.draft, request, {
+    termbaseEntries: host.currentTermbaseEntries(),
+    officialTerms,
+    segmentPromptReferences: state.segmentPromptReferences,
+  });
+
+  if (plan.patches.length === 0) {
+    return {
+      applied: 0,
+      skipped: plan.skippedSegments.length,
+      appliedSegments: [],
+      skippedSegments: plan.skippedSegments,
+    };
+  }
+
+  const applied = applyConsistencyPatchesToDraft(state.draft, plan.patches);
+  if (applied.appliedCount === 0) {
+    return {
+      applied: 0,
+      skipped: plan.skippedSegments.length,
+      appliedSegments: [],
+      skippedSegments: plan.skippedSegments,
+    };
+  }
+
+  host.commit({
+    draft: applied.draft,
+    invalidated: applied.invalidated,
+    ...(applied.singleSplice ? { splices: { target: applied.singleSplice } } : {}),
+    notice: 'consistencyPropagated',
+  });
+
+  return {
+    applied: applied.appliedCount,
+    skipped: plan.skippedSegments.length,
+    appliedSegments: applied.appliedSegments,
+    skippedSegments: plan.skippedSegments,
+  };
 }

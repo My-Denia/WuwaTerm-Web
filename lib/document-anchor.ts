@@ -25,6 +25,18 @@ export type DocumentAnchorRenderingPayload = {
   target: string;
 };
 
+export type ExtractedRenderingOrigin =
+  | 'prompt_ref'
+  | 'speaker'
+  | 'quoted'
+  | 'heading'
+  | 'bracket'
+  | 'proper_noun';
+
+export type ExtractedRenderingCandidate = DocumentAnchorRenderingPayload & {
+  origin: ExtractedRenderingOrigin;
+};
+
 export type DocumentAnchorPayload = {
   topic: string;
   section_heading: string;
@@ -389,22 +401,31 @@ function uniqueQuoteSpans(list: readonly QuoteSpan[]): QuoteSpan[] {
   return out;
 }
 
-function extractSegmentCandidates(
+/**
+ * Pure per-segment rendering extractor shared by `document_anchor.established_renderings`
+ * and client-side cross-segment consistency LQA (`lib/consistency-lqa.ts`).
+ * Reuses the exact speaker-tag, book-title/quoted, heading, bracketed bilingual, and
+ * strict proper-noun rules without duplicating them.
+ */
+export function extractSegmentRenderingCandidates(
   segment: EstablishedRenderingSegment,
   direction: 'en' | 'zh',
-  knownBySource: ReadonlyMap<string, string>,
-): DocumentAnchorRenderingPayload[] {
+  knownBySource: ReadonlyMap<string, string> = new Map(),
+  options: { includeKnownHits?: boolean } = {},
+): ExtractedRenderingCandidate[] {
   const sourceText = cleanControlText(segment.source ?? '');
   const targetText = cleanControlText(segment.target ?? '');
   if (!sourceText.trim() || !targetText.trim()) return [];
 
-  const out: DocumentAnchorRenderingPayload[] = [];
-  const localKnown = new Map<string, string>(knownBySource);
+  const includeKnownHits = options.includeKnownHits === true;
+  const out: ExtractedRenderingCandidate[] = [];
+  const localKnown = new Map<string, string>();
+  const lookupKnown = (key: string) => localKnown.get(key) ?? knownBySource.get(key);
   const maxSide = USER_MEMORY_CONTEXT_LIMITS.documentAnchorRenderingSide;
-  const record = (source: string, target: string) => {
-    out.push({ source, target });
+  const record = (source: string, target: string, origin: ExtractedRenderingOrigin) => {
+    out.push({ source, target, origin });
     const key = source.toLowerCase();
-    if (!localKnown.has(key)) localKnown.set(key, target);
+    if (!localKnown.has(key) && !knownBySource.has(key)) localKnown.set(key, target);
   };
 
   // 1. Verified `prompt_references` from Core responses (highest confidence; covers single-char names like 心 -> Hsin).
@@ -420,7 +441,7 @@ function extractSegmentCandidates(
       if (!rawSrc || !rawTgt) continue;
       if (scalarCount(rawSrc) > maxSide || scalarCount(rawTgt) > maxSide) continue;
       if (surfaceMatchInText(sourceText, rawSrc) && surfaceMatchInText(targetText, rawTgt)) {
-        record(rawSrc, rawTgt);
+        record(rawSrc, rawTgt, 'prompt_ref');
       }
     }
   }
@@ -437,7 +458,7 @@ function extractSegmentCandidates(
       const srcSpeaker = extractSpeakerSpan(srcLines[i]!, { stripListMarker: true, isLatinSide: srcIsLatin });
       const tgtSpeaker = extractSpeakerSpan(tgtLines[i]!, { stripListMarker: true, isLatinSide: tgtIsLatin });
       if (srcSpeaker && tgtSpeaker && scalarCount(srcSpeaker.text) <= maxSide && scalarCount(tgtSpeaker.text) <= maxSide) {
-        record(srcSpeaker.text, tgtSpeaker.text);
+        record(srcSpeaker.text, tgtSpeaker.text, 'speaker');
       }
     }
   }
@@ -452,17 +473,18 @@ function extractSegmentCandidates(
     const remainingSrc: QuoteSpan[] = [];
     const consumedTargets = new Set<string>();
     for (const s of srcUnique) {
-      const knownTgt = localKnown.get(s.text.toLowerCase());
+      const knownTgt = lookupKnown(s.text.toLowerCase());
       if (knownTgt) {
         const hit = tgtUnique.find(t => t.text.toLowerCase() === knownTgt.toLowerCase());
         if (hit) {
+          if (includeKnownHits && hasQuoteEvidence(s, hit)) record(s.text, hit.text, 'quoted');
           consumedTargets.add(hit.text.toLowerCase());
           continue;
         }
       }
       const verbatim = tgtUnique.find(t => t.text.toLowerCase() === s.text.toLowerCase() && !consumedTargets.has(t.text.toLowerCase()));
       if (verbatim) {
-        if (hasQuoteEvidence(s, verbatim)) record(s.text, verbatim.text);
+        if (hasQuoteEvidence(s, verbatim)) record(s.text, verbatim.text, 'quoted');
         consumedTargets.add(verbatim.text.toLowerCase());
         continue;
       }
@@ -470,7 +492,7 @@ function extractSegmentCandidates(
     }
     const remainingTgt = tgtUnique.filter(t => !consumedTargets.has(t.text.toLowerCase()));
     if (remainingSrc.length === 1 && remainingTgt.length === 1 && hasQuoteEvidence(remainingSrc[0]!, remainingTgt[0]!)) {
-      record(remainingSrc[0]!.text, remainingTgt[0]!.text);
+      record(remainingSrc[0]!.text, remainingTgt[0]!.text, 'quoted');
     }
   };
 
@@ -493,12 +515,12 @@ function extractSegmentCandidates(
       if (direction === 'en') {
         const cap = normalizeCapMultiWord(tgtHeading);
         if (cap && cap === tgtHeading && isConciseNonSentencePhrase(srcHeading, 16) && HAS_HAN_RE.test(srcHeading)) {
-          record(srcHeading, tgtHeading);
+          record(srcHeading, tgtHeading, 'heading');
         }
       } else {
         const cap = normalizeCapMultiWord(srcHeading);
         if (cap && cap === srcHeading && isConciseNonSentencePhrase(tgtHeading, 16) && HAS_HAN_RE.test(tgtHeading)) {
-          record(srcHeading, tgtHeading);
+          record(srcHeading, tgtHeading, 'heading');
         }
       }
     }
@@ -559,9 +581,9 @@ function extractSegmentCandidates(
       if (srcWhole && tgtWhole) {
         const [srcLeft, srcRight] = srcWhole;
         const [tgtLeft, tgtRight] = tgtWhole;
-        if (srcLeft === tgtLeft && srcRight !== tgtRight) record(srcRight, tgtRight);
-        else if (srcRight === tgtRight && srcLeft !== tgtLeft) record(srcLeft, tgtLeft);
-        else if (srcLeft === tgtRight && srcRight === tgtLeft) record(srcLeft, tgtLeft);
+        if (srcLeft === tgtLeft && srcRight !== tgtRight) record(srcRight, tgtRight, 'bracket');
+        else if (srcRight === tgtRight && srcLeft !== tgtLeft) record(srcLeft, tgtLeft, 'bracket');
+        else if (srcLeft === tgtRight && srcRight === tgtLeft) record(srcLeft, tgtLeft, 'bracket');
         continue;
       }
       const srcAnnotations = annotatedBrackets(srcLineText);
@@ -572,18 +594,18 @@ function extractSegmentCandidates(
       for (const [srcLatin, srcCjk] of srcAnnotations) {
         if (!matchedLatin.has(srcLatin)) continue;
         for (const [tgtLatin, tgtCjk] of tgtAnnotations) {
-          if (tgtLatin === srcLatin && tgtCjk !== srcCjk) record(srcCjk, tgtCjk);
+          if (tgtLatin === srcLatin && tgtCjk !== srcCjk) record(srcCjk, tgtCjk, 'bracket');
         }
       }
       if (srcAnnotations.length > 0 && tgtAnnotations.length === 0) {
         for (const [latin, cjk] of srcAnnotations) {
-          if (surfaceMatchInText(tgtLineText, cjk)) record(latin, cjk);
-          else if (surfaceMatchInText(tgtLineText, latin)) record(cjk, latin);
+          if (surfaceMatchInText(tgtLineText, cjk)) record(latin, cjk, 'bracket');
+          else if (surfaceMatchInText(tgtLineText, latin)) record(cjk, latin, 'bracket');
         }
       } else if (tgtAnnotations.length > 0 && srcAnnotations.length === 0) {
         for (const [latin, cjk] of tgtAnnotations) {
-          if (surfaceMatchInText(srcLineText, cjk)) record(cjk, latin);
-          else if (surfaceMatchInText(srcLineText, latin)) record(latin, cjk);
+          if (surfaceMatchInText(srcLineText, cjk)) record(cjk, latin, 'bracket');
+          else if (surfaceMatchInText(srcLineText, latin)) record(latin, cjk, 'bracket');
         }
       }
     }
@@ -601,7 +623,7 @@ function extractSegmentCandidates(
     if (annotatedLatins.has(noun)) continue;
     const tgtHit = surfaceMatchInText(targetWithoutParens, noun);
     if (tgtHit && scalarCount(tgtHit) <= maxSide) {
-      record(noun, tgtHit);
+      record(noun, tgtHit, 'proper_noun');
     }
   }
 
@@ -686,7 +708,7 @@ export function createEstablishedRenderingAccumulator(
           entry.lastSeenSeq = seq;
         }
       }
-      for (const item of extractSegmentCandidates(segment, options.direction, seenSources)) {
+      for (const item of extractSegmentRenderingCandidates(segment, options.direction, seenSources)) {
         pushPair(item.source, item.target, false, seq);
       }
     },

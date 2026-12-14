@@ -4,6 +4,12 @@
 // track in semantic-workbench.tsx. Nothing here is saved: the structure results live in the controller's session state, and the
 // layer 3 switch is component state only (no browser storage).
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  ConsistencyIssue,
+  ConsistencyPropagationResult,
+  ConsistencyScanResult,
+  OfficialTermIndex,
+} from '../../lib/consistency-lqa';
 import { createRawTextMapper, isBmpText, type RawTextMapper } from '../../lib/editor-coords';
 import {
   canApplyRepairPreview,
@@ -424,5 +430,185 @@ export function StyleLayer({ lang, on, setOn }: { lang: UiLanguage; on: boolean;
     </div>
     <label className="inline-check"><input type="checkbox" checked={on} onChange={e => setOn(e.target.checked)} />{l.l3Toggle}</label>
     <p className="track-note">{on ? l.l3On : l.l3Off}</p>
+  </section>;
+}
+
+const CONSISTENCY_SHOWN = 40;
+const CONSISTENCY_JUMPS_SHOWN = 6;
+
+/**
+ * Pure client-side 0-LLM cross-segment consistency LQA panel with single-step undoable
+ * one-click propagation. Stays completely silent (`null`) when there are no conflicts.
+ */
+export function ConsistencyLqaLayer({
+  doc,
+  snapshot,
+  lang,
+  locate,
+  scan,
+  officialTerms,
+  active = true,
+}: {
+  doc: WorkbenchController;
+  snapshot: WorkbenchSnapshot;
+  lang: UiLanguage;
+  locate: (side: 'source' | 'target', span: Span) => void;
+  scan: ConsistencyScanResult;
+  officialTerms: OfficialTermIndex;
+  active?: boolean;
+}) {
+  const [feedback, setFeedback] = useState<{
+    documentEpoch: number;
+    targetRevision: number;
+    applied: number;
+    text: string;
+  } | null>(null);
+
+  const activeFeedback = feedback !== null
+    && feedback.documentEpoch === snapshot.documentEpoch
+    && feedback.targetRevision === snapshot.targetRevision
+    ? feedback
+    : null;
+
+  if (!active || (scan.issues.length === 0 && !activeFeedback)) return null;
+
+  const c = msg(lang).consistency;
+  const shown = scan.issues.slice(0, CONSISTENCY_SHOWN);
+
+  const formatSegmentList = (indices: readonly number[]) =>
+    indices.map(index => String(index + 1)).join(c.segmentJoiner);
+
+  const recordOutcome = (source: string, target: string, outcome: ConsistencyPropagationResult) => {
+    const live = doc.getSnapshot();
+    const text = outcome.applied === 0
+      ? fill(c.feedbackNoneApplied, { source, skipped: outcome.skipped })
+      : outcome.skipped > 0
+        ? fill(c.feedbackAppliedWithSkipped, { source, target, applied: outcome.applied, skipped: outcome.skipped })
+        : fill(c.feedbackApplied, { source, target, applied: outcome.applied });
+    setFeedback({
+      documentEpoch: live.documentEpoch,
+      targetRevision: live.targetRevision,
+      applied: outcome.applied,
+      text,
+    });
+  };
+
+  const jumpToSegment = (sourceSpan: Span | null, targetSpan: Span | null) => {
+    if (targetSpan) locate('target', targetSpan);
+    else if (sourceSpan) locate('source', sourceSpan);
+  };
+
+  const renderIssue = (issue: ConsistencyIssue) => {
+    if (issue.kind === 'source_rendering_inconsistency') {
+      const variantsText = issue.variants
+        .map(v => fill(c.variantSummary, {
+          target: v.display,
+          segments: formatSegmentList(v.segmentIndices),
+          count: v.count,
+        }))
+        .join(c.variantJoiner);
+
+      return <article className="structure-segment consistency-item" key={issue.id} data-consistency-kind="inconsistency">
+        <p className="result-summary">
+          <span className="rule-badge">{c.sourceInconsistencyBadge}</span>{' '}
+          {fill(c.inconsistencySummary, { source: issue.source, n: issue.variants.length, variants: variantsText })}
+        </p>
+        <div className="consistency-variants">
+          {issue.variants.map(variant => {
+            const visibleOccs = variant.occurrences.slice(0, CONSISTENCY_JUMPS_SHOWN);
+            const extraOccs = variant.occurrences.length - visibleOccs.length;
+            return <div className="consistency-variant-row" key={variant.key}>
+              <div className="consistency-jumps">
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => {
+                    const out = doc.propagateConsistencyFix(
+                      { kind: 'source_rendering_inconsistency', source: issue.source, chosenTarget: variant.display },
+                      { officialTerms },
+                    );
+                    recordOutcome(issue.source, variant.display, out);
+                  }}
+                >
+                  {fill(c.unifyTo, { target: variant.display })}
+                </button>
+                {visibleOccs.map(occ => (
+                  <button
+                    type="button"
+                    className="text-button"
+                    key={occ.segmentIndex}
+                    onClick={() => jumpToSegment(occ.sourceSpan, occ.targetSpan)}
+                  >
+                    {fill(c.jumpSegment, { n: occ.segmentIndex + 1 })}
+                  </button>
+                ))}
+                {extraOccs > 0 && <span className="track-note">{fill(c.jumpMore, { n: extraOccs })}</span>}
+              </div>
+            </div>;
+          })}
+        </div>
+      </article>;
+    }
+
+    const visibleSegs = issue.segments.slice(0, CONSISTENCY_JUMPS_SHOWN);
+    const extraSegs = issue.segments.length - visibleSegs.length;
+    return <article className="structure-segment consistency-item" key={issue.id} data-consistency-kind="termbase_drift">
+      <p className="result-summary">
+        <span className="rule-badge">{c.termbaseDriftBadge}</span>{' '}
+        {fill(c.termbaseDriftSummary, {
+          source: issue.source,
+          target: issue.expectedTarget,
+          segments: formatSegmentList(issue.segmentIndices),
+        })}
+      </p>
+      <div className="consistency-jumps">
+        <button
+          type="button"
+          className="secondary-button"
+          onClick={() => {
+            const out = doc.propagateConsistencyFix(
+              {
+                kind: 'termbase_drift',
+                entryId: issue.entryId,
+                source: issue.source,
+                expectedTarget: issue.expectedTarget,
+                entryKind: issue.entryKind,
+              },
+              { officialTerms },
+            );
+            recordOutcome(issue.source, issue.expectedTarget, out);
+          }}
+        >
+          {fill(c.applyTermbase, { target: issue.expectedTarget })}
+        </button>
+        {visibleSegs.map(seg => (
+          <button
+            type="button"
+            className="text-button"
+            key={seg.segmentIndex}
+            onClick={() => jumpToSegment(seg.sourceSpan, seg.targetSpan)}
+          >
+            {fill(c.jumpSegment, { n: seg.segmentIndex + 1 })}
+          </button>
+        ))}
+        {extraSegs > 0 && <span className="track-note">{fill(c.jumpMore, { n: extraSegs })}</span>}
+      </div>
+    </article>;
+  };
+
+  return <section className="layer-panel layer-consistency" aria-labelledby={scan.issues.length > 0 ? 'consistency-lqa-title' : undefined} data-layer="consistency">
+    {scan.issues.length > 0 && <div className="track-head">
+      <h3 id="consistency-lqa-title">{fill(c.title, { n: scan.issues.length })}</h3>
+      <p className="track-note">{c.note}</p>
+    </div>}
+    {activeFeedback && (
+      <p className={activeFeedback.applied > 0 ? 'review-current' : 'track-note'} role="status" aria-live="polite">
+        {activeFeedback.text}
+      </p>
+    )}
+    {shown.map(renderIssue)}
+    {scan.issues.length > shown.length && (
+      <p className="track-note">{fill(c.moreIssues, { shown: shown.length, total: scan.issues.length })}</p>
+    )}
   </section>;
 }

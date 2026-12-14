@@ -1,6 +1,7 @@
 'use client';
 
 import type { Dispatch, ReactNode, SetStateAction } from 'react';
+import type { ConsistencyScanResult, OfficialTermIndex } from '../../../lib/consistency-lqa';
 import { fill, msg } from '../../../lib/messages';
 import type { PoolView } from '../../../lib/runtime-store';
 import { semanticMsg } from '../../../lib/semantic-messages';
@@ -16,7 +17,7 @@ import { KnowledgeLookup, type KnowledgeLookupPersisted, type KnowledgeLookupReq
 import { MyMemory, type ApplySuggestionOutcome, type TmDictionaryStatusView, type TmPersistenceAdapter } from '../my-memory';
 import { MyTerms, type MyTermsPersisted, type TermbaseDraftSeed, type TermbaseExternalFeedback } from '../my-terms';
 import { QuickTermLookup, type QuickTermLookupPersisted, type QuickTermLookupRequestManager } from '../quick-term-lookup';
-import { StructureLayer, StyleLayer, TargetedReviewLayer } from '../review-layers';
+import { ConsistencyLqaLayer, StructureLayer, StyleLayer, TargetedReviewLayer } from '../review-layers';
 import { SemanticWorkbench } from '../semantic-workbench';
 
 export type SharedToolsProps = {
@@ -39,6 +40,7 @@ export type SharedToolsProps = {
   termbaseFeedback: TermbaseExternalFeedback | null;
   myTermsPersisted: MyTermsPersisted;
   onMyTermsPersistedChange: Dispatch<SetStateAction<MyTermsPersisted>>;
+  knownOfficialTerms: OfficialTermIndex;
   activeTmSegment: TmActiveSegment;
   tmAlignmentStatus: TmSegmentAlignmentStatus;
   currentTermsDbRevision: string | null;
@@ -107,6 +109,7 @@ function TermsPanel({ tools }: { tools: SharedToolsProps }) {
     externalFeedback={tools.termbaseFeedback}
     persisted={tools.myTermsPersisted}
     onPersistedChange={tools.onMyTermsPersistedChange}
+    knownOfficialTerms={tools.knownOfficialTerms}
   />;
 }
 
@@ -166,6 +169,7 @@ type InspectorProps = {
   structureOn: boolean;
   semanticOn: boolean;
   layer1Summary: ReturnType<typeof structureSummary>;
+  consistencyScan: ConsistencyScanResult;
   layer2: { listed: number; pending: number; high: number; medium: number; low: number; covered: number };
   termTotal: number;
   ambiguousTotal: number;
@@ -191,6 +195,7 @@ export function WorkspaceInspector({
   structureOn,
   semanticOn,
   layer1Summary,
+  consistencyScan,
   layer2,
   termTotal,
   ambiguousTotal,
@@ -263,9 +268,11 @@ export function WorkspaceInspector({
           return <div className="choice-record" key={i}><p>{choice.candidate ? fill(m.review.choicePair, { span: choice.source_span.text, zh: choice.candidate.zh, en: choice.candidate.en }) : fill(m.review.choiceNotTerm, { span: choice.source_span.text })} — {reconciled[i].status === 'applicable' ? m.review.choiceApplicable : m.review.choicePending}</p><p>{reasonText(reconciled[i])}</p><div className="finding-actions">{canConfirm && <button type="button" className="text-button" disabled={phase === 'loading'} onClick={() => doc.confirmChoice(i)}>{m.review.choiceConfirm}</button>}<button type="button" className="text-button" onClick={() => doc.removeChoice(i)}>{m.review.choiceRemove}</button></div></div>;
         })}
       </div>}
-      {(semanticOn || structureOn) && <div className="issue-overview layer-overview" role="group" aria-label={sm.overviewAria}>
+      {(semanticOn || structureOn || consistencyScan.issues.length > 0) && <div className="issue-overview layer-overview" role="group" aria-label={sm.overviewAria}>
         {structureOn && <button type="button" className="secondary-button" data-layer="1" onClick={() => scrollTo('#layer1-title')}>
           {layer1Summary.checked ? fill(sm.layers.ovL1, { n: layer1Summary.findings + layer1Summary.omitted }) : sm.layers.ovL1None}</button>}
+        {consistencyScan.issues.length > 0 && <button type="button" className="secondary-button" data-layer="consistency" onClick={() => scrollTo('#consistency-lqa-title')}>
+          {fill(m.consistency.overviewButton, { n: consistencyScan.issues.length })}</button>}
         <button type="button" className="secondary-button" onClick={() => scrollTo('#term-track-title')}>{fill(sm.overviewTerms, { n: termTotal })}</button>
         {ambiguousTotal > 0 && <button type="button" className="secondary-button" data-ambiguous={ambiguousTotal} onClick={() => scrollTo('details.ambiguous-mentions')}>{fill(sm.layers.ovAmbiguous, { n: ambiguousTotal })}</button>}
         {semanticOn && <button type="button" className="secondary-button" data-layer="2" onClick={() => scrollTo('#semantic-title')}>{layer2.listed + layer2.covered || semantic.results.length ? fill(sm.overviewSemantic, { n: layer2.listed, pending: layer2.pending }) : sm.overviewSemanticNone}</button>}
@@ -275,6 +282,15 @@ export function WorkspaceInspector({
         <button type="button" className="secondary-button" data-layer="3" data-on={styleOn ? 'true' : 'false'} onClick={() => scrollTo('#layer3-title')}>{styleOn ? sm.layers.ovL3On : sm.layers.ovL3Off}</button>
       </div>}
       <StructureLayer doc={doc} snapshot={snapshot} lang={lang} locate={onJumpTo} active={reviewActive} />
+      <ConsistencyLqaLayer
+        doc={doc}
+        snapshot={snapshot}
+        lang={lang}
+        locate={onJumpTo}
+        scan={consistencyScan}
+        officialTerms={tools.knownOfficialTerms}
+        active={reviewActive}
+      />
       <TargetedReviewLayer doc={doc} snapshot={snapshot} lang={lang} pool={pool} locate={onJumpTo} active={reviewActive} />
       <SemanticWorkbench
         doc={doc}

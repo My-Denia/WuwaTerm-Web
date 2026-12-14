@@ -2,6 +2,11 @@
 
 import { FormEvent, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import {
+  collectSessionOfficialTerms,
+  scanConsistencyLqa,
+  type ConsistencyScanResult,
+} from '../../lib/consistency-lqa';
+import {
   FILTERS, filterFindings, findingVerdictCounts, reconcileActiveId,
 } from '../../lib/review-navigation.js';
 import { summarizeReviewParts } from '../../lib/review-report.js';
@@ -42,6 +47,7 @@ import { formatWorkspaceStatus } from './workspace/workspace-status';
 import { WorkspaceTermTrack } from './workspace/workspace-term-track';
 
 const EMPTY_LAYER1: ReturnType<typeof structureViews> = [];
+const EMPTY_CONSISTENCY: ConsistencyScanResult = { issues: [], inconsistencies: [], termbaseDrifts: [], scannedSegments: 0 };
 const EMPTY_LAYER2 = { listed: 0, pending: 0, high: 0, medium: 0, low: 0, covered: 0 };
 const EMPTY_FINDINGS: Finding[] = [];
 const EMPTY_RECONCILED: ReturnType<typeof reconcileChoices> = [];
@@ -208,6 +214,22 @@ export function DocumentWorkspace() {
   const semanticRunActive = isRunActive(run, pairTranslating);
   const checkInFlight = phase === 'loading' || translating || semanticRunActive;
 
+  const lookupMatches = lookupPersisted.terms.kind === 'success'
+    ? lookupPersisted.terms.data.matches
+    : lookupPersisted.terms.kind === 'loading'
+      ? (lookupPersisted.terms.previous?.matches ?? null)
+      : null;
+  const knownOfficialTerms = useMemo(
+    () => collectSessionOfficialTerms({
+      reports,
+      longRecords: semantic.long.records,
+      documentPromptReference: snapshot.documentPromptReference,
+      segmentPromptReferences: snapshot.segmentPromptReferences,
+      lookupMatches,
+    }),
+    [reports, semantic.long.records, snapshot.documentPromptReference, snapshot.segmentPromptReferences, lookupMatches],
+  );
+
   const deferredInput = useMemo(() => ({
     draft,
     structure: snapshot.structure,
@@ -219,13 +241,24 @@ export function DocumentWorkspace() {
     latest,
     longDocument,
     activeSemanticId,
-  }), [draft, snapshot.structure, semantic, basis, reviewFeatures, current, judged, latest, longDocument, activeSemanticId]);
+    segmentPromptReferences: snapshot.segmentPromptReferences,
+  }), [draft, snapshot.structure, semantic, basis, reviewFeatures, current, judged, latest, longDocument, activeSemanticId, snapshot.segmentPromptReferences]);
   const deferred = useDeferredValue(deferredInput);
   const layer1 = useMemo(
     () => (quick ? EMPTY_LAYER1 : structureViews(deferred.draft, deferred.structure)),
     [quick, deferred.draft, deferred.structure],
   );
   const layer1Summary = useMemo(() => structureSummary(layer1), [layer1]);
+  const consistencyScan = useMemo(
+    () => (quick
+      ? EMPTY_CONSISTENCY
+      : scanConsistencyLqa(deferred.draft, {
+          termbaseEntries: termbase.termbaseEntries,
+          officialTerms: knownOfficialTerms,
+          segmentPromptReferences: deferred.segmentPromptReferences,
+        })),
+    [quick, deferred.draft, deferred.segmentPromptReferences, termbase.termbaseEntries, knownOfficialTerms],
+  );
   const layer2 = useMemo(() => {
     if (quick || deferred.semantic.placed.length === 0) return EMPTY_LAYER2;
     const views = (semanticSegmentViews(
@@ -366,7 +399,7 @@ export function DocumentWorkspace() {
     [quick, deferred, layer1, source, target, sm.layers.rules, sm.categories],
   );
 
-  const reviewBadgeCount = (layer1Summary.findings + layer1Summary.omitted) + (longDocument ? termTotal : findingCounts.actionable) + layer2.pending;
+  const reviewBadgeCount = (layer1Summary.findings + layer1Summary.omitted) + consistencyScan.issues.length + (longDocument ? termTotal : findingCounts.actionable) + layer2.pending;
   const selectInspectorTab = (tab: 'review' | 'terms' | 'memory') => {
     setInspectorTab(tab);
     if (tab === 'terms') termbase.setTermbaseOpen(true);
@@ -383,6 +416,7 @@ export function DocumentWorkspace() {
     termbaseOpen: termbase.termbaseOpen, onTermbaseOpenChange: termbase.setTermbaseOpen,
     termbaseDraftSeed: termbase.termbaseDraftSeed, termbaseFeedback: termbase.termbaseFeedback,
     myTermsPersisted, onMyTermsPersistedChange: setMyTermsPersisted,
+    knownOfficialTerms,
     activeTmSegment: tm.activeTmSegment, tmAlignmentStatus: tm.tmAlignmentStatus,
     currentTermsDbRevision: tm.tmDisplayBasis.currentTermsDbRevision, currentGameVersion: tm.tmDisplayBasis.currentGameVersion,
     getDisplayTmBasis: tm.getDisplayTmBasis, getConfirmTmBasis: tm.getConfirmTmBasis,
@@ -477,7 +511,7 @@ export function DocumentWorkspace() {
           lang={lang} doc={doc} snapshot={snapshot} pool={pool} inspectorTab={inspectorTab}
           onSelectTab={selectInspectorTab} reviewBadgeCount={reviewBadgeCount} reconciled={reconciled}
           readyCount={ready.length} structureOn={structureOn} semanticOn={semanticOn}
-          layer1Summary={layer1Summary} layer2={layer2} termTotal={termTotal} ambiguousTotal={ambiguousTotal}
+          layer1Summary={layer1Summary} consistencyScan={consistencyScan} layer2={layer2} termTotal={termTotal} ambiguousTotal={ambiguousTotal}
           styleOn={styleOn} onStyleChange={setStyleOn} onJumpTo={jumpTo} termTrack={termTrack}
           onPromoteToTermbase={termbase.promoteToTermbase} onActiveSemanticChange={setActiveSemanticId} tools={sharedTools}
         />}
