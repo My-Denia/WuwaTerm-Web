@@ -681,7 +681,6 @@ export function createEstablishedRenderingAccumulator(
       if (!sourceText.trim() || !targetText.trim()) return;
       seq += 1;
       for (const entry of entries) {
-        if (entry.lastSeenSeq === seq) continue;
         entry.surfaceRe ??= buildSurfaceRegExp(entry.source, false);
         if (entry.surfaceRe.test(sourceText)) {
           entry.lastSeenSeq = seq;
