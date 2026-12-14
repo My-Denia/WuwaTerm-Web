@@ -29,6 +29,9 @@ LanguageDirectionV6 = Literal["en-zh", "zh-en"]
 PARAGRAPH_PROTECTION_ORIGIN_VALUES: tuple[str, ...] = ("manual", "confirmed",)
 ParagraphProtectionOrigin = Literal["manual", "confirmed"]
 
+ENTITY_PROFILE_PRONOUN_VALUES: tuple[str, ...] = ("", "he", "she", "it", "they",)
+EntityProfilePronoun = Literal["", "he", "she", "it", "they"]
+
 SEGMENTATION_VERSION_V5_VALUES: tuple[str, ...] = ("segmentation-v1", "segmentation-v1-gaps",)
 SegmentationVersionV5 = Literal["segmentation-v1", "segmentation-v1-gaps"]
 
@@ -62,8 +65,8 @@ SemanticResponseStatus = Literal["complete", "not_reviewed"]
 SEMANTIC_DECISION_KIND_VALUES: tuple[str, ...] = ("accepted", "adjusted", "ignored",)
 SemanticDecisionKind = Literal["accepted", "adjusted", "ignored"]
 
-WORKFILE_FORMAT_VALUES: tuple[str, ...] = ("wuwaterm-manuscript-v1", "wuwaterm-manuscript-v2", "wuwaterm-manuscript-v3", "wuwaterm-manuscript-v4", "wuwaterm-manuscript-v5", "wuwaterm-manuscript-v6",)
-WorkfileFormat = Literal["wuwaterm-manuscript-v1", "wuwaterm-manuscript-v2", "wuwaterm-manuscript-v3", "wuwaterm-manuscript-v4", "wuwaterm-manuscript-v5", "wuwaterm-manuscript-v6"]
+WORKFILE_FORMAT_VALUES: tuple[str, ...] = ("wuwaterm-manuscript-v1", "wuwaterm-manuscript-v2", "wuwaterm-manuscript-v3", "wuwaterm-manuscript-v4", "wuwaterm-manuscript-v5", "wuwaterm-manuscript-v6", "wuwaterm-manuscript-v7",)
+WorkfileFormat = Literal["wuwaterm-manuscript-v1", "wuwaterm-manuscript-v2", "wuwaterm-manuscript-v3", "wuwaterm-manuscript-v4", "wuwaterm-manuscript-v5", "wuwaterm-manuscript-v6", "wuwaterm-manuscript-v7"]
 
 class ContractSpan(TypedDict):
     start: int
@@ -460,6 +463,12 @@ class ContractParagraphProtectionEntryV6(TypedDict):
     source_hash: None | str
     direction: None | LanguageDirectionV6
 
+class ContractEntityProfileV7(TypedDict):
+    name: str
+    rendering: str
+    pronoun: EntityProfilePronoun
+    address: str
+
 class ContractManuscriptV1(TypedDict):
     format: Literal['wuwaterm-manuscript-v1']
     source: str
@@ -545,6 +554,25 @@ class ContractManuscriptV6(TypedDict):
     format_envelope: None | ContractFormatEnvelopeV6
     paragraph_protection: list[ContractParagraphProtectionEntryV6]
 
+class ContractManuscriptV7(TypedDict):
+    format: Literal['wuwaterm-manuscript-v7']
+    source: str
+    target: str
+    direction: Direction
+    alignments: None | list[ContractAlignment]
+    choices: list[ContractDocumentChoice]
+    history: list[ContractHistorySnapshotV5]
+    semantic_decisions: list[ContractSemanticDecision]
+    semantic_texts: list[ContractSemanticText]
+    semantic_history: list[ContractSemanticHistorySnapshot]
+    segments: list[ContractSegmentRecordV5]
+    segment_choice_history: list[ContractSegmentHistoryEntry]
+    progress: ContractProgress
+    review_features: list[ReviewFeature]
+    format_envelope: None | ContractFormatEnvelopeV6
+    paragraph_protection: list[ContractParagraphProtectionEntryV6]
+    entity_profiles: list[ContractEntityProfileV7]
+
 ContractManuscript = (
     ContractManuscriptV1
     | ContractManuscriptV2
@@ -552,4 +580,5 @@ ContractManuscript = (
     | ContractManuscriptV4
     | ContractManuscriptV5
     | ContractManuscriptV6
+    | ContractManuscriptV7
 )
