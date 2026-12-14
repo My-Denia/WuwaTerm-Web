@@ -892,12 +892,21 @@ export async function translateInReviewDocument(host: WorkbenchHost, options: { 
     const { contextOn, retrievalOn, userMemoryContextOn, longDocLedgerOn, promptRefsOn } = translationRequestFlags(known, beforePost.includePromptReferences);
     const effectiveDirection = auto ? inferDirection(source) : direction;
     const userMemory = userMemoryContextOn
-      ? buildUserMemoryContext(host, {
+      ? await buildUserMemoryContext(host, {
           coreText: source,
           direction: effectiveDirection,
           longDocLedger: longDocLedgerOn,
         })
       : {};
+    if (host.rt.disposed || abort.signal.aborted || host.rt.docGeneration !== mine) return;
+    const prePostState = host.getState();
+    if (!prePostState.sendUserMemoryReferences) {
+      delete userMemory.user_glossary_references;
+      delete userMemory.memory_references;
+    }
+    if (!prePostState.usePrecedents) {
+      delete userMemory.document_anchor;
+    }
     const context = contextOn
       ? {
           context: {

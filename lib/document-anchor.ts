@@ -1,31 +1,28 @@
 // Bounded read-only document anchor extraction for `user-memory-context-v1` (Core ADR 0021)
 // and `long-doc-ledger-v1` (Core ADR 0026).
-// Pure and deterministic: mirrors Core's `SectionPathTracker`, `extract_document_anchor`,
-// and `bounded_anchor_parts`, plus established renderings and character profiles.
+// Per-segment rendering extraction delegates to the shared Core Rust WASM kernel
+// (`document-anchor-extract-v1` via `wasmAnchorExtract`); this module owns Web-side
+// `SectionPathTracker`, pair-level authority attribution, bounded pool accumulation,
+// relevance/budget projection, and session `entity_profiles`.
 import {
   DOCUMENT_ANCHOR_ENTITY_PROFILE_PRONOUNS,
   DOCUMENT_ANCHOR_RENDERING_AUTHORITIES,
   LONG_DOC_LEDGER_LIMITS,
   USER_MEMORY_CONTEXT_LIMITS,
 } from './knowledge-query.js';
+import { wasmAnchorExtract } from './structure-worker-client.ts';
 import {
   ENGLISH_FUNCTION_WORDS,
-  HAS_HAN_RE,
   HEADING_RE,
   LIST_MARKER_RE,
   LONE_SURROGATE,
-  PURE_NUMBER_OR_PUNCT_RE,
-  SENTENCE_PUNCT_RE,
   buildSurfaceRegExp,
   cleanControlText,
   clipScalars,
-  extractHeadingSpan,
-  extractQuotedSpans,
-  extractSpeakerSpan,
   scalarCount,
-  splitNonEmptyLines,
   surfaceMatchInText,
 } from './text-surface-helpers.ts';
+import type { AnchorSegment, RenderingPair } from './wasm/index.mjs';
 
 export type DocumentAnchorRenderingAuthority = 'human' | 'auto';
 
@@ -65,20 +62,6 @@ export type EntityProfileValidationErrorCode =
 export type EntityProfileValidationResult =
   | { ok: true; profile: EntityProfile; totalScalars: number }
   | { ok: false; code: EntityProfileValidationErrorCode; max?: number };
-
-export type ExtractedRenderingOrigin =
-  | 'prompt_ref'
-  | 'speaker'
-  | 'quoted'
-  | 'heading'
-  | 'bracket'
-  | 'proper_noun';
-
-export type ExtractedRenderingCandidate = {
-  source: string;
-  target: string;
-  origin: ExtractedRenderingOrigin;
-};
 
 export type DocumentAnchorPayload = {
   topic: string;
@@ -137,6 +120,8 @@ export type ExtractEstablishedRenderingsOptions = {
   maxTotalScalars?: number;
   /** Optional document-level pool cap (defaults to `ESTABLISHED_RENDERINGS_POOL_LIMIT`, 256). */
   poolLimit?: number;
+  /** Optional AbortSignal forwarded to the shared WASM text kernel. */
+  signal?: AbortSignal;
 };
 
 export type EstablishedRenderingAccumulatorOptions = {
@@ -154,7 +139,8 @@ export type EstablishedRenderingProjectionOptions = {
 };
 
 export type EstablishedRenderingAccumulator = {
-  addSegment(segment: EstablishedRenderingSegment): void;
+  addSegment(segment: EstablishedRenderingSegment, signal?: AbortSignal): Promise<void>;
+  addSegments(segments: readonly EstablishedRenderingSegment[], signal?: AbortSignal): Promise<void>;
   project(options?: EstablishedRenderingProjectionOptions): DocumentAnchorRenderingPayload[];
   poolSize(): number;
 };
@@ -162,27 +148,13 @@ export type EstablishedRenderingAccumulator = {
 const ANCHOR_SEGMENT_WINDOW = 8;
 const QUOTED_SPAN_RE = /[《「『“]([^《》「」『』“”\n]{1,40})[》」』”]/gu;
 const LATIN_NAME_RE = /[A-Z][A-Za-z0-9'’-]{1,}/gu;
-const CAP_MULTIWORD_RE = /\b[A-Z][A-Za-z0-9'’.-]*(?:\s+(?:(?:of|the|and|in|on|at|to|for|de|la|du)\s+){0,2}[A-Z][A-Za-z0-9'’.-]*){1,4}\b/gu;
-// Bracketed bilingual names, positively bounded forms only (mirrors Core
-// `document_anchor.py`): a whole-line standalone `name（译名）` line, and a Latin
-// proper name annotated with a pure-CJK name in parentheses. Mid-sentence CJK
-// left sides have no reliable word boundary and are never harvested.
-// Positional capture groups only: the ES2017 target rejects named groups.
-const WHOLE_LINE_BRACKET_PARTS_RE = /^([^（(，。；：、,.!?！？「『“”"']{1,30}?)[ \t]*[（(]([^（）()，。；：、,.!?！？「『“”"']{1,30})[）)]$/u;
-// The only lowercase words a strict Title Case name may contain, as middle
-// words. One set feeds both the annotated-bracket regex below and
-// `isStrictLatinName` so the two can never drift apart.
-const STRICT_TITLE_CONNECTORS: ReadonlySet<string> = new Set(['of', 'the', 'in', 'on', 'to', 'for', 'and']);
-const STRICT_TITLE_CONNECTOR_RE_SOURCE = [...STRICT_TITLE_CONNECTORS].sort().join('|');
-// The Latin side keeps those connectors as lowercase middle words, so
-// `City of Echoes（回音城）` annotates the full name, never just its tail
-// word; `isStrictLatinName` re-validates the captured shape. The consumed
-// prefix enforces the same left boundary as Core's lookbehind.
-const ANNOTATED_LATIN_BRACKET_RE = new RegExp(
-  `(?:^|[^A-Za-z0-9])([A-Z][A-Za-z0-9'’\\-]*(?:[ \\t]+(?:[A-Z][A-Za-z0-9'’\\-]*|${STRICT_TITLE_CONNECTOR_RE_SOURCE})){0,5})[ \\t]*[（(]([\\u4e00-\\u9fff]{1,12})[）)]`,
-  'gu',
-);
-const LATIN_TOKEN_RE = /[A-Za-z][A-Za-z0-9'’\-]*/gu;
+
+// Shared Rust WASM `document-anchor-extract-v1` limits (Core `anchor.rs`).
+const WASM_ANCHOR_MAX_SEGMENTS = 512;
+const WASM_ANCHOR_MAX_OFFICIAL_PAIRS = 2000;
+const WASM_ANCHOR_MAX_SEGMENT_BYTES = 65_536;
+const WASM_ANCHOR_MAX_BATCH_BYTES = 4 * 1024 * 1024;
+const UTF8_ENCODER = new TextEncoder();
 
 const PROMPT_REF_PRIORITY: Readonly<Record<string, number>> = {
   locked_term: 0,
@@ -702,371 +674,102 @@ export function extractDocumentAnchor(
   });
 }
 
-function isProperQuotedSpan(span: string, isLatinSide: boolean): boolean {
-  const trimmed = span.trim();
-  if (!trimmed || PURE_NUMBER_OR_PUNCT_RE.test(trimmed) || SENTENCE_PUNCT_RE.test(trimmed)) return false;
-  if (trimmed.endsWith('.') || trimmed.includes(', ') || trimmed.includes('，')) return false;
-  const len = scalarCount(trimmed);
-  if (len > USER_MEMORY_CONTEXT_LIMITS.documentAnchorRenderingSide) return false;
-  if (isLatinSide) {
-    if (len < 2 || len > 50) return false;
-    const words = trimmed.split(/\s+/u).filter(Boolean);
-    if (words.length > 6) return false;
-    if (words.length === 1 && ENGLISH_FUNCTION_WORDS.has(words[0]!.toLowerCase())) return false;
-  } else if (len < 1 || len > 24) {
-    return false;
+function utf8ByteLength(text: string): number {
+  return UTF8_ENCODER.encode(text).length;
+}
+
+function hasExactSurfaceMatch(haystack: string | null, needle: string): boolean {
+  if (!haystack || !needle) return false;
+  for (const hit of haystack.matchAll(buildSurfaceRegExp(needle, true))) {
+    if (hit[0] === needle) return true;
   }
-  return true;
+  return false;
 }
 
-/**
- * Strict Title Case proper-name shape for a Latin span (mirrors Core
- * `_is_strict_latin_name`): every content word capitalized, no contractions,
- * first/last words never function words, and only small connectors
- * (of/the/in/on/to/for/and) may appear lowercase in the middle.
- */
-function isStrictLatinName(span: string, minTokens = 1): boolean {
-  if (/[\u4e00-\u9fff]/u.test(span)) return false;
-  const tokens = span.match(LATIN_TOKEN_RE) ?? [];
-  if (tokens.length < minTokens || tokens.length > 6) return false;
-  for (let i = 0; i < tokens.length; i += 1) {
-    const token = tokens[i]!;
-    if (token.includes("'") || token.includes('’')) return false;
-    const folded = token.toLowerCase();
-    if (i === 0 || i === tokens.length - 1) {
-      if (!/^[A-Z]/u.test(token) || ENGLISH_FUNCTION_WORDS.has(folded)) return false;
-    } else if (STRICT_TITLE_CONNECTORS.has(folded)) {
-      continue;
-    } else if (!/^[A-Z]/u.test(token) || ENGLISH_FUNCTION_WORDS.has(folded)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-type QuoteSpan = { text: string; kind: 'book' | 'other'; standalone: boolean };
-
-function extractQuotedProperSpans(text: string, isLatinSide: boolean): QuoteSpan[] {
-  const chars = Array.from(text);
-  return extractQuotedSpans(text)
-    .filter(span => isProperQuotedSpan(span.text, isLatinSide))
-    .map((span) => {
-      // `extractQuotedSpans` coords point at the trimmed inner text, so walk
-      // outward over padding to the real delimiters: `《 无冠者 》` is still a
-      // book title (mirrors Core's span kinds).
-      let open = span.start - 1;
-      while (open >= 0 && (chars[open] === ' ' || chars[open] === '\t')) open -= 1;
-      let close = span.end;
-      while (close < chars.length && (chars[close] === ' ' || chars[close] === '\t')) close += 1;
-      // Only 《...》 is positive title evidence on its own; 「」/『』/“”/"" are
-      // ordinary quotes (mirrors Core's book/other span kinds).
-      const kind = chars[open] === '《' && chars[close] === '》' ? 'book' as const : 'other' as const;
-      const remainder = (
-        chars.slice(0, open >= 0 ? open : span.start).join('')
-        + chars.slice(close + 1).join('')
-      ).replace(/^[\s，。；！？.!?;：:]+/u, '').replace(/[\s，。；！？.!?;：:]+$/u, '');
-      return { text: span.text, kind, standalone: remainder === '' };
-    });
-}
-
-/**
- * Pair-level quote evidence (mirrors Core): a 《》 title on either side, or an
- * English side that is a >=2-word strict Title Case name. Single-word ordinary
- * quotes (`"Run"`, `"Suoming"`) and dialogue quotes never pair. A pair of
- * ordinary quotes where either side is a standalone whole-line quote is
- * dialogue, not a name mention (Core `_span_base_clean`); a 《》 title on
- * either side keeps its whole-line harvest.
- */
-function hasQuoteEvidence(src: QuoteSpan, tgt: QuoteSpan): boolean {
-  if (src.kind === 'other' && tgt.kind === 'other' && (src.standalone || tgt.standalone)) return false;
-  return src.kind === 'book'
-    || tgt.kind === 'book'
-    || isStrictLatinName(src.text, 2)
-    || isStrictLatinName(tgt.text, 2);
-}
-
-function normalizeCapMultiWord(raw: string): string | null {
-  const words = raw.trim().split(/\s+/u).filter(Boolean);
-  while (words.length > 0 && ENGLISH_FUNCTION_WORDS.has(words[0]!.toLowerCase())) {
-    words.shift();
-  }
-  while (words.length > 0 && ENGLISH_FUNCTION_WORDS.has(words[words.length - 1]!.toLowerCase())) {
-    words.pop();
-  }
-  if (words.length < 2 || words.length > 5) return null;
-  let contentCapCount = 0;
-  for (const word of words) {
-    if (ENGLISH_FUNCTION_WORDS.has(word.toLowerCase())) continue;
-    if (!/^[A-Z]/u.test(word)) return null;
-    contentCapCount += 1;
-  }
-  if (contentCapCount < 2) return null;
-  const joined = words.join(' ');
-  const len = scalarCount(joined);
-  if (len < 4 || len > USER_MEMORY_CONTEXT_LIMITS.documentAnchorRenderingSide) return null;
-  return joined;
-}
-
-function extractCapMultiWordNouns(text: string): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const match of text.matchAll(CAP_MULTIWORD_RE)) {
-    const normalized = normalizeCapMultiWord(match[0]!);
-    if (!normalized) continue;
-    const key = normalized.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(normalized);
-  }
-  return out;
-}
-
-function isConciseNonSentencePhrase(text: string, maxScalars: number): boolean {
-  const trimmed = text.trim();
-  if (!trimmed || PURE_NUMBER_OR_PUNCT_RE.test(trimmed) || SENTENCE_PUNCT_RE.test(trimmed)) return false;
-  if (trimmed.endsWith('.') || trimmed.includes('，') || trimmed.includes(', ')) return false;
-  return scalarCount(trimmed) <= maxScalars;
-}
-
-function uniqueQuoteSpans(list: readonly QuoteSpan[]): QuoteSpan[] {
-  const seen = new Set<string>();
-  const out: QuoteSpan[] = [];
-  for (const item of list) {
-    const key = item.text.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(item);
-  }
-  return out;
-}
-
-/**
- * Pure per-segment rendering extractor shared by `document_anchor.established_renderings`
- * and client-side cross-segment consistency LQA (`lib/consistency-lqa.ts`).
- * Reuses the exact speaker-tag, book-title/quoted, heading, bracketed bilingual, and
- * strict proper-noun rules without duplicating them.
- */
-export function extractSegmentRenderingCandidates(
-  segment: EstablishedRenderingSegment,
+function buildOfficialPairs(
+  refs: readonly EstablishedRenderingPromptRef[] | null | undefined,
   direction: 'en' | 'zh',
-  knownBySource: ReadonlyMap<string, string> = new Map(),
-  options: { includeKnownHits?: boolean } = {},
-): ExtractedRenderingCandidate[] {
-  const sourceText = cleanControlText(segment.source ?? '');
-  const targetText = cleanControlText(segment.target ?? '');
-  if (!sourceText.trim() || !targetText.trim()) return [];
-
-  const includeKnownHits = options.includeKnownHits === true;
-  const out: ExtractedRenderingCandidate[] = [];
-  const localKnown = new Map<string, string>();
-  const lookupKnown = (key: string) => localKnown.get(key) ?? knownBySource.get(key);
-  const maxSide = USER_MEMORY_CONTEXT_LIMITS.documentAnchorRenderingSide;
-  const record = (source: string, target: string, origin: ExtractedRenderingOrigin) => {
-    out.push({ source, target, origin });
-    const key = source.toLowerCase();
-    if (!localKnown.has(key) && !knownBySource.has(key)) localKnown.set(key, target);
-  };
-
-  // 1. Verified `prompt_references` from Core responses (highest confidence; covers single-char names like 心 -> Hsin).
-  if (Array.isArray(segment.promptReferences) && segment.promptReferences.length > 0) {
-    const rankedRefs = segment.promptReferences
-      .map((ref, idx) => ({ ref, idx, prio: PROMPT_REF_PRIORITY[ref.kind] }))
-      .filter((item): item is { ref: EstablishedRenderingPromptRef; idx: number; prio: number } => item.prio !== undefined)
-      .sort((a, b) => a.prio - b.prio || a.idx - b.idx);
-
-    for (const { ref } of rankedRefs) {
-      const rawSrc = cleanControlText(ref.source || (direction === 'en' ? ref.zh : ref.en)).trim();
-      const rawTgt = cleanControlText(direction === 'en' ? ref.en : ref.zh).trim();
-      if (!rawSrc || !rawTgt) continue;
-      if (scalarCount(rawSrc) > maxSide || scalarCount(rawTgt) > maxSide) continue;
-      if (surfaceMatchInText(sourceText, rawSrc) && surfaceMatchInText(targetText, rawTgt)) {
-        record(rawSrc, rawTgt, 'prompt_ref');
-      }
-    }
+  maxSide: number,
+  sourceText: string,
+  targetText: string,
+): RenderingPair[] {
+  if (!Array.isArray(refs) || refs.length === 0) return [];
+  const ranked = refs
+    .map((ref, idx) => ({ ref, idx, prio: PROMPT_REF_PRIORITY[ref.kind] }))
+    .filter((item): item is { ref: EstablishedRenderingPromptRef; idx: number; prio: number } => item.prio !== undefined)
+    .sort((a, b) => a.prio - b.prio || a.idx - b.idx);
+  const out: RenderingPair[] = [];
+  const seen = new Set<string>();
+  for (const { ref } of ranked) {
+    if (out.length >= WASM_ANCHOR_MAX_OFFICIAL_PAIRS) break;
+    const rawSrc = trimUnicode(cleanControlText(ref.source || (direction === 'en' ? ref.zh : ref.en)));
+    const rawTgt = trimUnicode(cleanControlText(direction === 'en' ? ref.en : ref.zh));
+    if (!rawSrc || !rawTgt) continue;
+    if (scalarCount(rawSrc) > maxSide || scalarCount(rawTgt) > maxSide) continue;
+    if (!hasExactSurfaceMatch(sourceText, rawSrc) || !hasExactSurfaceMatch(targetText, rawTgt)) continue;
+    const key = `${rawSrc}\u0000${rawTgt}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push([rawSrc, rawTgt]);
   }
-
-  const srcIsLatin = direction === 'zh';
-  const tgtIsLatin = direction === 'en';
-  const srcLines = splitNonEmptyLines(sourceText);
-  const tgtLines = splitNonEmptyLines(targetText);
-  const sameLineCount = srcLines.length > 0 && srcLines.length === tgtLines.length;
-
-  // 2. Line-aligned speaker tags (e.g. `秧秧：...` <-> `Yangyang: ...`).
-  if (sameLineCount) {
-    for (let i = 0; i < srcLines.length; i += 1) {
-      const srcSpeaker = extractSpeakerSpan(srcLines[i]!, { stripListMarker: true, isLatinSide: srcIsLatin });
-      const tgtSpeaker = extractSpeakerSpan(tgtLines[i]!, { stripListMarker: true, isLatinSide: tgtIsLatin });
-      if (srcSpeaker && tgtSpeaker && scalarCount(srcSpeaker.text) <= maxSide && scalarCount(tgtSpeaker.text) <= maxSide) {
-        record(srcSpeaker.text, tgtSpeaker.text, 'speaker');
-      }
-    }
-  }
-
-  // 3. Quoted and book-title proper nouns (`《》`, `「」`, `『』`, `“”`, `""`).
-  // Eliminate already-known renderings first so ZH/EN modifier order inversions never cross-pair,
-  // and pair strictly within aligned lines (never falling back to cross-line pairing).
-  const pairQuotedLists = (rawSrcList: readonly QuoteSpan[], rawTgtList: readonly QuoteSpan[]) => {
-    const srcUnique = uniqueQuoteSpans(rawSrcList);
-    const tgtUnique = uniqueQuoteSpans(rawTgtList);
-    if (srcUnique.length === 0 || tgtUnique.length === 0) return;
-    const remainingSrc: QuoteSpan[] = [];
-    const consumedTargets = new Set<string>();
-    for (const s of srcUnique) {
-      const knownTgt = lookupKnown(s.text.toLowerCase());
-      if (knownTgt) {
-        const hit = tgtUnique.find(t => t.text.toLowerCase() === knownTgt.toLowerCase());
-        if (hit) {
-          if (includeKnownHits && hasQuoteEvidence(s, hit)) record(s.text, hit.text, 'quoted');
-          consumedTargets.add(hit.text.toLowerCase());
-          continue;
-        }
-      }
-      const verbatim = tgtUnique.find(t => t.text.toLowerCase() === s.text.toLowerCase() && !consumedTargets.has(t.text.toLowerCase()));
-      if (verbatim) {
-        if (hasQuoteEvidence(s, verbatim)) record(s.text, verbatim.text, 'quoted');
-        consumedTargets.add(verbatim.text.toLowerCase());
-        continue;
-      }
-      remainingSrc.push(s);
-    }
-    const remainingTgt = tgtUnique.filter(t => !consumedTargets.has(t.text.toLowerCase()));
-    if (remainingSrc.length === 1 && remainingTgt.length === 1 && hasQuoteEvidence(remainingSrc[0]!, remainingTgt[0]!)) {
-      record(remainingSrc[0]!.text, remainingTgt[0]!.text, 'quoted');
-    }
-  };
-
-  if (sameLineCount) {
-    for (let i = 0; i < srcLines.length; i += 1) {
-      pairQuotedLists(
-        extractQuotedProperSpans(srcLines[i]!.text, srcIsLatin),
-        extractQuotedProperSpans(tgtLines[i]!.text, tgtIsLatin),
-      );
-    }
-  }
-
-  // 4. Capitalized multi-word proper nouns:
-  // 4a. Heading-aligned short proper nouns (`## 乘霄山` <-> `## Mt. Firmament`).
-  if (sameLineCount) {
-    for (let i = 0; i < srcLines.length; i += 1) {
-      const srcHeading = extractHeadingSpan(srcLines[i]!)?.text ?? null;
-      const tgtHeading = extractHeadingSpan(tgtLines[i]!)?.text ?? null;
-      if (!srcHeading || !tgtHeading) continue;
-      if (direction === 'en') {
-        const cap = normalizeCapMultiWord(tgtHeading);
-        if (cap && cap === tgtHeading && isConciseNonSentencePhrase(srcHeading, 16) && HAS_HAN_RE.test(srcHeading)) {
-          record(srcHeading, tgtHeading, 'heading');
-        }
-      } else {
-        const cap = normalizeCapMultiWord(srcHeading);
-        if (cap && cap === srcHeading && isConciseNonSentencePhrase(tgtHeading, 16) && HAS_HAN_RE.test(tgtHeading)) {
-          record(srcHeading, tgtHeading, 'heading');
-        }
-      }
-    }
-  }
-
-  // 4b. Bracketed bilingual names, positively bounded forms only (mirrors Core):
-  // a whole-line standalone `name（译名）` on both aligned lines (one side retained
-  // verbatim anchors the pair), or a Latin proper name annotated with a pure-CJK
-  // name. Mid-sentence CJK brackets are never harvested, and never guess
-  // unbounded CJK prefixes before `（Latin）`.
-  const wholeLineSideOk = (token: string): boolean => {
-    if (!token) return false;
-    const latinTokens = token.match(LATIN_TOKEN_RE) ?? [];
-    if (latinTokens.length > 0) return isStrictLatinName(latinTokens.join(' '));
-    const len = scalarCount(token);
-    return len >= 1 && len <= 6;
-  };
-  const wholeLineBracket = (line: string): [string, string] | null => {
-    const candidate = line.trim().replace(LIST_MARKER_RE, '');
-    const match = WHOLE_LINE_BRACKET_PARTS_RE.exec(candidate);
-    if (!match) return null;
-    const left = match[1]!.trim();
-    const right = match[2]!.trim();
-    if (!wholeLineSideOk(left) || !wholeLineSideOk(right)) return null;
-    return left && right ? [left, right] : null;
-  };
-  const annotatedBrackets = (line: string): Array<[string, string]> => {
-    const out: Array<[string, string]> = [];
-    for (const match of line.matchAll(ANNOTATED_LATIN_BRACKET_RE)) {
-      const latin = match[1]!;
-      // A sentence-initial capitalized function word (`In the Black
-      // Shores（黑海岸）` / `The City of Echoes（回音城）`) is bridged into
-      // the capture by the lowercase connector and would make strict
-      // validation reject the whole name, skipping past the bracket
-      // entirely. Strip leading function-word tokens by offset
-      // (preserving the captured spacing) and validate the remainder;
-      // possessive tokens are never stripped. Callers consume only this
-      // stripped candidate, so the verbatim exclusion set below holds the
-      // exact proper name, never the sentence-initial whole.
-      let start = 0;
-      for (const token of latin.matchAll(LATIN_TOKEN_RE)) {
-        const text = token[0]!;
-        if (text.includes("'") || text.includes('’')) break;
-        if (!ENGLISH_FUNCTION_WORDS.has(text.toLowerCase())) break;
-        start = (token.index ?? 0) + text.length;
-      }
-      const candidate = latin.slice(start).replace(/^[ \t]+|[ \t]+$/gu, '');
-      if (isStrictLatinName(candidate)) out.push([candidate, match[2]!]);
-    }
-    return out;
-  };
-  if (sameLineCount) {
-    for (let i = 0; i < srcLines.length; i += 1) {
-      const srcLineText = srcLines[i]!.text;
-      const tgtLineText = tgtLines[i]!.text;
-      const srcWhole = wholeLineBracket(srcLineText);
-      const tgtWhole = wholeLineBracket(tgtLineText);
-      if (srcWhole && tgtWhole) {
-        const [srcLeft, srcRight] = srcWhole;
-        const [tgtLeft, tgtRight] = tgtWhole;
-        if (srcLeft === tgtLeft && srcRight !== tgtRight) record(srcRight, tgtRight, 'bracket');
-        else if (srcRight === tgtRight && srcLeft !== tgtLeft) record(srcLeft, tgtLeft, 'bracket');
-        else if (srcLeft === tgtRight && srcRight === tgtLeft) record(srcLeft, tgtLeft, 'bracket');
-        continue;
-      }
-      const srcAnnotations = annotatedBrackets(srcLineText);
-      const tgtAnnotations = annotatedBrackets(tgtLineText);
-      const matchedLatin = new Set(
-        srcAnnotations.map(([latin]) => latin).filter(latin => tgtAnnotations.some(([tgtLatin]) => tgtLatin === latin)),
-      );
-      for (const [srcLatin, srcCjk] of srcAnnotations) {
-        if (!matchedLatin.has(srcLatin)) continue;
-        for (const [tgtLatin, tgtCjk] of tgtAnnotations) {
-          if (tgtLatin === srcLatin && tgtCjk !== srcCjk) record(srcCjk, tgtCjk, 'bracket');
-        }
-      }
-      if (srcAnnotations.length > 0 && tgtAnnotations.length === 0) {
-        for (const [latin, cjk] of srcAnnotations) {
-          if (surfaceMatchInText(tgtLineText, cjk)) record(latin, cjk, 'bracket');
-          else if (surfaceMatchInText(tgtLineText, latin)) record(cjk, latin, 'bracket');
-        }
-      } else if (tgtAnnotations.length > 0 && srcAnnotations.length === 0) {
-        for (const [latin, cjk] of tgtAnnotations) {
-          if (surfaceMatchInText(srcLineText, cjk)) record(cjk, latin, 'bracket');
-          else if (surfaceMatchInText(srcLineText, latin)) record(latin, cjk, 'bracket');
-        }
-      }
-    }
-  }
-
-  // 4c. Capitalized multi-word proper nouns preserved verbatim in target prose (excluding parenthetical source glosses).
-  // A noun annotated with a parenthetical gloss on either side is owned by
-  // the bracket step above, not by verbatim preservation (no self-pairs).
-  const annotatedLatins = new Set([
-    ...annotatedBrackets(sourceText).map(([latin]) => latin),
-    ...annotatedBrackets(targetText).map(([latin]) => latin),
-  ]);
-  const targetWithoutParens = targetText.replace(/[（(][^()（）\n]*[)）]/gu, ' ');
-  for (const noun of extractCapMultiWordNouns(sourceText)) {
-    if (annotatedLatins.has(noun)) continue;
-    const tgtHit = surfaceMatchInText(targetWithoutParens, noun);
-    if (tgtHit && scalarCount(tgtHit) <= maxSide) {
-      record(noun, tgtHit, 'proper_noun');
-    }
-  }
-
   return out;
+}
+
+async function extractWasmAnchorRenderingsBatch(
+  requests: readonly AnchorSegment[],
+  signal?: AbortSignal,
+): Promise<RenderingPair[][]> {
+  if (requests.length === 0) return [];
+  const results: RenderingPair[][] = Array.from({ length: requests.length }, () => []);
+  const pendingChunk: AnchorSegment[] = [];
+  const pendingIndices: number[] = [];
+  let pendingBytes = 0;
+
+  const flushChunk = async () => {
+    if (pendingChunk.length === 0) return;
+    const chunk = pendingChunk.splice(0, pendingChunk.length);
+    const indices = pendingIndices.splice(0, pendingIndices.length);
+    pendingBytes = 0;
+    const outcome = await wasmAnchorExtract({ segments: chunk }, signal);
+    if (!outcome.ok) {
+      throw new Error(`document_anchor_extract_failed:${outcome.error.code}`);
+    }
+    if (!Array.isArray(outcome.data) || outcome.data.length !== chunk.length) {
+      throw new Error('document_anchor_extract_failed:length_mismatch');
+    }
+    for (let i = 0; i < indices.length; i += 1) {
+      results[indices[i]!] = outcome.data[i]?.renderings ?? [];
+    }
+  };
+
+  for (let i = 0; i < requests.length; i += 1) {
+    const req = requests[i]!;
+    const textBytes = utf8ByteLength(req.source_text) + utf8ByteLength(req.target_text);
+    if (textBytes > WASM_ANCHOR_MAX_SEGMENT_BYTES) {
+      // Skip segments exceeding the Rust kernel's 64 KiB per-segment limit so one
+      // oversized segment never poisons the rest of the batch with `anchor_limit`.
+      continue;
+    }
+    let pairsBytes = 0;
+    if (req.official_pairs) {
+      for (const [s, t] of req.official_pairs) {
+        pairsBytes += utf8ByteLength(s) + utf8ByteLength(t) + 8;
+      }
+    }
+    const entryBytes = textBytes + pairsBytes + 64;
+    if (
+      pendingChunk.length >= WASM_ANCHOR_MAX_SEGMENTS
+      || (pendingChunk.length > 0 && pendingBytes + entryBytes > WASM_ANCHOR_MAX_BATCH_BYTES)
+    ) {
+      await flushChunk();
+    }
+    pendingChunk.push(req);
+    pendingIndices.push(i);
+    pendingBytes += entryBytes;
+  }
+
+  await flushChunk();
+  return results;
 }
 
 type PoolEntry = {
@@ -1101,7 +804,6 @@ export function createEstablishedRenderingAccumulator(
   const poolLimit = Math.max(0, Math.trunc(options.poolLimit ?? ESTABLISHED_RENDERINGS_POOL_LIMIT));
   const entries: PoolEntry[] = [];
   const entriesByKey = new Map<string, PoolEntry>();
-  const seenSources = new Map<string, string>();
   let totalPoolScalars = 0;
   let seq = 0;
   let nextOrderIndex = 0;
@@ -1128,7 +830,6 @@ export function createEstablishedRenderingAccumulator(
     }
     if (victimIdx >= 0 && victim) {
       entriesByKey.delete(victim.key);
-      seenSources.delete(victim.key);
       totalPoolScalars -= victim.pairScalars;
       entries.splice(victimIdx, 1);
     }
@@ -1169,7 +870,6 @@ export function createEstablishedRenderingAccumulator(
         existing.authority = 'human';
         existing.pairScalars = newScalars;
         existing.surfaceRe = null;
-        seenSources.set(key, target);
       }
       return;
     }
@@ -1190,7 +890,6 @@ export function createEstablishedRenderingAccumulator(
       surfaceRe: null,
     };
     if (touchedInSegment) touchedInSegment.add(key);
-    seenSources.set(key, target);
     entriesByKey.set(key, entry);
     entries.push(entry);
     totalPoolScalars += pairScalars;
@@ -1205,43 +904,95 @@ export function createEstablishedRenderingAccumulator(
     }
   }
 
-  return {
-    addSegment(segment: EstablishedRenderingSegment): void {
+  const addSegments = async (
+    segments: readonly EstablishedRenderingSegment[],
+    signal?: AbortSignal,
+  ): Promise<void> => {
+    if (segments.length === 0) return;
+    type PreparedSegment = {
+      sourceText: string;
+      segmentAuthority: DocumentAnchorRenderingAuthority;
+      baselineText: string | null;
+      mainReqIdx: number;
+      baselineReqIdx: number | null;
+    };
+    const prepared: PreparedSegment[] = [];
+    const wasmRequests: AnchorSegment[] = [];
+
+    for (const segment of segments) {
       const sourceText = cleanControlText(segment.source ?? '');
       const targetText = cleanControlText(segment.target ?? '');
-      if (!sourceText.trim() || !targetText.trim()) return;
-      seq += 1;
+      if (!sourceText.trim() || !targetText.trim()) continue;
       const segmentAuthority: DocumentAnchorRenderingAuthority = isRenderingAuthority(segment.authority)
         ? segment.authority
         : 'auto';
       const baselineText = typeof segment.baselineTarget === 'string' && segment.baselineTarget.trim()
         ? cleanControlText(segment.baselineTarget)
         : null;
+      const mainOfficialPairs = buildOfficialPairs(
+        segment.promptReferences,
+        options.direction,
+        maxSide,
+        sourceText,
+        targetText,
+      );
+      const mainReqIdx = wasmRequests.length;
+      wasmRequests.push({
+        source_text: sourceText,
+        target_text: targetText,
+        ...(mainOfficialPairs.length > 0 ? { official_pairs: mainOfficialPairs } : {}),
+      });
+      let baselineReqIdx: number | null = null;
+      if (segmentAuthority === 'human' && baselineText !== null) {
+        const baselineOfficialPairs = buildOfficialPairs(
+          segment.promptReferences,
+          options.direction,
+          maxSide,
+          sourceText,
+          baselineText,
+        );
+        baselineReqIdx = wasmRequests.length;
+        wasmRequests.push({
+          source_text: sourceText,
+          target_text: baselineText,
+          ...(baselineOfficialPairs.length > 0 ? { official_pairs: baselineOfficialPairs } : {}),
+        });
+      }
+      prepared.push({
+        sourceText,
+        segmentAuthority,
+        baselineText,
+        mainReqIdx,
+        baselineReqIdx,
+      });
+    }
+
+    if (prepared.length === 0) return;
+
+    // Await all WASM extractions BEFORE mutating accumulator state so abort or
+    // kernel failure leaves the pool completely untouched.
+    const harvested = await extractWasmAnchorRenderingsBatch(wasmRequests, signal);
+
+    for (const item of prepared) {
+      seq += 1;
       const touchedInSegment = new Set<string>();
       for (const entry of entries) {
         entry.surfaceRe ??= buildSurfaceRegExp(entry.source, false);
-        if (entry.surfaceRe.test(sourceText)) {
+        if (entry.surfaceRe.test(item.sourceText)) {
           entry.lastSeenSeq = seq;
           entry.supportCount += 1;
           touchedInSegment.add(entry.key);
         }
       }
       // When an edited machine-translated segment provides its pre-edit baseline target,
-      // extract baseline candidates first (against the exact same `seenSources`) so ONLY
-      // pairs whose target actually changed from the baseline are promoted to `'human'`,
-      // while untouched auto-harvested pairs remain `'auto'`.
+      // compare against baseline WASM extractions so ONLY pairs whose target actually changed
+      // from the baseline are promoted to `'human'`, while untouched pairs remain `'auto'`.
       let baselineTargetsBySource: Map<string, Set<string>> | null = null;
-      if (segmentAuthority === 'human' && baselineText !== null) {
+      if (item.baselineReqIdx !== null) {
         baselineTargetsBySource = new Map<string, Set<string>>();
-        const baselineCandidates = extractSegmentRenderingCandidates(
-          { source: segment.source, target: baselineText, promptReferences: segment.promptReferences },
-          options.direction,
-          seenSources,
-          { includeKnownHits: true },
-        );
-        for (const baseItem of baselineCandidates) {
-          const baseKey = trimUnicode(cleanControlText(baseItem.source)).toLowerCase();
-          const baseTarget = trimUnicode(cleanControlText(baseItem.target));
+        for (const [rawSrc, rawTgt] of harvested[item.baselineReqIdx]!) {
+          const baseKey = trimUnicode(cleanControlText(rawSrc)).toLowerCase();
+          const baseTarget = trimUnicode(cleanControlText(rawTgt));
           if (!baseKey || !baseTarget) continue;
           let set = baselineTargetsBySource.get(baseKey);
           if (!set) {
@@ -1251,35 +1002,33 @@ export function createEstablishedRenderingAccumulator(
           set.add(baseTarget);
         }
       }
-      const hasExactSurfaceInBaseline = (needle: string): boolean => {
-        if (!baselineText || !needle) return false;
-        for (const hit of baselineText.matchAll(buildSurfaceRegExp(needle, true))) {
-          if (hit[0] === needle) return true;
-        }
-        return false;
-      };
-      const candidates = extractSegmentRenderingCandidates(segment, options.direction, seenSources, {
-        includeKnownHits: segmentAuthority === 'human',
-      });
-      for (const item of candidates) {
-        let itemAuthority: DocumentAnchorRenderingAuthority = segmentAuthority;
+      for (const [candSrc, candTgt] of harvested[item.mainReqIdx]!) {
+        let itemAuthority: DocumentAnchorRenderingAuthority = item.segmentAuthority;
         if (baselineTargetsBySource !== null) {
-          const itemKey = trimUnicode(cleanControlText(item.source)).toLowerCase();
-          const itemTarget = trimUnicode(cleanControlText(item.target));
+          const itemKey = trimUnicode(cleanControlText(candSrc)).toLowerCase();
+          const itemTarget = trimUnicode(cleanControlText(candTgt));
           const baselineTargets = baselineTargetsBySource.get(itemKey);
           if (baselineTargets !== undefined) {
             if (baselineTargets.has(itemTarget)) {
               itemAuthority = 'auto';
             }
-          } else if (hasExactSurfaceInBaseline(itemTarget)) {
+          } else if (hasExactSurfaceMatch(item.baselineText, itemTarget)) {
             // Baseline could not pair this source (e.g. line-count mismatch before a newline-only fix),
             // and the candidate target already appeared verbatim in the baseline: keep it `auto`.
             itemAuthority = 'auto';
           }
         }
-        pushPair(item.source, item.target, false, seq, itemAuthority, touchedInSegment);
+        pushPair(candSrc, candTgt, false, seq, itemAuthority, touchedInSegment);
       }
+    }
+  };
+
+  return {
+    addSegment(segment: EstablishedRenderingSegment, signal?: AbortSignal): Promise<void> {
+      return addSegments([segment], signal);
     },
+
+    addSegments,
 
     project(proj: EstablishedRenderingProjectionOptions = {}): DocumentAnchorRenderingPayload[] {
       const longDocLedger = proj.longDocLedger === true;
@@ -1403,26 +1152,26 @@ export function createEstablishedRenderingAccumulator(
 }
 
 /**
- * Pure, deterministic extraction of `document_anchor.established_renderings` from
- * earlier completed/confirmed segments (and optional explicit human choices).
+ * Deterministic extraction of `document_anchor.established_renderings` from
+ * earlier completed/confirmed segments (and optional explicit human choices),
+ * delegating per-segment candidate harvesting to the shared Rust WASM kernel
+ * (`document-anchor-extract-v1`).
  *
  * Enforces source-authority deduplication (`human` overrides `auto`) inside a bounded
  * document pool (default 256 pairs), and caps projected output to 12 pairs / 720 scalars
  * (with `authority`) in `longDocLedger` mode or 6 pairs / 420 scalars (without `authority`)
  * in pre-ledger mode.
  */
-export function extractEstablishedRenderings(
+export async function extractEstablishedRenderings(
   segments: readonly EstablishedRenderingSegment[],
   options: ExtractEstablishedRenderingsOptions,
-): DocumentAnchorRenderingPayload[] {
+): Promise<DocumentAnchorRenderingPayload[]> {
   const acc = createEstablishedRenderingAccumulator({
     direction: options.direction,
     explicit: options.explicit,
     poolLimit: options.poolLimit,
   });
-  for (const segment of segments) {
-    acc.addSegment(segment);
-  }
+  await acc.addSegments(segments, options.signal);
   return acc.project({
     currentSource: options.currentSource,
     longDocLedger: options.longDocLedger,

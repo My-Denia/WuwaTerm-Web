@@ -75,7 +75,7 @@ test('vendored fixture is the 20-case established-renderings-v1 snapshot shape',
 });
 
 for (const case_ of fixture.cases) {
-  test(`established-renderings case ${case_.name}`, () => {
+  test(`established-renderings case ${case_.name}`, async () => {
     const direction = directionFor(case_);
     const priorSegments = (case_.already_established ?? []).map(([source, target]) => ({
       source,
@@ -87,12 +87,12 @@ for (const case_ of fixture.cases) {
       target: case_.target_text,
       promptReferences: verifiedRefs(case_.official_pairs ?? [], direction),
     };
-    const got = extractEstablishedRenderings([...priorSegments, segment], { direction })
+    const got = (await extractEstablishedRenderings([...priorSegments, segment], { direction }))
       .map(pair => [pair.source, pair.target]);
 
     if (priorSegments.length > 0) {
       const before = new Set(
-        extractEstablishedRenderings(priorSegments, { direction })
+        (await extractEstablishedRenderings(priorSegments, { direction }))
           .map(pair => JSON.stringify([pair.source, pair.target])),
       );
       const newlyEstablished = got.filter(pair => !before.has(JSON.stringify(pair)));
