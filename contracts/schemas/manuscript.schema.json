@@ -1,14 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://wuwaterm.local/contracts/manuscript.schema.json",
-  "title": "WuwaTerm Manuscript Contract (v1–v6)",
+  "title": "WuwaTerm Manuscript Contract (v1–v7)",
   "oneOf": [
     { "$ref": "#/$defs/ManuscriptV1" },
     { "$ref": "#/$defs/ManuscriptV2" },
     { "$ref": "#/$defs/ManuscriptV3" },
     { "$ref": "#/$defs/ManuscriptV4" },
     { "$ref": "#/$defs/ManuscriptV5" },
-    { "$ref": "#/$defs/ManuscriptV6" }
+    { "$ref": "#/$defs/ManuscriptV6" },
+    { "$ref": "#/$defs/ManuscriptV7" }
   ],
   "$defs": {
     "Direction": {
@@ -83,7 +84,8 @@
         "wuwaterm-manuscript-v3",
         "wuwaterm-manuscript-v4",
         "wuwaterm-manuscript-v5",
-        "wuwaterm-manuscript-v6"
+        "wuwaterm-manuscript-v6",
+        "wuwaterm-manuscript-v7"
       ]
     },
     "Hex64": {
@@ -1820,6 +1822,152 @@
           "maxItems": 512,
           "items": {
             "$ref": "#/$defs/ParagraphProtectionEntryV6"
+          }
+        }
+      }
+    },
+    "EntityProfilePronoun": {
+      "type": "string",
+      "enum": ["", "he", "she", "it", "they"]
+    },
+    "EntityProfileV7": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "rendering", "pronoun", "address"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "rendering": { "type": "string", "maxLength": 60 },
+        "pronoun": { "$ref": "#/$defs/EntityProfilePronoun" },
+        "address": { "type": "string", "maxLength": 24 }
+      }
+    },
+    "ManuscriptV7": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "source",
+        "target",
+        "direction",
+        "alignments",
+        "choices",
+        "history",
+        "semantic_decisions",
+        "semantic_texts",
+        "semantic_history",
+        "segments",
+        "segment_choice_history",
+        "progress",
+        "review_features",
+        "format_envelope",
+        "paragraph_protection",
+        "entity_profiles"
+      ],
+      "properties": {
+        "format": {
+          "const": "wuwaterm-manuscript-v7"
+        },
+        "source": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "direction": {
+          "$ref": "#/$defs/Direction"
+        },
+        "alignments": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "$ref": "#/$defs/Alignment"
+              }
+            }
+          ]
+        },
+        "choices": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "$ref": "#/$defs/DocumentChoice"
+          }
+        },
+        "history": {
+          "type": "array",
+          "maxItems": 2,
+          "items": {
+            "$ref": "#/$defs/HistorySnapshotV5"
+          }
+        },
+        "semantic_decisions": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "$ref": "#/$defs/SemanticDecision"
+          }
+        },
+        "semantic_texts": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "$ref": "#/$defs/SemanticText"
+          }
+        },
+        "semantic_history": {
+          "type": "array",
+          "maxItems": 2,
+          "items": {
+            "$ref": "#/$defs/SemanticHistorySnapshot"
+          }
+        },
+        "segments": {
+          "type": "array",
+          "maxItems": 512,
+          "items": {
+            "$ref": "#/$defs/SegmentRecordV5"
+          }
+        },
+        "segment_choice_history": {
+          "type": "array",
+          "maxItems": 512,
+          "items": {
+            "$ref": "#/$defs/SegmentHistoryEntry"
+          }
+        },
+        "progress": {
+          "$ref": "#/$defs/Progress"
+        },
+        "review_features": {
+          "type": "array",
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/ReviewFeature"
+          }
+        },
+        "format_envelope": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/FormatEnvelopeV6" }
+          ]
+        },
+        "paragraph_protection": {
+          "type": "array",
+          "maxItems": 512,
+          "items": {
+            "$ref": "#/$defs/ParagraphProtectionEntryV6"
+          }
+        },
+        "entity_profiles": {
+          "type": "array",
+          "maxItems": 6,
+          "items": {
+            "$ref": "#/$defs/EntityProfileV7"
           }
         }
       }

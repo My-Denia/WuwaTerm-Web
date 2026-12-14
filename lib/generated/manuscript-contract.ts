@@ -38,6 +38,9 @@ export type LanguageDirectionV6 = (typeof LANGUAGE_DIRECTION_V6_VALUES)[number];
 export const PARAGRAPH_PROTECTION_ORIGIN_VALUES = ['manual', 'confirmed'] as const;
 export type ParagraphProtectionOrigin = (typeof PARAGRAPH_PROTECTION_ORIGIN_VALUES)[number];
 
+export const ENTITY_PROFILE_PRONOUN_VALUES = ['', 'he', 'she', 'it', 'they'] as const;
+export type EntityProfilePronoun = (typeof ENTITY_PROFILE_PRONOUN_VALUES)[number];
+
 export const SEGMENTATION_VERSION_V5_VALUES = ['segmentation-v1', 'segmentation-v1-gaps'] as const;
 export type SegmentationVersionV5 = (typeof SEGMENTATION_VERSION_V5_VALUES)[number];
 
@@ -86,6 +89,7 @@ export const WORKFILE_FORMAT_VALUES = [
   'wuwaterm-manuscript-v4',
   'wuwaterm-manuscript-v5',
   'wuwaterm-manuscript-v6',
+  'wuwaterm-manuscript-v7',
 ] as const;
 export type WorkfileFormat = (typeof WORKFILE_FORMAT_VALUES)[number];
 
@@ -191,6 +195,8 @@ export type ContractFormatEnvelopeV6 = { kind: FormatEnvelopeKind; raw: string; 
 
 export type ContractParagraphProtectionEntryV6 = { target_index: number; target_hash: string; origin: ParagraphProtectionOrigin; source_hash: null | string; direction: null | LanguageDirectionV6 };
 
+export type ContractEntityProfileV7 = { name: string; rendering: string; pronoun: EntityProfilePronoun; address: string };
+
 export type ContractManuscriptV1 = { format: "wuwaterm-manuscript-v1"; source: string; target: string; direction: Direction; alignments: null | ContractAlignment[]; choices: ContractDocumentChoice[]; history: ContractHistorySnapshotV1toV3[] };
 
 export type ContractManuscriptV2 = { format: "wuwaterm-manuscript-v2"; source: string; target: string; direction: Direction; alignments: null | ContractAlignment[]; choices: ContractDocumentChoice[]; history: ContractHistorySnapshotV1toV3[]; semantic_decisions: ContractSemanticDecision[]; semantic_texts: ContractSemanticText[]; semantic_history: ContractSemanticHistorySnapshot[] };
@@ -203,10 +209,13 @@ export type ContractManuscriptV5 = { format: "wuwaterm-manuscript-v5"; source: s
 
 export type ContractManuscriptV6 = { format: "wuwaterm-manuscript-v6"; source: string; target: string; direction: Direction; alignments: null | ContractAlignment[]; choices: ContractDocumentChoice[]; history: ContractHistorySnapshotV5[]; semantic_decisions: ContractSemanticDecision[]; semantic_texts: ContractSemanticText[]; semantic_history: ContractSemanticHistorySnapshot[]; segments: ContractSegmentRecordV5[]; segment_choice_history: ContractSegmentHistoryEntry[]; progress: ContractProgress; review_features: ReviewFeature[]; format_envelope: null | ContractFormatEnvelopeV6; paragraph_protection: ContractParagraphProtectionEntryV6[] };
 
+export type ContractManuscriptV7 = { format: "wuwaterm-manuscript-v7"; source: string; target: string; direction: Direction; alignments: null | ContractAlignment[]; choices: ContractDocumentChoice[]; history: ContractHistorySnapshotV5[]; semantic_decisions: ContractSemanticDecision[]; semantic_texts: ContractSemanticText[]; semantic_history: ContractSemanticHistorySnapshot[]; segments: ContractSegmentRecordV5[]; segment_choice_history: ContractSegmentHistoryEntry[]; progress: ContractProgress; review_features: ReviewFeature[]; format_envelope: null | ContractFormatEnvelopeV6; paragraph_protection: ContractParagraphProtectionEntryV6[]; entity_profiles: ContractEntityProfileV7[] };
+
 export type ContractManuscript =
   | ContractManuscriptV1
   | ContractManuscriptV2
   | ContractManuscriptV3
   | ContractManuscriptV4
   | ContractManuscriptV5
-  | ContractManuscriptV6;
+  | ContractManuscriptV6
+  | ContractManuscriptV7;

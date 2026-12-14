@@ -14,6 +14,8 @@ const TERMBASE_PY_OUT_PATH = join(ROOT, 'contracts', 'generated', 'termbase_cont
 const V5_SCHEMA_OUT_PATH = join(ROOT, 'contracts', 'manuscript-v5', 'schema.json');
 // The same cut for v6, which adds the format envelope and paragraph protection.
 const V6_SCHEMA_OUT_PATH = join(ROOT, 'contracts', 'manuscript-v6', 'schema.json');
+// The same cut for v7, which adds entity profiles.
+const V7_SCHEMA_OUT_PATH = join(ROOT, 'contracts', 'manuscript-v7', 'schema.json');
 
 const ENUM_DEFS = [
   ['DIRECTION_VALUES', 'Direction'],
@@ -24,6 +26,7 @@ const ENUM_DEFS = [
   ['FORMAT_ENVELOPE_KIND_VALUES', 'FormatEnvelopeKind'],
   ['LANGUAGE_DIRECTION_V6_VALUES', 'LanguageDirectionV6'],
   ['PARAGRAPH_PROTECTION_ORIGIN_VALUES', 'ParagraphProtectionOrigin'],
+  ['ENTITY_PROFILE_PRONOUN_VALUES', 'EntityProfilePronoun'],
   ['SEGMENTATION_VERSION_V5_VALUES', 'SegmentationVersionV5'],
   ['CHOICE_KIND_VALUES', 'ChoiceKind'],
   ['RECORD_STATUS_VALUES', 'RecordStatus'],
@@ -90,12 +93,14 @@ const DTO_DEFS = [
   ['FormatColumnsV6', 'ContractFormatColumnsV6'],
   ['FormatEnvelopeV6', 'ContractFormatEnvelopeV6'],
   ['ParagraphProtectionEntryV6', 'ContractParagraphProtectionEntryV6'],
+  ['EntityProfileV7', 'ContractEntityProfileV7'],
   ['ManuscriptV1', 'ContractManuscriptV1'],
   ['ManuscriptV2', 'ContractManuscriptV2'],
   ['ManuscriptV3', 'ContractManuscriptV3'],
   ['ManuscriptV4', 'ContractManuscriptV4'],
   ['ManuscriptV5', 'ContractManuscriptV5'],
   ['ManuscriptV6', 'ContractManuscriptV6'],
+  ['ManuscriptV7', 'ContractManuscriptV7'],
 ];
 
 const DTO_MAP = new Map(DTO_DEFS);
@@ -222,7 +227,8 @@ function renderTs(schema) {
     '  | ContractManuscriptV3',
     '  | ContractManuscriptV4',
     '  | ContractManuscriptV5',
-    '  | ContractManuscriptV6;',
+    '  | ContractManuscriptV6',
+    '  | ContractManuscriptV7;',
     '',
   );
   return out.join('\n');
@@ -278,6 +284,7 @@ function renderPy(schema) {
     '    | ContractManuscriptV4',
     '    | ContractManuscriptV5',
     '    | ContractManuscriptV6',
+    '    | ContractManuscriptV7',
     ')',
     '',
   );
@@ -424,6 +431,7 @@ const expected = [
   [TERMBASE_PY_OUT_PATH, renderTermbasePy(termbaseSchema)],
   [V5_SCHEMA_OUT_PATH, renderVersionSchema(schema, 'V5', 'manuscript-v5')],
   [V6_SCHEMA_OUT_PATH, renderVersionSchema(schema, 'V6', 'manuscript-v6')],
+  [V7_SCHEMA_OUT_PATH, renderVersionSchema(schema, 'V7', 'manuscript-v7')],
 ];
 
 if (mode[0] === '--write') {
@@ -431,7 +439,7 @@ if (mode[0] === '--write') {
     mkdirSync(dirname(filePath), { recursive: true });
     writeFileSync(filePath, content, 'utf8');
   }
-  console.log('Generated TypeScript and Python contract DTOs (manuscript and termbase) and the v5/v6 schemas.');
+  console.log('Generated TypeScript and Python contract DTOs (manuscript and termbase) and the v5/v6/v7 schemas.');
 } else {
   const stale = expected.filter(([filePath, content]) => {
     try {
@@ -444,5 +452,5 @@ if (mode[0] === '--write') {
     console.error('Stale generated contract files:', stale.map(([p]) => p).join(', '));
     process.exit(1);
   }
-  console.log('Contract DTOs and manuscript-v5/v6 schema.json match manuscript.schema.json and termbase-v1/schema.json.');
+  console.log('Contract DTOs and manuscript-v5/v6/v7 schema.json match manuscript.schema.json and termbase-v1/schema.json.');
 }
