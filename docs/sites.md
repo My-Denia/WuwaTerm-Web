@@ -89,6 +89,17 @@ review in place: the texts, the history, the caret and an IME composition stay,
 and nothing asks to hand the text over. It never switches back on its own, and
 quick mode is unavailable while the document is past the limit.
 
+In manuscript review, select text and choose **Look up selection** to query the
+official dictionary. With four-language lookup enabled, check the detected language
+and choose a Chinese–English pair to edit. Japanese and Korean queries stay in
+lookup. Prefix and substring suggestions are labelled separately from exact hits.
+
+**Save and preview manuscript** saves the personal entry before showing local
+consistency changes. Review the checked passages and skipped reasons, then apply
+the selection. Known official terms must be corrected through official findings.
+Undo restores the manuscript and its alignments while keeping the saved entry.
+Only the separate review action sends changed review units for another check.
+
 One status line shows the pool snapshot, the dictionary the latest report or a
 requested provenance names, the features the service lists and whether the
 manuscript is saved. The 「运行详情」 drawer holds the shared-pool explanation,

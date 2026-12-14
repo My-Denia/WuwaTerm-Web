@@ -6,9 +6,8 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ConsistencyIssue,
-  ConsistencyPropagationResult,
+  ConsistencyPropagationRequest,
   ConsistencyScanResult,
-  OfficialTermIndex,
 } from '../../lib/consistency-lqa';
 import { createRawTextMapper, isBmpText, type RawTextMapper } from '../../lib/editor-coords';
 import {
@@ -730,80 +729,29 @@ const CONSISTENCY_JUMPS_SHOWN = 6;
 
 /**
  * Pure client-side 0-LLM cross-segment consistency LQA panel with single-step undoable
- * one-click propagation. Stays completely silent (`null`) when there are no conflicts.
+ * selective propagation. Stays completely silent (`null`) when there are no conflicts.
  */
 export function ConsistencyLqaLayer({
-  doc,
-  snapshot,
   lang,
   locate,
   scan,
   scanError = false,
-  officialTerms,
+  onPreview,
   active = true,
 }: {
-  doc: WorkbenchController;
-  snapshot: WorkbenchSnapshot;
   lang: UiLanguage;
   locate: (side: 'source' | 'target', span: Span) => void;
   scan: ConsistencyScanResult;
   scanError?: boolean;
-  officialTerms: OfficialTermIndex;
+  onPreview: (request: ConsistencyPropagationRequest) => void;
   active?: boolean;
 }) {
-  const [feedback, setFeedback] = useState<{
-    documentEpoch: number;
-    targetRevision: number;
-    applied: number;
-    text: string;
-  } | null>(null);
-  const mountedRef = useRef(true);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => { mountedRef.current = false; };
-  }, []);
-
-  const activeFeedback = feedback !== null
-    && feedback.documentEpoch === snapshot.documentEpoch
-    && feedback.targetRevision === snapshot.targetRevision
-    ? feedback
-    : null;
-
-  if (!active || (scan.issues.length === 0 && !activeFeedback && !scanError && !scan.truncated)) return null;
-
+  if (!active || (!scan.issues.length && !scanError && !scan.truncated)) return null;
   const c = msg(lang).consistency;
   const shown = scan.issues.slice(0, CONSISTENCY_SHOWN);
 
   const formatSegmentList = (indices: readonly number[]) =>
     indices.map(index => String(index + 1)).join(c.segmentJoiner);
-
-  const recordOutcome = (source: string, target: string, outcome: ConsistencyPropagationResult) => {
-    if (!mountedRef.current) return;
-    const live = doc.getSnapshot();
-    const text = outcome.applied === 0
-      ? fill(c.feedbackNoneApplied, { source, skipped: outcome.skipped })
-      : outcome.skipped > 0
-        ? fill(c.feedbackAppliedWithSkipped, { source, target, applied: outcome.applied, skipped: outcome.skipped })
-        : fill(c.feedbackApplied, { source, target, applied: outcome.applied });
-    setFeedback({
-      documentEpoch: live.documentEpoch,
-      targetRevision: live.targetRevision,
-      applied: outcome.applied,
-      text,
-    });
-  };
-
-  const recordFailure = () => {
-    if (!mountedRef.current) return;
-    const live = doc.getSnapshot();
-    setFeedback({
-      documentEpoch: live.documentEpoch,
-      targetRevision: live.targetRevision,
-      applied: 0,
-      text: c.propagateFailed,
-    });
-  };
 
   const jumpToSegment = (sourceSpan: Span | null, targetSpan: Span | null) => {
     if (targetSpan) locate('target', targetSpan);
@@ -834,16 +782,7 @@ export function ConsistencyLqaLayer({
                 <button
                   type="button"
                   className="secondary-button"
-                  disabled={Boolean(scan.truncated)}
-                  onClick={() => {
-                    void doc.propagateConsistencyFix(
-                      { kind: 'source_rendering_inconsistency', source: issue.source, chosenTarget: variant.display },
-                      { officialTerms },
-                    ).then(
-                      out => recordOutcome(issue.source, variant.display, out),
-                      () => recordFailure(),
-                    );
-                  }}
+                  onClick={() => onPreview({ kind: issue.kind, source: issue.source, chosenTarget: variant.display })}
                 >
                   {fill(c.unifyTo, { target: variant.display })}
                 </button>
@@ -880,23 +819,7 @@ export function ConsistencyLqaLayer({
         <button
           type="button"
           className="secondary-button"
-          disabled={Boolean(scan.truncated)}
-          onClick={() => {
-            void doc.propagateConsistencyFix(
-              {
-                kind: 'termbase_drift',
-                entryId: issue.entryId,
-                source: issue.source,
-                rawTarget: issue.rawTarget,
-                expectedTarget: issue.expectedTarget,
-                entryKind: issue.entryKind,
-              },
-              { officialTerms },
-            ).then(
-              out => recordOutcome(issue.source, issue.expectedTarget, out),
-              () => recordFailure(),
-            );
-          }}
+          onClick={() => onPreview(issue)}
         >
           {fill(c.applyTermbase, { target: issue.expectedTarget })}
         </button>
@@ -928,11 +851,6 @@ export function ConsistencyLqaLayer({
     {scanError && (
       <p className="track-note" role="alert">
         {c.scanFailed}
-      </p>
-    )}
-    {activeFeedback && (
-      <p className={activeFeedback.applied > 0 ? 'review-current' : 'track-note'} role="status" aria-live="polite">
-        {activeFeedback.text}
       </p>
     )}
     {shown.map(renderIssue)}

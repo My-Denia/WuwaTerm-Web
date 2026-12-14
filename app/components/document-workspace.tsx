@@ -259,21 +259,20 @@ export function DocumentWorkspace() {
   const semanticRunActive = isRunActive(run, pairTranslating);
   const checkInFlight = phase === 'loading' || translating || semanticRunActive;
 
-  const bilingualLookupMatches = lookupPersisted.terms.kind === 'success'
-    ? lookupPersisted.terms.data.matches
-    : lookupPersisted.terms.kind === 'loading'
-      ? (lookupPersisted.terms.previous?.matches ?? null)
-      : null;
-  const localizedLookupMatches = filterExactLocalizedMatches(
-    lookupPersisted.localizedTerms?.kind === 'success'
-      ? lookupPersisted.localizedTerms.data.matches
-      : lookupPersisted.localizedTerms?.kind === 'loading'
-        ? lookupPersisted.localizedTerms.previous?.matches
-        : null,
-  );
-  const lookupMatches = bilingualLookupMatches && localizedLookupMatches
-    ? [...bilingualLookupMatches, ...localizedLookupMatches]
-    : (bilingualLookupMatches ?? localizedLookupMatches);
+  // Retain only dictionary pairs, never the query or Japanese/Korean surfaces. Clearing
+  // the search field must not allow an already known official source to be overridden.
+  const [lookupMatches, setLookupMatches] = useState<OfficialTermIndex['terms']>([]);
+  function updateLookup(next: QuickTermLookupPersisted) {
+    setLookupPersisted(next);
+    const matches = next.mode === 'localized'
+      ? next.localizedTerms?.kind === 'success' && !next.localizedTerms.stale
+        ? filterExactLocalizedMatches(next.localizedTerms.data.matches) : null
+      : next.terms.kind === 'success' && !next.terms.stale ? next.terms.data.matches : null;
+    if (matches?.length) setLookupMatches(previous => {
+      const combined = collectSessionOfficialTerms({ lookupMatches: [...previous, ...matches] }).terms;
+      return combined.length === previous.length ? previous : combined;
+    });
+  }
   const knownOfficialTerms = useMemo(
     () => collectSessionOfficialTerms({
       reports,
@@ -314,6 +313,8 @@ export function DocumentWorkspace() {
         sourceRevision: number;
         targetRevision: number;
         draft: Draft;
+        scanRetry: number;
+        protection: typeof paragraphProtection;
         termbaseEntries: readonly TermbaseEntry[];
         officialTerms: OfficialTermIndex;
         result: ConsistencyScanResult;
@@ -324,11 +325,14 @@ export function DocumentWorkspace() {
         sourceRevision: number;
         targetRevision: number;
         draft: Draft;
+        scanRetry: number;
+        protection: typeof paragraphProtection;
         termbaseEntries: readonly TermbaseEntry[];
         officialTerms: OfficialTermIndex;
       }
     | null
   >(null);
+  const [scanRetry, setScanRetry] = useState(0);
   const consistencySeqRef = useRef(0);
   const canRunConsistency = !quick && Boolean(deferred.draft.source.trim() && deferred.draft.target.trim());
 
@@ -363,10 +367,12 @@ export function DocumentWorkspace() {
       sourceRevision: deferred.sourceRevision,
       targetRevision: deferred.targetRevision,
       draft: deferred.draft,
+      scanRetry, protection: paragraphProtection,
       termbaseEntries: termbase.termbaseEntries,
       officialTerms: knownOfficialTerms,
     };
     void scanConsistencyLqa(scanKey.draft, {
+      paragraphProtection,
       termbaseEntries: scanKey.termbaseEntries,
       officialTerms: scanKey.officialTerms,
       signal: abort.signal,
@@ -382,6 +388,8 @@ export function DocumentWorkspace() {
     };
   }, [
     canRunConsistency,
+    paragraphProtection,
+    scanRetry,
     deferred.documentEpoch,
     deferred.sourceRevision,
     deferred.targetRevision,
@@ -395,6 +403,8 @@ export function DocumentWorkspace() {
     && consistencyState.sourceRevision === deferred.sourceRevision
     && consistencyState.targetRevision === deferred.targetRevision
     && consistencyState.draft === deferred.draft
+    && consistencyState.scanRetry === scanRetry
+    && consistencyState.protection === paragraphProtection
     && consistencyState.termbaseEntries === termbase.termbaseEntries
     && consistencyState.officialTerms === knownOfficialTerms;
   const consistencyScan = canRunConsistency && consistencyMatches && consistencyState.status === 'ready'
@@ -553,6 +563,28 @@ export function DocumentWorkspace() {
     doc.editText('target', nextTarget, { coalesce: false });
     targetEditor.current?.focus();
   }, [doc]);
+  const [lookupOrigin, setLookupOrigin] = useState<{ draft: Draft; side: 'source' | 'target'; span: Span } | null>(null);
+  function lookupSelection(preferred: 'source' | 'target') {
+    const spans = { source: sourceEditor.current?.selection(), target: targetEditor.current?.selection() };
+    const side = spans[preferred] ? preferred : preferred === 'source' ? 'target' : 'source';
+    const span = spans[side];
+    const query = span?.text.trim() ?? '';
+    const sourceLang = /[ぁ-ヿ]/u.test(query) ? 'ja' : /[가-힣]/u.test(query) ? 'ko'
+      : /\p{Script=Han}/u.test(query) ? 'zh' : 'en';
+    lookupRequestManager.set(null);
+    setLookupOrigin(span ? { draft, side, span } : null);
+    setInspectorTab('terms');
+    setLookupPersisted(prev => ({
+      seeded: true, query, sourceLang, mode: localizedTermsOn ? 'localized' : 'bilingual',
+      terms: { kind: 'idle' }, localizedTerms: { kind: 'idle' }, pendingReview: prev.pendingReview,
+    }));
+    requestAnimationFrame(() => {
+      const input = document.querySelector<HTMLInputElement>('#term-query');
+      input?.focus();
+      if (query && input?.value === query && Array.from(query).length <= 200
+        && (localizedTermsOn || sourceLang === 'zh' || sourceLang === 'en')) input.form?.requestSubmit();
+    });
+  }
   const openConcordanceFromSelection = useCallback(() => {
     const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
     const targetFocused = Boolean(activeEl && activeEl.closest?.('[data-editor-id="review-target"], #review-target'));
@@ -679,7 +711,14 @@ export function DocumentWorkspace() {
     source,
     effectiveTermbaseDirection: termbase.effectiveTermbaseDirection,
     localizedTermsOn, localizedTermsCandidatesOn,
-    lookupPersisted, onLookupPersistedChange: setLookupPersisted, lookupRequestManager,
+    lookupPersisted, onLookupPersistedChange: updateLookup, lookupRequestManager,
+    onReturnToSelection: lookupOrigin?.draft === draft ? () => {
+      lookupRequestManager.set(null);
+      setLookupPersisted(prev => ({ ...prev, terms: prev.terms.kind === 'loading' ? { kind: 'idle' } : prev.terms,
+        localizedTerms: prev.localizedTerms?.kind === 'loading' ? { kind: 'idle' } : prev.localizedTerms }));
+      jumpTo(lookupOrigin.side, lookupOrigin.span);
+      setLookupOrigin(null);
+    } : undefined,
     onSeedLocalizedTermbase: termbase.seedLocalizedTermbaseDraft,
     knowledgeOn, knowledgePersisted, onKnowledgePersistedChange: setKnowledgePersisted, knowledgeRequestManager,
     onInsertTerm: insertTerm, onMoveQueryToSource: moveQueryToSource,
@@ -761,6 +800,7 @@ export function DocumentWorkspace() {
           onToggleEditorLayout={() => setEditorLayout(prev => (prev === 'split' ? 'stacked' : 'split'))}
           syncScroll={syncScroll} onToggleSyncScroll={() => setSyncScroll(value => !value)}
           markdownPreview={markdownPreview} onToggleMarkdownPreview={toggleMarkdownPreview}
+          onLookupSelection={lookupSelection}
           onPromoteSelection={() => termbase.promoteSelectionToTermbase(() => sourceEditor.current?.selection() ?? null, () => targetEditor.current?.selection() ?? null)}
           onConcordanceSelection={openConcordanceFromSelection}
           activeTmSegment={tm.activeTmSegment} sourceHighlights={sourceHighlights} targetHighlights={targetHighlights}
@@ -812,6 +852,8 @@ export function DocumentWorkspace() {
           onSelectTab={selectInspectorTab} reviewBadgeCount={reviewBadgeCount} reconciled={reconciled}
           readyCount={ready.length} structureOn={structureOn} semanticOn={semanticOn} longDocLedgerOn={longDocLedgerOn}
           layer1Summary={layer1Summary}
+          scanReady={consistencyScan !== EMPTY_CONSISTENCY && draft === deferred.draft}
+          retryScan={() => setScanRetry(n => n + 1)}
           consistencyScan={consistencyScan} consistencyScanError={consistencyScanError} layer2={layer2} termTotal={termTotal} ambiguousTotal={ambiguousTotal}
           styleOn={styleOn} onStyleChange={setStyleOn} onJumpTo={jumpTo} termTrack={termTrack}
           onPromoteToTermbase={termbase.promoteToTermbase} onActiveSemanticChange={setActiveSemanticId}

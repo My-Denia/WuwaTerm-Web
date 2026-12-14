@@ -3,8 +3,6 @@
 // incremental TM translation, and workfile I/O via orthogonal submodules.
 import type {
   ConsistencyPropagationRequest,
-  ConsistencyPropagationResult,
-  KnownOfficialTerm,
   OfficialTermIndex,
 } from './consistency-lqa.ts';
 import {
@@ -76,7 +74,7 @@ import {
   convertLinesToParagraphs as longConvertLinesToParagraphs,
   mergeParagraphsAt as longMergeParagraphsAt,
   previewTargetedRepair as longPreviewTargetedRepair,
-  propagateConsistencyFix as longPropagateConsistencyFix,
+  previewConsistencyFix as longPreviewConsistencyFix,
   removeTermHistoryEntry as longRemoveTermHistoryEntry,
   restoreTermHistoryEntry as longRestoreTermHistoryEntry,
   reviseSegmentText as longReviseSegmentText,
@@ -1008,11 +1006,8 @@ export class WorkbenchController {
   chooseLong(index: number, finding: TermFindingRef, candidate: TermCandidateRef | null): boolean { return longChooseLong(this.host, index, finding, candidate); }
   segmentTargetCore(index: number): string | null { return longSegmentTargetCore(this.host, index); }
   reviseSegmentText(index: number, expectedBase: string, nextText: string): { applied: boolean; error?: string } { return longReviseSegmentText(this.host, index, expectedBase, nextText); }
-  propagateConsistencyFix(
-    request: ConsistencyPropagationRequest,
-    options?: { officialTerms?: OfficialTermIndex | readonly KnownOfficialTerm[] | null },
-  ): Promise<ConsistencyPropagationResult> {
-    return longPropagateConsistencyFix(this.host, request, options);
+  previewConsistencyFix(request: ConsistencyPropagationRequest, officialTerms: OfficialTermIndex) {
+    return longPreviewConsistencyFix(this.host, request, officialTerms);
   }
   autoPropagateConfirmedSegment(input: {
     segmentIndex: number;
@@ -1064,7 +1059,14 @@ export class WorkbenchController {
     return tmHasResumableTranslate(this.host, d, semanticState, basis);
   }
   startSemanticRun(only?: PairView[], lang?: UiLanguage): void { runStartSemantic(this.host, only, lang); }
-  startTermRun(onlyIndices?: readonly number[]): void { runStartTerm(this.host, onlyIndices); }
+  startTermRun(onlyIndices?: readonly number[]): void {
+    // Short manuscripts have one review unit and no long-run records.
+    if (onlyIndices?.includes(0) && !isLong(this.state.draft)) {
+      void this.check();
+      return;
+    }
+    runStartTerm(this.host, onlyIndices);
+  }
   startTranslateRun(): Promise<void> { return tmStartTranslateRun(this.host); }
   translatePair(viewOrIndex: PairView | number): Promise<void> { return tmTranslatePair(this.host, viewOrIndex); }
 }

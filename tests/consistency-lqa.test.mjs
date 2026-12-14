@@ -10,6 +10,7 @@ import {
   planConsistencyPropagation,
   scanConsistencyLqa,
 } from '../lib/consistency-lqa.ts';
+import { addParagraphProtection } from '../lib/workbench-protection.ts';
 import { freshSemantic } from '../lib/semantic-state.js';
 import { createWorkbenchController } from '../lib/workbench-controller.ts';
 
@@ -27,6 +28,12 @@ function makeTermbaseEntry(overrides = {}) {
     note: overrides.note ?? '',
     updated_at: '2026-12-14T00:00:00Z',
   };
+}
+
+async function applyAll(doc, request, { officialTerms = [] } = {}) {
+  const index = buildOfficialTermIndex(officialTerms);
+  const preview = await doc.previewConsistencyFix(request, index);
+  return preview.apply(new Set(preview.plan.appliedSegments), index) ?? { applied: 0, skipped: preview.plan.skippedSegments.length };
 }
 
 function loadDraft(doc, draft) {
@@ -80,7 +87,7 @@ test('WASM LQA scan detects cross-segment inconsistencies, strict DNT drift, and
   );
 });
 
-test('one-click propagation applies uniquely locatable WASM patches in one Undo/Redo step and rejects stale termbase/draft state', async () => {
+test('previewed propagation applies uniquely locatable WASM patches in one Undo/Redo step and rejects stale termbase/draft state', async () => {
   const initialSource = [
     '秧秧：请看这里。',
     '秧秧：快跟我来。',
@@ -98,7 +105,7 @@ test('one-click propagation applies uniquely locatable WASM patches in one Undo/
   loadDraft(doc, makeDraft(initialSource, initialTarget, 'en'));
   const historyBefore = doc.getSnapshot().history.length;
 
-  const outcome = await doc.propagateConsistencyFix({
+  const outcome = await applyAll(doc, {
     kind: 'source_rendering_inconsistency',
     source: '秧秧',
     chosenTarget: 'Yangyang',
@@ -119,7 +126,7 @@ test('one-click propagation applies uniquely locatable WASM patches in one Undo/
 
   // Stale chosenTarget (not a live variant) applies nothing and pushes no undo step
   const hBeforeStale = doc.getSnapshot().history.length;
-  const stale = await doc.propagateConsistencyFix({
+  const stale = await applyAll(doc, {
     kind: 'source_rendering_inconsistency',
     source: '秧秧',
     chosenTarget: 'NonExistentVariant',
@@ -136,7 +143,7 @@ test('one-click propagation applies uniquely locatable WASM patches in one Undo/
     getTermbaseEntries: () => liveEntries,
   });
   loadDraft(tbDoc, makeDraft('Rose: Hi.\n\nRose is here.', '玫瑰：你好。\n\n玫瑰在这里。', 'zh'));
-  const dntApplied = await tbDoc.propagateConsistencyFix({
+  const dntApplied = await applyAll(tbDoc, {
     kind: 'termbase_drift',
     entryId: 'tb-dnt',
     source: 'Rose',
@@ -151,7 +158,7 @@ test('one-click propagation applies uniquely locatable WASM patches in one Undo/
 
   // Calling again when only unlocatable segment remains pushes no undo step
   const hNoop = tbDoc.getSnapshot().history.length;
-  const noop = await tbDoc.propagateConsistencyFix({
+  const noop = await applyAll(tbDoc, {
     kind: 'termbase_drift',
     entryId: 'tb-dnt',
     source: 'Rose',
@@ -164,7 +171,7 @@ test('one-click propagation applies uniquely locatable WASM patches in one Undo/
 
   // Mutating or deleting the termbase entry rejects stale UI card clicks
   liveEntries = [makeTermbaseEntry({ id: 'tb-dnt', source: 'Rose', target: '蔷薇', direction: 'zh', kind: 'preferred_term' })];
-  const afterEdit = await tbDoc.propagateConsistencyFix({
+  const afterEdit = await applyAll(tbDoc, {
     kind: 'termbase_drift',
     entryId: 'tb-dnt',
     source: 'Rose',
@@ -175,10 +182,10 @@ test('one-click propagation applies uniquely locatable WASM patches in one Undo/
   assert.equal(afterEdit.applied, 0);
   assert.equal(afterEdit.skipped, 0);
 
-  // Async staleness: editing draft while propagateConsistencyFix is in flight discards the stale plan
+  // Async staleness: editing draft while planning is in flight discards the stale plan
   const raceDoc = createWorkbenchController({ disableLocalStructureWorker: true });
   loadDraft(raceDoc, makeDraft('秧秧：一。\n\n秧秧：二。', 'Yangyang: One.\n\nYanyang: Two.', 'en'));
-  const inflight = raceDoc.propagateConsistencyFix({
+  const inflight = applyAll(raceDoc, {
     kind: 'source_rendering_inconsistency',
     source: '秧秧',
     chosenTarget: 'Yangyang',
@@ -255,11 +262,68 @@ test('more than 2,000 official terms marks snapshot truncated and blocks all pro
 
   const doc = createWorkbenchController({ disableLocalStructureWorker: true, getTermbaseEntries: () => tb });
   loadDraft(doc, draft);
-  const out = await doc.propagateConsistencyFix(
+  const out = await applyAll(doc,
     { kind: 'termbase_drift', entryId: 'tb-yy', source: '秧秧', rawTarget: 'ZZ', expectedTarget: 'ZZ', entryKind: 'preferred_term' },
     { officialTerms },
   );
   assert.equal(out.applied, 0);
   assert.equal(doc.getSnapshot().draft.target, draft.target);
+  doc.dispose();
+});
+
+test('preview binds 12 safe patches to the draft, maps protection and review spans, and undoes only the selected edits', async () => {
+  const source = Array.from({ length: 14 }, (_, i) => `秧秧：第${i}句。`).join('\n\n');
+  const target = [...Array.from({ length: 13 }, (_, i) => `Yanyang: Line ${i}.`), 'No speaker here.'].join('\n\n');
+  const draft = makeDraft(source, target);
+  const entry = makeTermbaseEntry({ source: '秧秧', target: 'Yangyang' });
+  const entries = [entry];
+  const doc = createWorkbenchController({ disableLocalStructureWorker: true });
+  doc.setTermbaseEntries(entries);
+  const protection = addParagraphProtection([], target, [12], 'manual');
+  const load = (draft, paragraphProtection) => doc.replaceWithWorkfile({
+    draft, choices: [], reports: [], semantic: freshSemantic(draft), importedBody: null, paragraphProtection,
+  });
+  load(draft, protection);
+  const index = buildOfficialTermIndex([]);
+  const scan = await scanConsistencyLqa(draft, { termbaseEntries: entries, paragraphProtection: protection });
+  const request = scan.termbaseDrifts[0];
+  const preview = await doc.previewConsistencyFix(request, index);
+  assert.equal(preview.plan.patches.length, 12);
+  assert.deepEqual(preview.plan.skippedSegments, [
+    { segmentIndex: 12, reason: 'protected' }, { segmentIndex: 13, reason: 'not_found' },
+  ]);
+  const selected = new Set(preview.plan.appliedSegments.slice(1));
+  const official = buildOfficialTermIndex([{ zh: '秧秧', en: 'Yangyang' }]);
+  assert.equal(preview.apply(selected, official), null);
+  const collision = await doc.previewConsistencyFix(request, official);
+  assert.equal(collision.collision.en, 'Yangyang');
+  assert.equal(collision.plan.skippedSegments.length, 14);
+  assert.equal(collision.apply(selected, official), null);
+  const result = preview.apply(selected, index);
+  assert.equal(result.applied, 11);
+  assert.deepEqual(result.reviewIndices, [0]);
+  assert.equal(doc.getSnapshot().draft.target.split('\n\n')[0], 'Yanyang: Line 0.');
+  assert.equal(doc.getSnapshot().draft.target.split('\n\n')[12], 'Yanyang: Line 12.');
+  assert.equal(preview.apply(selected, index), null);
+  doc.undo();
+  assert.deepEqual(doc.getSnapshot().draft, draft);
+  const span = text => ({ start: 0, end: text.length, text });
+  const joined = makeDraft('秧秧：你好。', 'Yanyang: Hello.\n\nOther.');
+  joined.alignments = [{ source: span(joined.source), target: span(joined.target) }];
+  load(joined, addParagraphProtection([], joined.target, [1], 'manual'));
+  const guarded = await doc.previewConsistencyFix({ ...request, segmentIndices: [0] }, index);
+  assert.deepEqual(guarded.plan.skippedSegments, [{ segmentIndex: 0, reason: 'protected' }]);
+  assert.equal(guarded.plan.patches.length, 0);
+  // Pairing splits at 1,800 scalars, but a manuscript up to 2,000 still uses a single review request.
+  const boundary = makeDraft('例。'.repeat(900) + '\n\n秧秧：你好。', 'A.'.repeat(900) + '\n\nYanyang: Hello.');
+  load(boundary, []);
+  const lastOnly = await doc.previewConsistencyFix({ ...request, segmentIndices: [1] }, index);
+  assert.deepEqual(lastOnly.apply(new Set([1]), index).reviewIndices, [0]);
+  const long = makeDraft(boundary.source + '例。'.repeat(120), boundary.target + 'A.'.repeat(120));
+  load(long, []);
+  const secondUnit = await doc.previewConsistencyFix({ ...request, segmentIndices: [1] }, index);
+  assert.deepEqual(secondUnit.apply(new Set([1]), index).reviewIndices, [1]);
+  const oversized = makeDraft(Array(513).fill('秧秧：你好。').join('\n\n'), Array(513).fill('Yanyang: Hello.').join('\n\n'));
+  assert.equal((await scanConsistencyLqa(oversized, { termbaseEntries: entries })).truncated, true);
   doc.dispose();
 });

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, type FormEvent, type RefObject } from 'react';
+import { useRef, useState, type FormEvent, type RefObject } from 'react';
 import { fill, msg } from '../../../lib/messages';
 import type { PoolView } from '../../../lib/runtime-store';
 import type { ProofsheetDelimiter } from '../../../lib/structured-formats';
@@ -46,6 +46,7 @@ type Props = {
   onToggleSyncScroll: () => void;
   markdownPreview: boolean;
   onToggleMarkdownPreview: () => void;
+  onLookupSelection: (side: 'source' | 'target') => void;
   onPromoteSelection: () => void;
   onConcordanceSelection: () => void;
   activeTmSegment: TmActiveSegment;
@@ -109,6 +110,7 @@ export function WorkspaceEditorPane({
   onToggleSyncScroll,
   markdownPreview,
   onToggleMarkdownPreview,
+  onLookupSelection,
   onPromoteSelection,
   onConcordanceSelection,
   activeTmSegment,
@@ -224,7 +226,11 @@ export function WorkspaceEditorPane({
   }
   const showHighlightLegend = !quick && (highlightsReady ? resolvedLegendVisible : legendState.visible);
 
-  return <div className="manuscript-editor-pane">
+  const lastSide = useRef<'source' | 'target'>('source');
+  return <div className="manuscript-editor-pane" onFocusCapture={event => {
+    if (event.target.closest('#review-target, [data-editor-id="review-target"]')) lastSide.current = 'target';
+    if (event.target.closest('#review-source, [data-editor-id="review-source"]')) lastSide.current = 'source';
+  }}>
     {!quick && !latest && !source.trim() && !target.trim() && choices.length === 0 && (
       <ol className="guide-steps" aria-label={m.review.guideAria} role="list">
         {m.review.guide.map((step, i) => <li key={i}><strong>{step.title}</strong><span>{step.body}</span></li>)}
@@ -261,6 +267,8 @@ export function WorkspaceEditorPane({
         >
           {w.markdownPreview}
         </button>
+        {!quick && <button type="button" className="secondary-button toolbar-toggle" data-testid="lookup-selection"
+          onClick={() => onLookupSelection(lastSide.current)}>{m.consistency.lookup}</button>}
         <button
           type="button"
           className="secondary-button toolbar-toggle"

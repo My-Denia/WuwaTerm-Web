@@ -25,6 +25,8 @@ export type QuickTermLookupState =
   | { kind: 'success'; data: TermsResult; stale?: boolean }
   | { kind: 'error'; error: Failure };
 
+export type TermSeed = { sourceLang: 'zh' | 'en'; query: string } | { zh: string; en: string };
+
 export type QuickTermLookupMode = 'bilingual' | 'localized';
 export type LocalizedSourceLang = (typeof LOCALIZED_SOURCE_LANGS)[number];
 export type LocalizedMatchMode = (typeof LOCALIZED_MATCH_MODES)[number];
@@ -124,7 +126,7 @@ function matchKindLabel(termsMsg: ReturnType<typeof msg>['terms'], kind: Localiz
 /**
  * The official term lookup. It owns only its query and results; the document is the workspace's. In quick mode a match can
  * be appended to the source and a query without matches can become the source; in manuscript mode the panel folds away so
- * the editors keep the focus, and it offers copying only.
+ * the editors keep the focus, and users can explicitly prefill an editable term pair.
  */
 export type QuickTermLookupRequestManager = {
   /** Abort any prior request and install `next` (or null to clear). */
@@ -157,7 +159,7 @@ export function QuickTermLookup({
   requestManager?: QuickTermLookupRequestManager;
   onInsert: (text: string) => void;
   onUseQuery: (query: string) => void;
-  onSeedTermbase?: (item: { sourceLang: 'zh' | 'en'; query: string }) => void;
+  onSeedTermbase?: (item: TermSeed) => void;
 }) {
   const { lang } = useUiLanguage();
   const m = msg(lang);
@@ -642,7 +644,7 @@ function LocalizedTermsView({
   state: LocalizedTermLookupState;
   pendingReview: readonly PendingLocalizedReviewItem[];
   onAddPendingReview: (sourceLang: LocalizedSourceLang, query: string) => void;
-  onSeedTermbase?: (item: { sourceLang: 'zh' | 'en'; query: string }) => void;
+  onSeedTermbase?: (item: TermSeed) => void;
 }) {
   const { lang } = useUiLanguage();
   const m = msg(lang);
@@ -738,6 +740,10 @@ function LocalizedTermsView({
         <div className="term-actions">
           <button type="button" className={chip(`${i}-zh`, match.zh)} onClick={() => void copyText(`${i}-zh`, match.zh)}>{isCopied(`${i}-zh`, match.zh) ? m.terms.copied : m.terms.copyZh}</button>
           <button type="button" className={chip(`${i}-en`, match.en)} onClick={() => void copyText(`${i}-en`, match.en)}>{isCopied(`${i}-en`, match.en) ? m.terms.copied : m.terms.copyEn}</button>
+          {!stale && onSeedTermbase && match.zh.trim() && match.en.trim() && (
+            <button type="button" className="chip-button" data-testid="use-term-pair"
+              onClick={() => onSeedTermbase({ zh: match.zh, en: match.en })}>{m.consistency.usePair}</button>
+          )}
           {ja !== null && (
             <button type="button" className={chip(`${i}-ja`, ja)} onClick={() => void copyText(`${i}-ja`, ja)}>{isCopied(`${i}-ja`, ja) ? m.terms.copied : m.terms.copyJa}</button>
           )}
@@ -762,7 +768,7 @@ function LocalizedPendingReviewList({
   loading: boolean;
   onRetry: (item: PendingLocalizedReviewItem) => void;
   onRemove: (sourceLang: LocalizedSourceLang, query: string) => void;
-  onSeedTermbase?: (item: { sourceLang: 'zh' | 'en'; query: string }) => void;
+  onSeedTermbase?: (item: TermSeed) => void;
 }) {
   const { lang } = useUiLanguage();
   const m = msg(lang);
