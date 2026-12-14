@@ -5,12 +5,16 @@ import test from 'node:test';
 import { parseSemanticReviewRequest, proxySemanticReviewRequest } from '../../lib/wuwaterm-proxy.js';
 import { SEMANTIC_WIRE_KEYS } from '../../lib/semantic-review.js';
 import {
+  CAPABILITY_LONG_DOC_LEDGER,
   CAPABILITY_USER_MEMORY_CONTEXT,
+  DOCUMENT_ANCHOR_ENTITY_PROFILE_PRONOUNS,
+  DOCUMENT_ANCHOR_RENDERING_AUTHORITIES,
   KNOWLEDGE_EVIDENCE_KINDS,
   KNOWLEDGE_RELATION_DIRECTIONS,
   KNOWLEDGE_RETRIEVAL_CHANNELS,
   KNOWLEDGE_TRUST_TIERS,
   KNOWLEDGE_WIRE_KEYS,
+  LONG_DOC_LEDGER_WIRE_KEYS,
   MEMORY_REFERENCE_MATCH_KINDS,
   PROMPT_CALL_ATTEMPT_KINDS,
   PROMPT_CALL_OUTCOMES,
@@ -89,12 +93,14 @@ test('Web wire key sets equal Core OpenAPI schemas', () => {
   const schemas = JSON.parse(readFileSync(join(root, 'docs/api/openapi.json'), 'utf8')).components.schemas;
   const capabilitiesEnum = schemas.CapabilitiesResponseBody?.properties?.capabilities?.items?.enum ?? [];
   const hasUserMemoryContext = Array.isArray(capabilitiesEnum) && capabilitiesEnum.includes(CAPABILITY_USER_MEMORY_CONTEXT);
+  const hasLongDocLedger = Array.isArray(capabilitiesEnum) && capabilitiesEnum.includes(CAPABILITY_LONG_DOC_LEDGER);
   const wireKeys = {
     ...SEMANTIC_WIRE_KEYS,
     ...STRUCTURE_WIRE_KEYS,
     ...KNOWLEDGE_WIRE_KEYS,
     ...TARGETED_WIRE_KEYS,
     ...(hasUserMemoryContext ? USER_MEMORY_CONTEXT_WIRE_KEYS : {}),
+    ...(hasLongDocLedger ? LONG_DOC_LEDGER_WIRE_KEYS : {}),
   };
   for (const [name, keys] of Object.entries(wireKeys)) {
     assert.ok(schemas[name], `${name} missing from Core OpenAPI`);
@@ -121,6 +127,10 @@ test('Web wire key sets equal Core OpenAPI schemas', () => {
     assert.deepEqual([...USER_GLOSSARY_DIRECTIONS], schemas.UserGlossaryReferenceBody.properties.direction.enum);
     assert.deepEqual([...USER_GLOSSARY_KINDS], schemas.UserGlossaryReferenceBody.properties.kind.enum);
     assert.deepEqual([...MEMORY_REFERENCE_MATCH_KINDS], schemas.MemoryReferenceBody.properties.match_kind.enum);
+  }
+  if (hasLongDocLedger) {
+    assert.deepEqual([...DOCUMENT_ANCHOR_RENDERING_AUTHORITIES], schemas.DocumentAnchorRenderingBody.properties.authority.enum);
+    assert.deepEqual([...DOCUMENT_ANCHOR_ENTITY_PROFILE_PRONOUNS], schemas.DocumentAnchorEntityProfileBody.properties.pronoun.enum);
   }
   // Web deliberately supports a strict subset of Core's retrieval_mode enum (auto/off/lexical; no hybrid).
   const coreRetrievalEnum = schemas.TranslationContextBody.properties.retrieval_mode.anyOf.find(s => Array.isArray(s.enum)).enum;
