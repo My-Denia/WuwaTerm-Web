@@ -435,7 +435,7 @@ json.dump(response, sys.stdout, ensure_ascii=False)
 `;
 
 function windows(request) {
-  const result = spawnSync(process.env.WUWATERM_CONTRACT_PYTHON || 'python3',
+  const result = spawnSync(process.env.WUWATERM_WINDOWS_PYTHON || process.env.WUWATERM_CONTRACT_PYTHON || 'python3',
     ['-I', '-B', '-c', pythonBridge, manuscriptPath],
     // A v3 file may be 44 MiB, so the pipes and the clock allow for one.
     { input: JSON.stringify(request), encoding: 'utf8', timeout: 120000, maxBuffer: 256 * 1024 * 1024 });

@@ -25,6 +25,11 @@ import {
   USER_GLOSSARY_KINDS,
   USER_MEMORY_CONTEXT_WIRE_KEYS,
 } from '../../lib/knowledge-query.js';
+import {
+  CAPABILITY_LOCALIZED_TERMS,
+  LOCALIZED_SOURCE_LANGS,
+  LOCALIZED_TERMS_WIRE_KEYS,
+} from '../../lib/localized-terms.js';
 import { STRUCTURE_RULES, STRUCTURE_CHECKS, STRUCTURE_WIRE_KEYS } from '../../lib/structure-check.js';
 import {
   REPAIR_TERM_EFFECTS,
@@ -94,6 +99,7 @@ test('Web wire key sets equal Core OpenAPI schemas', () => {
   const capabilitiesEnum = schemas.CapabilitiesResponseBody?.properties?.capabilities?.items?.enum ?? [];
   const hasUserMemoryContext = Array.isArray(capabilitiesEnum) && capabilitiesEnum.includes(CAPABILITY_USER_MEMORY_CONTEXT);
   const hasLongDocLedger = Array.isArray(capabilitiesEnum) && capabilitiesEnum.includes(CAPABILITY_LONG_DOC_LEDGER);
+  const hasLocalizedTerms = Array.isArray(capabilitiesEnum) && capabilitiesEnum.includes(CAPABILITY_LOCALIZED_TERMS);
   const wireKeys = {
     ...SEMANTIC_WIRE_KEYS,
     ...STRUCTURE_WIRE_KEYS,
@@ -101,6 +107,7 @@ test('Web wire key sets equal Core OpenAPI schemas', () => {
     ...TARGETED_WIRE_KEYS,
     ...(hasUserMemoryContext ? USER_MEMORY_CONTEXT_WIRE_KEYS : {}),
     ...(hasLongDocLedger ? LONG_DOC_LEDGER_WIRE_KEYS : {}),
+    ...(hasLocalizedTerms ? LOCALIZED_TERMS_WIRE_KEYS : {}),
   };
   for (const [name, keys] of Object.entries(wireKeys)) {
     assert.ok(schemas[name], `${name} missing from Core OpenAPI`);
@@ -138,4 +145,8 @@ test('Web wire key sets equal Core OpenAPI schemas', () => {
   assert.equal(TRANSLATION_RETRIEVAL_MODES.includes('hybrid'), false);
   // knowledge_unavailable is in Core's KnowledgeErrorDetailBody enum.
   assert.ok(schemas.KnowledgeErrorDetailBody.properties.code.enum.includes('knowledge_unavailable'));
+  if (hasLocalizedTerms) {
+    assert.deepEqual([...LOCALIZED_SOURCE_LANGS], schemas.LocalizedTermsResponseBody.properties.source_lang.enum);
+    assert.ok(schemas.LocalizedTermsErrorDetailBody.properties.code.enum.includes('localized_terms_unavailable'));
+  }
 });

@@ -27,7 +27,7 @@ import {
   CAPABILITY_PROMPT_REFERENCES,
   CAPABILITY_USER_MEMORY_CONTEXT,
 } from '../../lib/knowledge-query.js';
-import { CAPABILITY_TRANSLATION_CONTEXT } from '../../lib/semantic-review.js';
+import { CAPABILITY_LOCALIZED_TERMS, CAPABILITY_TRANSLATION_CONTEXT } from '../../lib/semantic-review.js';
 import { CAPABILITY_STRUCTURE_CHECK } from '../../lib/structure-check.js';
 import { useRuntime, useRuntimeStore } from '../../lib/runtime-provider';
 import { numberLocale } from '../../lib/ui-language';
@@ -246,11 +246,19 @@ export function DocumentWorkspace() {
   const semanticRunActive = isRunActive(run, pairTranslating);
   const checkInFlight = phase === 'loading' || translating || semanticRunActive;
 
-  const lookupMatches = lookupPersisted.terms.kind === 'success'
+  const bilingualLookupMatches = lookupPersisted.terms.kind === 'success'
     ? lookupPersisted.terms.data.matches
     : lookupPersisted.terms.kind === 'loading'
       ? (lookupPersisted.terms.previous?.matches ?? null)
       : null;
+  const localizedLookupMatches = lookupPersisted.localizedTerms?.kind === 'success'
+    ? lookupPersisted.localizedTerms.data.matches
+    : lookupPersisted.localizedTerms?.kind === 'loading'
+      ? (lookupPersisted.localizedTerms.previous?.matches ?? null)
+      : null;
+  const lookupMatches = bilingualLookupMatches && localizedLookupMatches
+    ? [...bilingualLookupMatches, ...localizedLookupMatches]
+    : (bilingualLookupMatches ?? localizedLookupMatches);
   const knownOfficialTerms = useMemo(
     () => collectSessionOfficialTerms({
       reports,
@@ -584,6 +592,7 @@ export function DocumentWorkspace() {
   const structureOn = !!capabilities?.includes(CAPABILITY_STRUCTURE_CHECK);
   const semanticOn = !!capabilities?.includes('semantic-review-v1');
   const knowledgeOn = !!capabilities?.includes(CAPABILITY_KNOWLEDGE_RETRIEVAL);
+  const localizedTermsOn = !!capabilities?.includes(CAPABILITY_LOCALIZED_TERMS);
   const promptRefsOn = !!capabilities?.includes(CAPABILITY_PROMPT_REFERENCES);
   const contextOn = !!capabilities?.includes(CAPABILITY_TRANSLATION_CONTEXT);
   const longDocLedgerOn = contextOn
@@ -632,7 +641,7 @@ export function DocumentWorkspace() {
   const sharedTools: SharedToolsProps = {
     source,
     effectiveTermbaseDirection: termbase.effectiveTermbaseDirection,
-    lookupPersisted, onLookupPersistedChange: setLookupPersisted, lookupRequestManager,
+    localizedTermsOn, lookupPersisted, onLookupPersistedChange: setLookupPersisted, lookupRequestManager,
     knowledgeOn, knowledgePersisted, onKnowledgePersistedChange: setKnowledgePersisted, knowledgeRequestManager,
     onInsertTerm: insertTerm, onMoveQueryToSource: moveQueryToSource,
     termbaseEntries: termbase.termbaseEntries, onTermbaseEntriesChange: termbase.setTermbaseEntries,

@@ -70,7 +70,7 @@ try {
     return fetch(url + prefix + path, { ...options, redirect: 'manual' });
   }
   const requestsBeforeEdge = authCalls;
-  const protectedPaths = ['/', '/privacy', '/limits', '/api/meta', '/api/pool', '/api/terms?q=x', '/api/translations', '/api/reviews', '/_next/static/missing.js', '/robots.txt'];
+  const protectedPaths = ['/', '/privacy', '/limits', '/api/meta', '/api/pool', '/api/terms?q=x', '/api/terms/localized?q=x&source_lang=ja', '/api/translations', '/api/reviews', '/_next/static/missing.js', '/robots.txt'];
   for (const [index, path] of protectedPaths.entries()) {
     const response = await get(path);
     check(response.status === 403, `edge denial case ${index} returned ${response.status}`);
