@@ -22,34 +22,34 @@ const entry = (index, target, origin = 'manual', pair = null) => ({
   direction: pair ? languageDirectionOf(pair.direction) : null,
 });
 
-test('a format envelope round-trips each structured kind and rejects a tampered digest or slot list', () => {
+test('a format envelope round-trips each structured kind and rejects a tampered digest or slot list', async () => {
   const srtRaw = '\uFEFF1\r\n00:00:01,000 --> 00:00:03,500\r\n今汐\r\n\r\n2\r\n00:00:04,000 --> 00:00:06,000\r\n声骸\r\n';
   const csvRaw = 'id,zh,en\r\n1,今汐,Jinhsi\r\n2,声骸,Echo\r\n';
   const jsonRaw = '{"count":9007199254740993,"name":"今汐"}';
   const cases = [
-    [parseSrt(srtRaw).envelope, srtRaw],
-    [parseCsv(csvRaw, 'table.csv', { sourceColIndex: 1, targetColIndex: 2 }).envelope, csvRaw],
-    [parseStructuredJson(jsonRaw).envelope, jsonRaw],
+    [(await parseSrt(srtRaw)).envelope, srtRaw],
+    [(await parseCsv(csvRaw, 'table.csv', { sourceColIndex: 1, targetColIndex: 2 })).envelope, csvRaw],
+    [(await parseStructuredJson(jsonRaw)).envelope, jsonRaw],
   ];
   for (const [structured, raw] of cases) {
     const stored = formatEnvelopeOf(structured, raw);
-    const restored = restoreFormatEnvelope(stored);
+    const restored = await restoreFormatEnvelope(stored);
     assert.equal(restored.status, 'restored');
     assert.equal(restored.structured.slotCount, structured.slotCount);
-    assert.deepEqual(restored.structured.sourceSlots, structured.sourceSlots);
+    assert.equal(restored.structured.sourceSlotsSha256, structured.sourceSlotsSha256);
     assert.equal(restored.envelope.raw, raw);
-    assert.equal(restoreFormatEnvelope({ ...stored, raw_sha256: '0'.repeat(64) }).reason, 'raw_sha256');
-    assert.equal(restoreFormatEnvelope({ ...stored, source_slots_sha256: '0'.repeat(64) }).reason, 'source_slots_sha256');
-    assert.equal(restoreFormatEnvelope({ ...stored, slot_count: stored.slot_count + 1 }).reason, 'slot_count');
-    assert.equal(restoreFormatEnvelope({ ...stored, raw: `${raw}broken` }).reason, 'raw_sha256');
+    assert.equal((await restoreFormatEnvelope({ ...stored, raw_sha256: '0'.repeat(64) })).reason, 'raw_sha256');
+    assert.equal((await restoreFormatEnvelope({ ...stored, source_slots_sha256: '0'.repeat(64) })).reason, 'source_slots_sha256');
+    assert.equal((await restoreFormatEnvelope({ ...stored, slot_count: stored.slot_count + 1 })).reason, 'slot_count');
+    assert.equal((await restoreFormatEnvelope({ ...stored, raw: `${raw}broken` })).reason, 'raw_sha256');
     if (stored.columns !== null) {
-      // A column the table does not have is clamped by the parser; the envelope must not silently accept it.
-      assert.deepEqual(restoreFormatEnvelope({ ...stored, columns: { ...stored.columns, target: 99 } }), { status: 'rejected', reason: 'parse' });
-      assert.deepEqual(restoreFormatEnvelope({ ...stored, columns: { ...stored.columns, source: 99 } }), { status: 'rejected', reason: 'parse' });
+      // A column the table does not have must never be silently accepted.
+      assert.deepEqual(await restoreFormatEnvelope({ ...stored, columns: { ...stored.columns, target: 99 } }), { status: 'rejected', reason: 'parse' });
+      assert.deepEqual(await restoreFormatEnvelope({ ...stored, columns: { ...stored.columns, source: 99 } }), { status: 'rejected', reason: 'parse' });
     }
   }
-  assert.equal(restoreFormatEnvelope(null).status, 'absent');
-  assert.equal(restoreFormatEnvelope({ ...formatEnvelopeOf(cases[0][0], srtRaw), kind: 'csv' }).status, 'rejected');
+  assert.equal((await restoreFormatEnvelope(null)).status, 'absent');
+  assert.equal((await restoreFormatEnvelope({ ...formatEnvelopeOf(cases[0][0], srtRaw), kind: 'csv' })).status, 'rejected');
 });
 
 test('protection restores exact indices, relocates a unique hash, keeps an unresolvable index, and drops out-of-range entries', () => {
@@ -81,13 +81,20 @@ test('protection restores exact indices, relocates a unique hash, keeps an unres
   assert.equal(merged[0].origin, 'confirmed');
 });
 
-test('protection remaps across inserts, splits and deletes without re-anchoring another paragraph', () => {
+test('protection remaps across inserts, splits and deletes without re-anchoring another paragraph', async () => {
   const before = '一。\n\n二。\n\n三。';
   const held = addParagraphProtection([], before, [1], 'confirmed', { source: '二原文。', direction: 'en' });
   // Inserting above shifts the entry; it keeps its confirmed origin because its paragraph is unchanged.
   const inserted = remapParagraphProtection(before, '新。\n\n一。\n\n二。\n\n三。', held);
   assert.deepEqual(inserted.map(e => [e.target_index, e.origin]), [[2, 'confirmed']]);
   assert.equal(inserted[0].target_hash, held[0].target_hash);
+  // Pure insert right at the start of a protected paragraph shifts protection without marking the new paragraph manual.
+  const heldAtZero = addParagraphProtection([], '保护段。', [0], 'confirmed', { source: '原文。', direction: 'en' });
+  const prepended = remapParagraphProtection('保护段。', '新机翻。\n\n保护段。', heldAtZero, {
+    splice: { start: 0, oldEnd: 0, newEnd: 6 },
+    protectTouched: false,
+  });
+  assert.deepEqual(prepended.map(e => [e.target_index, e.origin]), [[1, 'confirmed']]);
   // Deleting a paragraph above shifts it back.
   assert.deepEqual(remapParagraphProtection(before, '二。\n\n三。', held).map(e => [e.target_index, e.origin]), [[0, 'confirmed']]);
   // Splitting the protected paragraph protects both halves, downgraded because their text changed.
@@ -105,7 +112,8 @@ test('protection remaps across inserts, splits and deletes without re-anchoring 
   assert.deepEqual(paragraphProtectionForSave([], before), []);
   assert.equal(paragraphProtectionNeeded({ formatEnvelope: null, paragraphProtection: [], untouchedMachineTargetSegments: [] }), false);
   assert.equal(paragraphProtectionNeeded({ formatEnvelope: null, paragraphProtection: [], untouchedMachineTargetSegments: [0] }), true);
-  assert.equal(paragraphProtectionNeeded({ formatEnvelope: formatEnvelopeOf(parseSrt('1\n00:00:01,000 --> 00:00:02,000\n今汐\n').envelope, '1\n00:00:01,000 --> 00:00:02,000\n今汐\n'), paragraphProtection: [] }), true);
+  const srtParsed = await parseSrt('1\n00:00:01,000 --> 00:00:02,000\n今汐\n');
+  assert.equal(paragraphProtectionNeeded({ formatEnvelope: formatEnvelopeOf(srtParsed.envelope), paragraphProtection: [] }), true);
 });
 
 test('protected paragraphs are never overwritten by automatic propagation, even when the target is machine-untouched', () => {
@@ -150,7 +158,7 @@ test('a saved v6 manuscript reopens with its skeleton and protection, keeps swit
     assert.equal(v6.format, 'wuwaterm-manuscript-v6', scenario.name);
     assert.deepEqual(v6.paragraph_protection.map(e => [e.target_index, e.origin]),
       scenario.target.split('\n\n').map((_, i) => [i, 'manual']), scenario.name);
-    const exported = doc.exportStructured();
+    const exported = await doc.exportStructured();
     assert.ok(exported, scenario.name);
 
     const reopened = createWorkbenchController();
@@ -162,7 +170,7 @@ test('a saved v6 manuscript reopens with its skeleton and protection, keeps swit
     assert.equal(snapshot.draft.source, imported.draft.source, `${scenario.name}: the bilingual manuscript is kept`);
     assert.equal(snapshot.draft.target, scenario.target, scenario.name);
     assert.equal(reopened.save().content, saved.content, `${scenario.name}: unchanged reopened bytes`);
-    assert.equal(reopened.exportStructured().content, exported.content, `${scenario.name}: lossless original-format export`);
+    assert.equal((await reopened.exportStructured()).content, exported.content, `${scenario.name}: lossless original-format export`);
   }
 
   // A column change after reopening is part of the document (dirty) and updates the saved envelope columns.
@@ -173,7 +181,7 @@ test('a saved v6 manuscript reopens with its skeleton and protection, keeps swit
   const saved = doc.save();
   const reopened = createWorkbenchController();
   await reopened.importFile(fileOf('wuwaterm-manuscript.json', saved.content));
-  const switched = reopened.setStructuredCsvColumns(0, 2, { force: true });
+  const switched = await reopened.setStructuredCsvColumns(0, 2, { force: true });
   assert.equal(switched.status, 'updated');
   const afterSwitch = reopened.getSnapshot();
   assert.deepEqual(afterSwitch.formatEnvelope.columns, { source: 0, target: 2 });
@@ -197,7 +205,7 @@ test('a tampered v6 file opens the bilingual manuscript but not the skeleton, an
   assert.equal(snapshot.draft.source, '今汐\n\n声骸');
   assert.equal(snapshot.draft.target, 'Jinhsi edited\n\nEcho edited', 'the translation is kept');
   assert.equal(snapshot.notice, 'manuscriptSkeletonRejected');
-  assert.equal(reopened.exportStructured(), null);
+  assert.equal(await reopened.exportStructured(), null);
   // The protection list survives a rejected skeleton (it does not depend on it).
   assert.equal(snapshot.paragraphProtection.length, 2);
 

@@ -1,6 +1,6 @@
 // RFC 4180 CSV/TSV tabular import/export and merge helpers for the personal termbase
-// (`wuwaterm-termbase-v1`). Reuses `parseRfc4180Rows` and `formatCsvCell` from
-// `structured-formats.ts` and `findOfficialTermCollision` from `consistency-lqa.ts`.
+// (`wuwaterm-termbase-v1`). Reuses shared WASM `parseRfc4180Rows` and `formatRfc4180Rows`
+// from `structured-formats.ts` and `findOfficialTermCollision` from `consistency-lqa.ts`.
 // Pure and in-memory only; zero React/DOM/storage/network imports.
 import {
   findOfficialTermCollision,
@@ -10,7 +10,7 @@ import {
 import { TERMBASE_LIMITS } from './generated/termbase-contract.ts';
 import {
   StructuredFormatError,
-  formatCsvCell,
+  formatRfc4180Rows,
   parseRfc4180Rows,
   type CsvRowEntry,
 } from './structured-formats.ts';
@@ -251,11 +251,7 @@ export function detectTermbaseDelimiter(body: string, filename?: string): Termba
 
 /** Truly blank physical line only: a single unquoted whitespace-only cell. Rows like `,` or `""` are NOT blank. */
 function isBlankPhysicalRow(row: CsvRowEntry): boolean {
-  return (
-    row.rawCells.length === 1
-    && row.rawCells[0]!.charCodeAt(0) !== 0x22
-    && row.values[0]!.trim().length === 0
-  );
+  return row.isBlank;
 }
 
 type ColumnMap = {
@@ -364,10 +360,10 @@ function parseKindValue(raw: string): TermbaseKind | null {
  * bilingual `zh,en` / `en,zh` headers, and headerless 2..5 column tables.
  * Fails closed with exact 1-based line numbers and reasons for invalid rows.
  */
-export function parseTermbaseCsvBytes(
+export async function parseTermbaseCsvBytes(
   bytes: Uint8Array,
   options: ParseTermbaseCsvOptions = {},
-): ParseTermbaseCsvResult {
+): Promise<ParseTermbaseCsvResult> {
   if (bytes.byteLength > MAX_TERMBASE_BYTES) {
     return { ok: false, errorCode: 'csv_too_large', rowErrors: [], totalRowErrors: 0 };
   }
@@ -381,10 +377,10 @@ export function parseTermbaseCsvBytes(
 }
 
 /** Parses a CSV/TSV personal termbase from an in-memory string. */
-export function parseTermbaseCsvText(
+export async function parseTermbaseCsvText(
   text: string,
   options: ParseTermbaseCsvOptions = {},
-): ParseTermbaseCsvResult {
+): Promise<ParseTermbaseCsvResult> {
   if (new TextEncoder().encode(text).byteLength > MAX_TERMBASE_BYTES) {
     return { ok: false, errorCode: 'csv_too_large', rowErrors: [], totalRowErrors: 0 };
   }
@@ -395,11 +391,54 @@ export function parseTermbaseCsvText(
   }
 
   const delimiter = options.delimiter ?? detectTermbaseDelimiter(body, options.filename);
+  // UTF-8 JSON FFI cannot carry lone UTF-16 surrogates (serde_json rejects \uD800..\uDFFF);
+  // detect them before crossing the WASM boundary and report their exact 1-based physical line.
+  const surrogateErrors: TermbaseCsvRowError[] = [];
+  let surrogateTotal = 0;
+  let physLine = 1;
+  for (let idx = 0; idx < body.length; idx += 1) {
+    const code = body.charCodeAt(idx);
+    if (code === 0x0a) {
+      physLine += 1;
+      continue;
+    }
+    if (code === 0x0d) {
+      physLine += 1;
+      if (body.charCodeAt(idx + 1) === 0x0a) idx += 1;
+      continue;
+    }
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = idx + 1 < body.length ? body.charCodeAt(idx + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        idx += 1;
+        continue;
+      }
+      surrogateTotal += 1;
+      if (surrogateErrors.length < MAX_CSV_ROW_ERRORS) {
+        surrogateErrors.push({ line: physLine, field: 'row', reason: 'lone_surrogate' });
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      surrogateTotal += 1;
+      if (surrogateErrors.length < MAX_CSV_ROW_ERRORS) {
+        surrogateErrors.push({ line: physLine, field: 'row', reason: 'lone_surrogate' });
+      }
+    }
+  }
+  if (surrogateTotal > 0) {
+    return {
+      ok: false,
+      errorCode: 'csv_row_errors',
+      delimiter,
+      rowErrors: surrogateErrors,
+      totalRowErrors: surrogateTotal,
+    };
+  }
+
   let rows: CsvRowEntry[];
   try {
-    rows = parseRfc4180Rows(body, delimiter).rows;
+    rows = (await parseRfc4180Rows(body, delimiter, { maxBytes: MAX_TERMBASE_BYTES })).rows;
   } catch (error) {
-    if (error instanceof StructuredFormatError) {
+    if (error instanceof StructuredFormatError && error.code === 'structured_invalid_csv') {
       return {
         ok: false,
         errorCode: 'csv_syntax_error',
@@ -631,8 +670,8 @@ export function parseTermbaseCsvText(
  * Serializes personal termbase entries to RFC 4180 CSV with UTF-8 BOM and CRLF
  * so Excel on Windows/macOS opens Chinese entries cleanly without mojibake.
  */
-export function serializeTermbaseCsv(entries: readonly TermbaseEntry[]): string {
-  const lines: string[] = ['source,target,direction,kind,note'];
+export async function serializeTermbaseCsv(entries: readonly TermbaseEntry[]): Promise<string> {
+  const rows: string[][] = [['source', 'target', 'direction', 'kind', 'note']];
   for (let i = 0; i < entries.length; i += 1) {
     const e = entries[i]!;
     const fields = [e.source, e.target, e.direction, e.kind, e.note];
@@ -641,9 +680,9 @@ export function serializeTermbaseCsv(entries: readonly TermbaseEntry[]): string 
       if (bad === 'nul_char') throw new TermbaseError('termbase_nul', `entries[${i}]`);
       if (bad === 'lone_surrogate') throw new TermbaseError('termbase_surrogate', `entries[${i}]`);
     }
-    lines.push(fields.map(val => formatCsvCell(val, ',')).join(','));
+    rows.push(fields);
   }
-  return `\uFEFF${lines.join('\r\n')}\r\n`;
+  return formatRfc4180Rows(rows, ',', { eol: '\r\n', includeBom: true, trailingNewline: true });
 }
 
 function termbaseMergeKey(entry: Pick<TermbaseEntry, 'direction' | 'source'>): string {

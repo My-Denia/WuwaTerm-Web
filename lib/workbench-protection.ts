@@ -27,16 +27,16 @@ export function languageDirectionOf(direction: Direction): 'en-zh' | 'zh-en' {
 }
 
 /** The envelope a structured skeleton is persisted as. `raw` is the exact imported file text (BOM included). */
-export function formatEnvelopeOf(envelope: StructuredFormatEnvelope, raw: string): FormatEnvelopeV6 {
+export function formatEnvelopeOf(envelope: StructuredFormatEnvelope, raw = envelope.raw): FormatEnvelopeV6 {
   return {
     kind: envelope.kind,
     raw,
     columns: envelope.kind === 'csv' || envelope.kind === 'tsv'
       ? { source: envelope.sourceColIndex, target: envelope.targetColIndex >= 0 ? envelope.targetColIndex : null }
       : null,
-    raw_sha256: textSha256(raw),
+    raw_sha256: raw === envelope.raw ? envelope.rawSha256 : textSha256(raw),
     slot_count: envelope.slotCount,
-    source_slots_sha256: sourceSlotsSha256(envelope.sourceSlots),
+    source_slots_sha256: envelope.sourceSlotsSha256,
   };
 }
 
@@ -53,27 +53,27 @@ export type FormatEnvelopeRestore =
  * already checked by the container reader; anything that does not reproduce exactly is rejected here, so the caller can keep
  * the bilingual manuscript and disable only the original-format export skeleton.
  */
-export function restoreFormatEnvelope(stored: unknown): FormatEnvelopeRestore {
+export async function restoreFormatEnvelope(stored: unknown): Promise<FormatEnvelopeRestore> {
   if (stored === null || stored === undefined) return { status: 'absent' };
   if (!validFormatEnvelope(stored)) return { status: 'rejected', reason: 'parse' };
   const envelope = stored as FormatEnvelopeV6;
   if (textSha256(envelope.raw) !== envelope.raw_sha256) return { status: 'rejected', reason: 'raw_sha256' };
   let structured: StructuredFormatEnvelope;
   try {
-    if (envelope.kind === 'srt') structured = parseSrt(envelope.raw).envelope;
-    else if (envelope.kind === 'json') structured = parseStructuredJson(envelope.raw).envelope;
+    if (envelope.kind === 'srt') structured = (await parseSrt(envelope.raw)).envelope;
+    else if (envelope.kind === 'json') structured = (await parseStructuredJson(envelope.raw)).envelope;
     else {
       if (envelope.columns === null) return { status: 'rejected', reason: 'parse' };
       const options = { sourceColIndex: envelope.columns.source, targetColIndex: envelope.columns.target ?? -1 };
       structured = envelope.kind === 'csv'
-        ? parseCsv(envelope.raw, 'table.csv', options).envelope
-        : parseTsv(envelope.raw, 'table.tsv', options).envelope;
+        ? (await parseCsv(envelope.raw, 'table.csv', options)).envelope
+        : (await parseTsv(envelope.raw, 'table.tsv', options)).envelope;
     }
   } catch {
     return { status: 'rejected', reason: 'parse' };
   }
   if (structured.slotCount !== envelope.slot_count) return { status: 'rejected', reason: 'slot_count' };
-  // A column outside the table is silently clamped by the parser; the envelope must name the columns it really used.
+  // A column outside the table is clamped or rejected by the parser; the envelope must name the columns it really used.
   if (envelope.columns !== null) {
     if (structured.kind !== 'csv' && structured.kind !== 'tsv') return { status: 'rejected', reason: 'parse' };
     const effectiveTarget = structured.targetColIndex >= 0 ? structured.targetColIndex : null;
@@ -81,7 +81,7 @@ export function restoreFormatEnvelope(stored: unknown): FormatEnvelopeRestore {
       return { status: 'rejected', reason: 'parse' };
     }
   }
-  if (sourceSlotsSha256(structured.sourceSlots) !== envelope.source_slots_sha256) {
+  if (structured.sourceSlotsSha256 !== envelope.source_slots_sha256) {
     return { status: 'rejected', reason: 'source_slots_sha256' };
   }
   return { status: 'restored', envelope, structured };
@@ -291,7 +291,9 @@ export function remapParagraphProtection(
     }
     // Touched by the splice: a covering protected paragraph keeps protection here, downgraded to manual.
     const covered = protectedBefore.some(before => {
-      const mappedStart = before.start <= splice.start ? before.start : before.start + delta;
+      const mappedStart = (pureInsert ? before.start < splice.start : before.start <= splice.start)
+        ? before.start
+        : before.start + delta;
       const mappedEnd = before.end <= splice.start ? before.end : before.end + delta;
       return paragraph.end > mappedStart && paragraph.start < mappedEnd;
     });

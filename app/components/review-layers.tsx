@@ -523,11 +523,10 @@ export function ConsistencyLqaLayer({
                   type="button"
                   className="secondary-button"
                   onClick={() => {
-                    const out = doc.propagateConsistencyFix(
+                    void doc.propagateConsistencyFix(
                       { kind: 'source_rendering_inconsistency', source: issue.source, chosenTarget: variant.display },
                       { officialTerms },
-                    );
-                    recordOutcome(issue.source, variant.display, out);
+                    ).then(out => recordOutcome(issue.source, variant.display, out));
                   }}
                 >
                   {fill(c.unifyTo, { target: variant.display })}
@@ -566,7 +565,7 @@ export function ConsistencyLqaLayer({
           type="button"
           className="secondary-button"
           onClick={() => {
-            const out = doc.propagateConsistencyFix(
+            void doc.propagateConsistencyFix(
               {
                 kind: 'termbase_drift',
                 entryId: issue.entryId,
@@ -576,8 +575,7 @@ export function ConsistencyLqaLayer({
                 entryKind: issue.entryKind,
               },
               { officialTerms },
-            );
-            recordOutcome(issue.source, issue.expectedTarget, out);
+            ).then(out => recordOutcome(issue.source, issue.expectedTarget, out));
           }}
         >
           {fill(c.applyTermbase, { target: issue.expectedTarget })}

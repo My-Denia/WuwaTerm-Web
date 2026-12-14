@@ -9,6 +9,7 @@ import {
 } from '../../lib/consistency-lqa';
 import { downloadFile } from '../../lib/download-file';
 import { fill, msg } from '../../lib/messages';
+import { warmupTextKernel } from '../../lib/structure-worker-client';
 import {
   MAX_TERMBASE_BYTES, MAX_TERMBASE_ENTRIES, MATCH_TEXT_LIMIT, TERMBASE_DIRECTION_VALUES, TERMBASE_FORMAT, TERMBASE_KIND_VALUES,
   TermbaseError, matchTermbase, nextEntryId, parseTermbaseBytes, serializeTermbase, termbaseNow, validateTermbase,
@@ -110,6 +111,17 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
   const fileBox = useRef<HTMLInputElement>(null);
   const sourceInput = useRef<HTMLInputElement>(null);
   const targetInput = useRef<HTMLInputElement>(null);
+  const importAttemptRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  useEffect(() => {
+    if (open) warmupTextKernel();
+  }, [open]);
 
   useEffect(() => {
     if (!draftSeed || draftSeed.key === seenSeed) return;
@@ -255,12 +267,15 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
 
   async function importFile(file?: File) {
     if (!file) return;
+    const attempt = ++importAttemptRef.current;
     setPending(null);
     try {
       if (file.size > MAX_TERMBASE_BYTES) throw new TermbaseError('termbase_too_large', `${file.size} bytes`);
       const bytes = new Uint8Array(await file.arrayBuffer());
+      if (!mountedRef.current || importAttemptRef.current !== attempt) return;
       if (shouldParseAsCsv(file, bytes)) {
-        const parsed = parseTermbaseCsvBytes(bytes, { filename: file.name });
+        const parsed = await parseTermbaseCsvBytes(bytes, { filename: file.name });
+        if (!mountedRef.current || importAttemptRef.current !== attempt) return;
         if (!parsed.ok) {
           reportCsvFailure(parsed);
           return;
@@ -271,6 +286,7 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
       const termbase = parseTermbaseBytes(bytes);
       if (entries.length > 0) { setPending(termbase); setFeedback(null); } else applyImport(termbase);
     } catch (error) {
+      if (!mountedRef.current || importAttemptRef.current !== attempt) return;
       failure(errorText(error));
     }
   }
@@ -285,12 +301,15 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
     }
   }
 
-  function exportCsvFile() {
+  async function exportCsvFile() {
+    const snapshotEntries = entries;
     try {
-      const text = serializeTermbaseCsv(entries);
+      const text = await serializeTermbaseCsv(snapshotEntries);
+      if (!mountedRef.current) return;
       downloadFile('wuwaterm-termbase.csv', text, 'text/csv;charset=utf-8');
-      notice(fill(t.notices.exportedCsv, { n: entries.length }));
+      notice(fill(t.notices.exportedCsv, { n: snapshotEntries.length }));
     } catch (error) {
+      if (!mountedRef.current) return;
       failure(errorText(error));
     }
   }
@@ -363,7 +382,7 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
       <div className="my-terms-actions">
         <button type="button" className="secondary-button" onClick={() => fileBox.current?.click()}>{t.importButton}</button>
         <button type="button" className="secondary-button" onClick={exportFile}>{t.exportButton}</button>
-        <button type="button" className="secondary-button" onClick={exportCsvFile}>{t.exportCsvButton}</button>
+        <button type="button" className="secondary-button" onClick={() => void exportCsvFile()}>{t.exportCsvButton}</button>
       </div>
       <input ref={fileBox} className="visually-hidden" type="file" tabIndex={-1} accept=".json,.csv,.tsv,application/json,text/csv,text/tab-separated-values" aria-label={t.importAria}
         onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; void importFile(file); }} />

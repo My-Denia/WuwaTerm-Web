@@ -6,6 +6,7 @@ import {
   scanConsistencyLqa,
   type ConsistencyScanResult,
 } from '../../lib/consistency-lqa';
+import { warmupTextKernel } from '../../lib/structure-worker-client';
 import {
   FILTERS, filterFindings, findingVerdictCounts, reconcileActiveId,
 } from '../../lib/review-navigation.js';
@@ -281,16 +282,42 @@ export function DocumentWorkspace() {
     [quick, deferred.draft, deferred.structure],
   );
   const layer1Summary = useMemo(() => structureSummary(layer1), [layer1]);
-  const consistencyScan = useMemo(
-    () => (quick
-      ? EMPTY_CONSISTENCY
-      : scanConsistencyLqa(deferred.draft, {
-          termbaseEntries: termbase.termbaseEntries,
-          officialTerms: knownOfficialTerms,
-          segmentPromptReferences: deferred.segmentPromptReferences,
-        })),
-    [quick, deferred.draft, deferred.segmentPromptReferences, termbase.termbaseEntries, knownOfficialTerms],
-  );
+  const [consistencyState, setConsistencyState] = useState<{
+    epoch: number;
+    result: ConsistencyScanResult;
+  } | null>(null);
+  const consistencySeqRef = useRef(0);
+  const canRunConsistency = !quick && Boolean(deferred.draft.source.trim() && deferred.draft.target.trim());
+
+  useEffect(() => {
+    if (!quick && (snapshot.structuredFormat !== null || deferred.longDocument)) {
+      warmupTextKernel();
+    }
+  }, [quick, snapshot.structuredFormat, deferred.longDocument]);
+
+  useEffect(() => {
+    if (!canRunConsistency) return;
+    const seq = ++consistencySeqRef.current;
+    const abort = new AbortController();
+    const epoch = deferred.documentEpoch;
+    void scanConsistencyLqa(deferred.draft, {
+      termbaseEntries: termbase.termbaseEntries,
+      officialTerms: knownOfficialTerms,
+      signal: abort.signal,
+    }).then(result => {
+      if (abort.signal.aborted || consistencySeqRef.current !== seq) return;
+      setConsistencyState({ epoch, result });
+    }).catch(() => {
+      // Keep prior view on transient WASM failure or abort; never fall back to HTTP.
+    });
+    return () => {
+      abort.abort();
+    };
+  }, [canRunConsistency, deferred.documentEpoch, deferred.draft, termbase.termbaseEntries, knownOfficialTerms]);
+
+  const consistencyScan = canRunConsistency && consistencyState?.epoch === deferred.documentEpoch
+    ? consistencyState.result
+    : EMPTY_CONSISTENCY;
   const deferredPairViews = useMemo(() => {
     if (quick) return EMPTY_PAIR_VIEWS;
     if (
@@ -660,12 +687,17 @@ export function DocumentWorkspace() {
           onClearDraft={() => { if (doc.clearDraft()) sourceEditor.current?.focus(); }}
           onSave={save} onSaveCompatible={() => { const out = doc.saveCompatibleCopy(); if (out) downloadFile(out.filename, out.content, out.mimeType); }} onResolveConflictsAndSave={resolveConflictsAndSave} onExportProseTxt={exportProseTxt}
           onExportTxt={() => { const out = doc.exportTxt(); downloadFile(out.filename, out.content, out.mimeType); }}
-          onExportStructured={bilingual => { const out = doc.exportStructured({ bilingual }); if (out) downloadFile(out.filename, out.content, out.mimeType); }}
+          onExportStructured={bilingual => {
+            void doc.exportStructured({ bilingual }).then(out => {
+              if (out) downloadFile(out.filename, out.content, out.mimeType);
+            });
+          }}
           onChangeStructuredColumns={(sourceCol, targetCol) => {
-            const outcome = doc.setStructuredCsvColumns(sourceCol, targetCol);
-            if (outcome.status === 'needs_confirm') {
-              setPendingImport({ kind: 'structured_columns', structured: outcome.pendingStructured });
-            }
+            void doc.setStructuredCsvColumns(sourceCol, targetCol).then(outcome => {
+              if (outcome.status === 'needs_confirm') {
+                setPendingImport({ kind: 'structured_columns', structured: outcome.pendingStructured });
+              }
+            });
           }}
           onExportResult={() => { const out = doc.exportResult(); downloadFile(out.filename, out.content, out.mimeType); }}
           onExportMarkdown={() => { const out = doc.exportMarkdown(lang); downloadFile(out.filename, out.content, out.mimeType); }}

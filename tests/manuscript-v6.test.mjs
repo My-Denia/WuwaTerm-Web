@@ -28,8 +28,8 @@ const fullSchema = JSON.parse(readFileSync(new URL('contracts/schemas/manuscript
 const v6Schema = JSON.parse(read('schema.json'));
 const v5Schema = JSON.parse(readV5('schema.json'));
 
-test('a. the generator output equals the committed bytes and cases.json indexes every fixture once', () => {
-  const files = buildFixtures();
+test('a. the generator output equals the committed bytes and cases.json indexes every fixture once', async () => {
+  const files = await buildFixtures();
   for (const [name, content] of files) assert.equal(read(name), content, name);
   const onDisk = readdirSync(dir).filter(n => n.endsWith('.json') && !['cases.json', 'schema.json'].includes(n)).sort();
   const listed = [...cases.valid, ...cases.tampered, ...cases.invalid].map(c => c.file).sort();
@@ -84,14 +84,14 @@ test('e. the frozen Web 0.4.5 reader rejects every v6 file: unsupported up to 1 
   }
 });
 
-test('f. every invalid case gets its code; a tampered digest still parses so its manuscript can open', () => {
+test('f. every invalid case gets its code; a tampered digest still parses so its manuscript can open', async () => {
   for (const c of cases.invalid) assert.equal(codeOf(parseWorkfile, read(c.file)), c.error, c.file);
   for (const c of cases.tampered) {
     const envelope = parseWorkfile(read(c.file)).format_envelope;
     const parsed = envelope.kind === 'csv'
-      ? parseCsv(envelope.raw, 'table.csv', { sourceColIndex: envelope.columns.source, targetColIndex: envelope.columns.target ?? -1 })
-      : parseSrt(envelope.raw);
-    const actual = c.check === 'raw_sha256' ? textSha256(envelope.raw) : sourceSlotsSha256(parsed.envelope.sourceSlots);
+      ? await parseCsv(envelope.raw, 'table.csv', { sourceColIndex: envelope.columns.source, targetColIndex: envelope.columns.target ?? -1 })
+      : await parseSrt(envelope.raw);
+    const actual = c.check === 'raw_sha256' ? textSha256(envelope.raw) : parsed.envelope.sourceSlotsSha256;
     assert.notEqual(actual, envelope[c.check], c.file);
     assert.equal(validFormatEnvelope(envelope), true, `${c.file}: the container shape is valid`);
   }
@@ -138,9 +138,13 @@ test('i. duplicate keys in a v6 text are rejected before JSON.parse can hide one
   // A repeated dangerous key is a forbidden field, not merely a duplicate.
   assert.throws(() => parseWorkfile(content.replace('{"format"', '{"__proto__":{},"__proto__":{},"format"')),
     { code: 'workfile_forbidden_field' });
-  // The v6 label first and v5 last must not skip the scan.
+  // The v6 label first and v5 last must not skip the scan, nor may an escaped \u0036 bypass it.
   assert.throws(() => parseWorkfile(`{"format":"wuwaterm-manuscript-v6","format":"wuwaterm-manuscript-v5",${content.slice(1)}`),
     { code: 'workfile_invalid_content' });
+  const escapedV6 = content
+    .replace('"wuwaterm-manuscript-v6"', '"wuwaterm-manuscript-v\\u0036"')
+    .replace('"slot_count":', '"slot_count":9,"slot_count":');
+  assert.throws(() => parseWorkfile(escapedV6), { code: 'workfile_invalid_content' });
   // Depth 16 (the safeTree limit) is legal for the key scanner: the error is the progress check, never too_deep.
   const deep = JSON.parse(content);
   deep.progress.completed = [JSON.parse('['.repeat(14) + ']'.repeat(14))];

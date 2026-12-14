@@ -568,12 +568,18 @@ export function convertLinesToParagraphs(host: WorkbenchHost, scope?: { side: 's
  * locatable affected segments as a single atomic undo step. Never mutates or pushes undo
  * when zero segments can be safely replaced.
  */
-export function propagateConsistencyFix(
+export async function propagateConsistencyFix(
   host: WorkbenchHost,
   request: ConsistencyPropagationRequest,
   options: { officialTerms?: OfficialTermIndex | readonly KnownOfficialTerm[] | null } = {},
-): ConsistencyPropagationResult {
+): Promise<ConsistencyPropagationResult> {
   const state = host.getState();
+  const mineGen = host.rt.docGeneration;
+  const mineEpoch = host.rt.documentEpoch;
+  const expectedDraft = state.draft;
+  const expectedTermbase = host.currentTermbaseEntries();
+  const expectedProtection = state.paragraphProtection;
+  const expectedStructured = state.structuredFormat;
   const officialTerms = options.officialTerms !== undefined
     ? options.officialTerms
     : collectSessionOfficialTerms({
@@ -583,11 +589,29 @@ export function propagateConsistencyFix(
         segmentPromptReferences: state.segmentPromptReferences,
       });
 
-  const plan = planConsistencyPropagation(state.draft, request, {
-    termbaseEntries: host.currentTermbaseEntries(),
+  const plan = await planConsistencyPropagation(expectedDraft, request, {
+    termbaseEntries: expectedTermbase,
     officialTerms,
-    segmentPromptReferences: state.segmentPromptReferences,
   });
+
+  // Revalidate document, termbase, protection, and structured state after async WASM call.
+  const live = host.getState();
+  if (
+    host.rt.disposed
+    || host.rt.docGeneration !== mineGen
+    || host.rt.documentEpoch !== mineEpoch
+    || live.draft !== expectedDraft
+    || live.paragraphProtection !== expectedProtection
+    || live.structuredFormat !== expectedStructured
+    || host.currentTermbaseEntries() !== expectedTermbase
+  ) {
+    return {
+      applied: 0,
+      skipped: 0,
+      appliedSegments: [],
+      skippedSegments: [],
+    };
+  }
 
   if (plan.patches.length === 0) {
     return {
@@ -598,7 +622,7 @@ export function propagateConsistencyFix(
     };
   }
 
-  const applied = applyConsistencyPatchesToDraft(state.draft, plan.patches);
+  const applied = applyConsistencyPatchesToDraft(live.draft, plan.patches);
   if (applied.appliedCount === 0) {
     return {
       applied: 0,
