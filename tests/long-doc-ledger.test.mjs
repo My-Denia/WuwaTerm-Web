@@ -6,12 +6,10 @@ import test from 'node:test';
 import {
   CAPABILITY_LONG_DOC_LEDGER,
   CAPABILITY_USER_MEMORY_CONTEXT,
-  DOCUMENT_ANCHOR_ENTITY_PROFILE_PRONOUNS,
-  DOCUMENT_ANCHOR_RENDERING_AUTHORITIES,
 } from '../lib/knowledge-query.js';
 import {
   CAPABILITY_TRANSLATION_CONTEXT,
-  KNOWN_CAPABILITIES,
+  projectCapabilities,
   projectDocumentAnchorForCore,
   validTranslationContext,
 } from '../lib/semantic-review.js';
@@ -54,11 +52,11 @@ function makeUpstream({ capabilities = [] } = {}) {
 
 const pair = (i, side = 10) => ({ source: `source-${i}`.padEnd(side, 's'), target: `target-${i}`.padEnd(side, 't') });
 
-test('long-doc-ledger-v1 is a known capability with the published enums', () => {
-  assert.equal(CAPABILITY_LONG_DOC_LEDGER, 'long-doc-ledger-v1');
-  assert.ok(KNOWN_CAPABILITIES.includes(CAPABILITY_LONG_DOC_LEDGER));
-  assert.deepEqual([...DOCUMENT_ANCHOR_RENDERING_AUTHORITIES], ['human', 'auto']);
-  assert.deepEqual([...DOCUMENT_ANCHOR_ENTITY_PROFILE_PRONOUNS], ['', 'he', 'she', 'it', 'they']);
+test('long-doc-ledger-v1 survives capability projection and unknown names are dropped', () => {
+  assert.deepEqual(
+    projectCapabilities({ capabilities: [CAPABILITY_LONG_DOC_LEDGER, 'future-v9'], request_id: 'r1' }),
+    { capabilities: [CAPABILITY_LONG_DOC_LEDGER], request_id: 'r1' },
+  );
 });
 
 test('validTranslationContext accepts the long-doc-ledger anchor at its widened bounds', () => {
@@ -145,6 +143,16 @@ test('validTranslationContext rejects out-of-bounds or malformed long-doc-ledger
     { document_anchor: { entity_profiles: [{ name: 'a', pronoun: 'ze' }] } },
     { document_anchor: { entity_profiles: [{ name: 'a', address: 'x'.repeat(25) }] } },
     { document_anchor: { entity_profiles: [{ name: 'a', unknown: 'x' }] } },
+    // Untrimmed whitespace (JS `\s` plus Python's U+001C..U+001F and U+0085) is rejected on
+    // name, rendering and address, including an all-whitespace value.
+    { document_anchor: { entity_profiles: [{ name: ' 今汐' }] } },
+    { document_anchor: { entity_profiles: [{ name: '今汐 ' }] } },
+    { document_anchor: { entity_profiles: [{ name: '\u0085今汐' }] } },
+    { document_anchor: { entity_profiles: [{ name: '今汐\u001c' }] } },
+    { document_anchor: { entity_profiles: [{ name: '今汐', rendering: ' ' }] } },
+    { document_anchor: { entity_profiles: [{ name: '今汐', rendering: '\u0085Jinhsi' }] } },
+    { document_anchor: { entity_profiles: [{ name: '今汐', address: ' ' }] } },
+    { document_anchor: { entity_profiles: [{ name: '今汐', address: 'Miss ' }] } },
     // 721 total scalars: 280 base + 3 x 120 + 81.
     {
       document_anchor: {
@@ -176,10 +184,25 @@ test('projectDocumentAnchorForCore keeps the pre-ledger shape, pair cap and scal
   };
   const projected = projectDocumentAnchorForCore(counted);
   assert.deepEqual(Object.keys(projected), ['topic', 'section_heading', 'active_entities', 'established_renderings']);
+  // The breadcrumb's deepest level replaces section_heading for the pre-ledger Core.
+  assert.equal(projected.section_heading, 'Boss');
   assert.equal(projected.established_renderings.length, 6);
   assert.ok(projected.established_renderings.every(item => Object.keys(item).join(',') === 'source,target'));
-  // 17 base scalars + 6 x 20 = 137, well inside 420: the pair cap is the binding limit here.
+  // 15 base scalars + 6 x 20 = 135, well inside 420: the pair cap is the binding limit here.
   assert.deepEqual(projected.established_renderings, counted.established_renderings.slice(0, 6).map(({ source, target }) => ({ source, target })));
+
+  // A human-confirmed pair later in the list is kept before auto pairs when the old cap truncates.
+  const graded = {
+    established_renderings: [
+      ...Array.from({ length: 6 }, (_, i) => ({ ...pair(i), authority: 'auto' })),
+      { ...pair(6), authority: 'human' },
+    ],
+  };
+  assert.equal(validTranslationContext({ document_anchor: graded }), true);
+  const gradedPairs = projectDocumentAnchorForCore(graded).established_renderings;
+  assert.equal(gradedPairs.length, 6);
+  assert.deepEqual(gradedPairs[0], { source: pair(6).source, target: pair(6).target });
+  assert.deepEqual(gradedPairs.slice(1), Array.from({ length: 5 }, (_, i) => ({ source: pair(i).source, target: pair(i).target })));
 
   const wide = {
     topic: 'Guide',
@@ -194,7 +217,12 @@ test('projectDocumentAnchorForCore keeps the pre-ledger shape, pair cap and scal
   assert.equal(projectDocumentAnchorForCore(null), null);
   assert.deepEqual(
     projectDocumentAnchorForCore({ section_path: ['Only', 'Path'] }),
-    {},
+    { section_heading: 'Path' },
+  );
+  // An empty breadcrumb keeps an explicit section_heading (pre-ledger behaviour).
+  assert.deepEqual(
+    projectDocumentAnchorForCore({ section_path: [], section_heading: 'Combat' }),
+    { section_heading: 'Combat' },
   );
 });
 
@@ -239,6 +267,7 @@ test('BFF forwards the long-doc anchor to a long-doc Core and projects it for an
       before: context.before,
       document_anchor: {
         topic: 'Guide',
+        section_heading: 'Boss',
         active_entities: ['Jinhsi'],
         established_renderings: [
           { source: '主C', target: 'main DPS' },
