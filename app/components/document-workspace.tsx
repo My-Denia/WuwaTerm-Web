@@ -18,7 +18,12 @@ import { downloadFile } from '../../lib/download-file';
 import { scalarLength } from '../../lib/editor-coords';
 import { isAmbiguousMention, isLong, sessionReviewFeatures } from '../../lib/long-review';
 import { judgedReport, layerTwoCounts, layerTwoRows, structureSummary, structureViews } from '../../lib/structure-layer';
-import { CAPABILITY_KNOWLEDGE_RETRIEVAL, CAPABILITY_PROMPT_REFERENCES } from '../../lib/knowledge-query.js';
+import {
+  CAPABILITY_KNOWLEDGE_RETRIEVAL,
+  CAPABILITY_LONG_DOC_LEDGER,
+  CAPABILITY_PROMPT_REFERENCES,
+  CAPABILITY_USER_MEMORY_CONTEXT,
+} from '../../lib/knowledge-query.js';
 import { CAPABILITY_TRANSLATION_CONTEXT } from '../../lib/semantic-review.js';
 import { CAPABILITY_STRUCTURE_CHECK } from '../../lib/structure-check.js';
 import { useRuntime, useRuntimeStore } from '../../lib/runtime-provider';
@@ -509,6 +514,9 @@ export function DocumentWorkspace() {
   const knowledgeOn = !!capabilities?.includes(CAPABILITY_KNOWLEDGE_RETRIEVAL);
   const promptRefsOn = !!capabilities?.includes(CAPABILITY_PROMPT_REFERENCES);
   const contextOn = !!capabilities?.includes(CAPABILITY_TRANSLATION_CONTEXT);
+  const longDocLedgerOn = contextOn
+    && !!capabilities?.includes(CAPABILITY_USER_MEMORY_CONTEXT)
+    && !!capabilities?.includes(CAPABILITY_LONG_DOC_LEDGER);
   const { ambiguousTotal, termTotal } = useMemo(() => {
     let ambiguous = judged?.ambiguous.length ?? 0;
     let terms = judged?.report.findings.length ?? 0;
@@ -664,7 +672,7 @@ export function DocumentWorkspace() {
         {!quick && <WorkspaceInspector
           lang={lang} doc={doc} snapshot={snapshot} pool={pool} inspectorTab={inspectorTab}
           onSelectTab={selectInspectorTab} reviewBadgeCount={reviewBadgeCount} reconciled={reconciled}
-          readyCount={ready.length} structureOn={structureOn} semanticOn={semanticOn}
+          readyCount={ready.length} structureOn={structureOn} semanticOn={semanticOn} longDocLedgerOn={longDocLedgerOn}
           layer1Summary={layer1Summary} consistencyScan={consistencyScan} layer2={layer2} termTotal={termTotal} ambiguousTotal={ambiguousTotal}
           styleOn={styleOn} onStyleChange={setStyleOn} onJumpTo={jumpTo} termTrack={termTrack}
           onPromoteToTermbase={termbase.promoteToTermbase} onActiveSemanticChange={setActiveSemanticId}

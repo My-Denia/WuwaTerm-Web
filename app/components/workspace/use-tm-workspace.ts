@@ -387,6 +387,7 @@ export function useTmWorkspace(options: {
     doc.recordTranslationBaseline(direction, segmentSource, {
       targetText: confirmedTarget,
       promptReferences: existing?.promptReferences ?? null,
+      origin: 'human',
     });
   }, [doc]);
 

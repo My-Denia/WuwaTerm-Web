@@ -3,6 +3,10 @@
 import {
   createEstablishedRenderingAccumulator,
   extractDocumentAnchor,
+  extractDocumentAnchorBase,
+  extractSectionPath,
+  finalizeDocumentAnchor,
+  type DocumentAnchorRenderingAuthority,
   type DocumentAnchorRenderingPayload,
   type EstablishedRenderingPromptRef,
   type EstablishedRenderingSegment,
@@ -230,7 +234,11 @@ function sameExplicitRenderings(
   if (a === b) return true;
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
-    if (a[i]!.source !== b[i]!.source || a[i]!.target !== b[i]!.target) return false;
+    if (
+      a[i]!.source !== b[i]!.source
+      || a[i]!.target !== b[i]!.target
+      || (a[i]!.authority ?? 'human') !== (b[i]!.authority ?? 'human')
+    ) return false;
   }
   return true;
 }
@@ -264,6 +272,8 @@ function projectIncrementalEstablishedRenderings(
     explicit?: readonly DocumentAnchorRenderingPayload[];
     segments: readonly EstablishedRenderingSegment[];
     currentSource: string;
+    longDocLedger?: boolean;
+    maxTotalScalars?: number;
   },
 ): DocumentAnchorRenderingPayload[] {
   const explicit = options.explicit ?? [];
@@ -284,6 +294,8 @@ function projectIncrementalEstablishedRenderings(
       if (
         prev.source !== curr.source
         || prev.target !== curr.target
+        || prev.authority !== (curr.authority ?? 'auto')
+        || prev.baselineTarget !== (curr.baselineTarget ?? null)
         || !samePromptRefs(curr.promptReferences, prev.promptReferences)
       ) {
         break;
@@ -300,7 +312,11 @@ function projectIncrementalEstablishedRenderings(
   if (!cache) {
     cache = {
       direction: options.direction,
-      explicit: explicit.map(pair => ({ source: pair.source, target: pair.target })),
+      explicit: explicit.map(pair => ({
+        source: pair.source,
+        target: pair.target,
+        authority: pair.authority ?? 'human',
+      })),
       segments: [],
       accumulator: createEstablishedRenderingAccumulator({
         direction: options.direction,
@@ -312,16 +328,24 @@ function projectIncrementalEstablishedRenderings(
 
   for (let i = matchLen; i < segments.length; i += 1) {
     const seg = segments[i]!;
-    cache.accumulator.addSegment(seg);
+    const authority: DocumentAnchorRenderingAuthority = seg.authority ?? 'auto';
+    const baselineTarget = seg.baselineTarget ?? null;
+    cache.accumulator.addSegment({ ...seg, authority, baselineTarget });
     cache.segments.push({
       source: seg.source,
       target: seg.target,
+      authority,
+      baselineTarget,
       promptReferences: seg.promptReferences ? [...seg.promptReferences] : null,
     });
   }
 
   host.rt.establishedRenderingsCache = cache;
-  return cache.accumulator.project({ currentSource: options.currentSource });
+  return cache.accumulator.project({
+    currentSource: options.currentSource,
+    longDocLedger: options.longDocLedger === true,
+    ...(options.maxTotalScalars !== undefined ? { maxTotalScalars: options.maxTotalScalars } : {}),
+  });
 }
 
 function cachedBlankDocSegments(plan: TranslateRunPlan, sc: string[]): string[] {
@@ -356,6 +380,70 @@ function cachedPartialDocSegments(plan: TranslateRunPlan, sc: string[], tailSc: 
   return cached;
 }
 
+function tmConfirmedPairKey(direction: 'en' | 'zh', sourceText: string, targetText: string): string {
+  return `${direction}\u0000${sourceText.trim()}\u0000${targetText.trim()}`;
+}
+
+function buildTmConfirmedPairSet(entries: readonly TmEntry[]): Set<string> {
+  const out = new Set<string>();
+  for (const entry of entries) {
+    out.add(tmConfirmedPairKey(entry.direction, entry.source_text, entry.target_text));
+  }
+  return out;
+}
+
+function isTargetSpanUntouchedMachine(
+  targetParagraphs: readonly { coreStart: number; coreEnd: number }[],
+  coreStart: number,
+  coreEnd: number,
+  untouchedMachineSet: ReadonlySet<number>,
+): boolean {
+  if (untouchedMachineSet.size === 0 || coreEnd <= coreStart) return false;
+  let hitCount = 0;
+  for (let i = 0; i < targetParagraphs.length; i += 1) {
+    const para = targetParagraphs[i]!;
+    if (para.coreStart >= coreEnd) break;
+    if (para.coreEnd > coreStart) {
+      hitCount += 1;
+      if (!untouchedMachineSet.has(i)) return false;
+    }
+  }
+  return hitCount > 0;
+}
+
+function classifySegmentRenderingAuthority(
+  host: WorkbenchHost,
+  direction: 'en' | 'zh',
+  segSource: string,
+  segTarget: string,
+  segIndex: number,
+  tmConfirmedSet: ReadonlySet<string>,
+  finishedSet: ReadonlySet<number>,
+  isUntouchedMachine: boolean,
+): { authority: DocumentAnchorRenderingAuthority; baselineTarget: string | null } {
+  if (
+    tmConfirmedSet.has(tmConfirmedPairKey(direction, segSource, segTarget))
+    || finishedSet.has(segIndex)
+  ) {
+    return { authority: 'human', baselineTarget: null };
+  }
+  if (isUntouchedMachine) {
+    return { authority: 'auto', baselineTarget: null };
+  }
+  const baseline = host.getTranslationBaseline(direction, segSource);
+  if (!baseline) {
+    return { authority: 'auto', baselineTarget: null };
+  }
+  if (baseline.origin === 'human') {
+    return { authority: 'human', baselineTarget: null };
+  }
+  if (baseline.targetText.trim() === segTarget.trim()) {
+    return { authority: 'auto', baselineTarget: null };
+  }
+  // Edited machine-translated segment: pass pre-edit baseline so only changed pairs become `human`.
+  return { authority: 'human', baselineTarget: baseline.targetText };
+}
+
 function collectEstablishedRenderings(
   host: WorkbenchHost,
   draft: Draft,
@@ -367,12 +455,15 @@ function collectEstablishedRenderings(
     segEntries?: readonly SegmentInput[];
     segmentPromptReferences?: Record<number, PromptReferenceRecord>;
     stagedPromptReferences?: Record<number, PromptReferenceRecord>;
+    untouchedMachineTargetSegments?: readonly number[];
+    longDocLedger?: boolean;
+    maxTotalScalars?: number;
   } = {},
 ): DocumentAnchorRenderingPayload[] {
   const explicit: DocumentAnchorRenderingPayload[] = [];
   for (const item of host.precedentItems(draft, semantic)) {
     if (item.choice === 'not_a_term' || !item.rendering || item.span.end > currentCoreStart) continue;
-    explicit.push({ source: item.span.text, target: item.rendering });
+    explicit.push({ source: item.span.text, target: item.rendering, authority: 'human' });
   }
   for (let i = Math.min(currentSegmentIndex, semantic.long.records.length) - 1; i >= 0; i -= 1) {
     const rec = semantic.long.records[i];
@@ -381,20 +472,42 @@ function collectEstablishedRenderings(
       if (c.choice !== 'official_pair' || !c.candidate) continue;
       const target = draft.direction === 'en' ? c.candidate.en : c.candidate.zh;
       if (c.source_span.text && target) {
-        explicit.push({ source: c.source_span.text, target });
+        explicit.push({ source: c.source_span.text, target, authority: 'human' });
       }
     }
   }
   const completed: EstablishedRenderingSegment[] = [];
   if (options.segEntries) {
     const refsMap = options.segmentPromptReferences ?? host.getState().segmentPromptReferences;
+    const untouchedSet = new Set<number>(options.untouchedMachineTargetSegments ?? host.getState().untouchedMachineTargetSegments);
+    const targetParagraphs = untouchedSet.size > 0 ? segmentParagraphs(draft.target) : [];
+    const tmConfirmedSet = buildTmConfirmedPairSet(host.currentTmEntries());
+    const finishedSet = new Set<number>(semantic.long.progress.completed);
     for (const entry of options.segEntries) {
       if (entry.pair.index >= currentSegmentIndex) break;
       if (entry.pair.status !== 'ready') continue;
       if (!entry.sourceCore.trim() || !entry.targetCore.trim()) continue;
+      const isUntouchedMachine = isTargetSpanUntouchedMachine(
+        targetParagraphs,
+        entry.pair.target.core_start,
+        entry.pair.target.core_end,
+        untouchedSet,
+      );
+      const { authority, baselineTarget } = classifySegmentRenderingAuthority(
+        host,
+        draft.direction,
+        entry.sourceCore,
+        entry.targetCore,
+        entry.pair.index,
+        tmConfirmedSet,
+        finishedSet,
+        isUntouchedMachine,
+      );
       completed.push({
         source: entry.sourceCore,
         target: entry.targetCore,
+        authority,
+        baselineTarget,
         promptReferences: promptRefsForSegment(
           host,
           refsMap,
@@ -411,6 +524,8 @@ function collectEstablishedRenderings(
     explicit,
     segments: completed,
     currentSource,
+    longDocLedger: options.longDocLedger === true,
+    maxTotalScalars: options.maxTotalScalars,
   });
 }
 
@@ -421,19 +536,46 @@ export function buildUserMemoryContext(
     direction: 'en' | 'zh';
     docSegments?: readonly string[];
     currentSegmentIndex?: number;
+    sectionPath?: readonly string[];
     establishedRenderings?: readonly DocumentAnchorRenderingPayload[];
+    projectEstablishedRenderings?: (maxTotalScalars: number) => DocumentAnchorRenderingPayload[];
+    longDocLedger?: boolean;
     planBasis?: TmServiceBasis | null;
   },
 ): Record<string, unknown> {
   const extra: Record<string, unknown> = {};
-  const { usePrecedents, sendUserMemoryReferences } = host.getState();
-  if (usePrecedents && options.docSegments && options.currentSegmentIndex !== undefined) {
-    const anchor = extractDocumentAnchor(
-      options.docSegments,
-      options.currentSegmentIndex,
-      options.establishedRenderings,
-    );
-    if (anchor !== null) extra.document_anchor = anchor;
+  const { usePrecedents, sendUserMemoryReferences, entityProfiles } = host.getState();
+  const longDocLedger = options.longDocLedger === true;
+  if (usePrecedents) {
+    if (options.docSegments && options.currentSegmentIndex !== undefined) {
+      const sectionPath = options.sectionPath ?? extractSectionPath(options.docSegments, options.currentSegmentIndex);
+      const base = extractDocumentAnchorBase(options.docSegments, options.currentSegmentIndex, {
+        longDocLedger,
+        sectionPath,
+        entityProfiles: longDocLedger ? entityProfiles : undefined,
+      });
+      if (base !== null) {
+        const renderings = options.projectEstablishedRenderings
+          ? options.projectEstablishedRenderings(base.remainingRenderingScalars)
+          : (options.establishedRenderings ?? []);
+        const anchor = finalizeDocumentAnchor(base, renderings, {
+          longDocLedger,
+          currentSource: options.docSegments[options.currentSegmentIndex] ?? options.coreText,
+        });
+        if (anchor !== null) extra.document_anchor = anchor;
+      }
+    } else if (longDocLedger && entityProfiles.length > 0) {
+      const anchor = extractDocumentAnchor(
+        [options.coreText],
+        0,
+        [],
+        {
+          longDocLedger: true,
+          entityProfiles,
+        },
+      );
+      if (anchor !== null) extra.document_anchor = anchor;
+    }
   }
   if (!sendUserMemoryReferences) return extra;
 
@@ -476,7 +618,7 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
     return;
   }
   const sc = chars(d.source);
-  const { contextOn, retrievalOn, userMemoryContextOn, promptRefsOn } = translationRequestFlags(state.capabilities, state.includePromptReferences);
+  const { contextOn, retrievalOn, userMemoryContextOn, longDocLedgerOn, promptRefsOn } = translationRequestFlags(state.capabilities, state.includePromptReferences);
   let coreText = '';
   let contextPayload: Record<string, unknown> = {};
   if (step.kind === 'blank') {
@@ -492,32 +634,36 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
       const userMemory = userMemoryContextOn
         ? (() => {
             const docSegments = cachedBlankDocSegments(plan, sc);
-            let establishedRenderings: DocumentAnchorRenderingPayload[] = [];
-            if (state.usePrecedents && item.index > 0) {
-              const completed: EstablishedRenderingSegment[] = [];
-              for (let i = 0; i < item.index; i += 1) {
-                const segSource = docSegments[i] ?? '';
-                const segTarget = (plan.pieces[i] ?? '').trim();
-                if (!segSource.trim() || !segTarget) continue;
-                completed.push({
-                  source: segSource,
-                  target: segTarget,
-                  promptReferences: plan.stepPromptReferences?.[i]
-                    ?? promptRefsForSegment(host, state.segmentPromptReferences, i, segSource, plan.direction),
-                });
-              }
-              establishedRenderings = projectIncrementalEstablishedRenderings(host, {
-                direction: plan.direction,
-                segments: completed,
-                currentSource: coreText,
-              });
-            }
             return buildUserMemoryContext(host, {
               coreText,
               direction: plan.direction,
               docSegments,
               currentSegmentIndex: item.index,
-              establishedRenderings,
+              projectEstablishedRenderings: state.usePrecedents && item.index > 0
+                ? (maxTotalScalars) => {
+                    const completed: EstablishedRenderingSegment[] = [];
+                    for (let i = 0; i < item.index; i += 1) {
+                      const segSource = docSegments[i] ?? '';
+                      const segTarget = (plan.pieces[i] ?? '').trim();
+                      if (!segSource.trim() || !segTarget) continue;
+                      completed.push({
+                        source: segSource,
+                        target: segTarget,
+                        authority: 'auto',
+                        promptReferences: plan.stepPromptReferences?.[i]
+                          ?? promptRefsForSegment(host, state.segmentPromptReferences, i, segSource, plan.direction),
+                      });
+                    }
+                    return projectIncrementalEstablishedRenderings(host, {
+                      direction: plan.direction,
+                      segments: completed,
+                      currentSource: coreText,
+                      longDocLedger: longDocLedgerOn,
+                      maxTotalScalars,
+                    });
+                  }
+                : undefined,
+              longDocLedger: longDocLedgerOn,
               planBasis: plan.tmBasis,
             });
           })()
@@ -548,43 +694,62 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
       const userMemory = userMemoryContextOn
         ? (() => {
             const { prefixSegments, prefixTargetSegments, tailSegments } = cachedPartialDocSegments(plan, sc, tailSc);
-            let establishedRenderings: DocumentAnchorRenderingPayload[] = [];
-            if (state.usePrecedents) {
-              const completed: EstablishedRenderingSegment[] = [];
-              const prefixPairCount = Math.min(prefixSegments.length, prefixTargetSegments.length);
-              for (let i = 0; i < prefixPairCount; i += 1) {
-                const segSource = prefixSegments[i] ?? '';
-                const segTarget = prefixTargetSegments[i] ?? '';
-                if (!segSource.trim() || !segTarget.trim()) continue;
-                completed.push({
-                  source: segSource,
-                  target: segTarget,
-                  promptReferences: promptRefsForSegment(host, state.segmentPromptReferences, i, segSource, plan.direction),
-                });
-              }
-              for (let j = 0; j < item.index; j += 1) {
-                const segSource = tailSegments[j] ?? '';
-                const segTarget = (plan.pieces[j] ?? '').trim();
-                if (!segSource.trim() || !segTarget) continue;
-                completed.push({
-                  source: segSource,
-                  target: segTarget,
-                  promptReferences: plan.stepPromptReferences?.[j]
-                    ?? promptRefsForSegment(host, state.segmentPromptReferences, prefixSegments.length + j, segSource, plan.direction),
-                });
-              }
-              establishedRenderings = projectIncrementalEstablishedRenderings(host, {
-                direction: plan.direction,
-                segments: completed,
-                currentSource: coreText,
-              });
-            }
             return buildUserMemoryContext(host, {
               coreText,
               direction: plan.direction,
               docSegments: [...prefixSegments, ...tailSegments],
               currentSegmentIndex: prefixSegments.length + item.index,
-              establishedRenderings,
+              projectEstablishedRenderings: state.usePrecedents
+                ? (maxTotalScalars) => {
+                    const completed: EstablishedRenderingSegment[] = [];
+                    const prefixPairCount = Math.min(prefixSegments.length, prefixTargetSegments.length);
+                    const untouchedSet = new Set<number>(state.untouchedMachineTargetSegments);
+                    const tmConfirmedSet = buildTmConfirmedPairSet(host.currentTmEntries());
+                    const finishedSet = new Set<number>(state.semantic.long.progress.completed);
+                    for (let i = 0; i < prefixPairCount; i += 1) {
+                      const segSource = prefixSegments[i] ?? '';
+                      const segTarget = prefixTargetSegments[i] ?? '';
+                      if (!segSource.trim() || !segTarget.trim()) continue;
+                      const { authority, baselineTarget } = classifySegmentRenderingAuthority(
+                        host,
+                        plan.direction,
+                        segSource,
+                        segTarget,
+                        i,
+                        tmConfirmedSet,
+                        finishedSet,
+                        untouchedSet.has(i),
+                      );
+                      completed.push({
+                        source: segSource,
+                        target: segTarget,
+                        authority,
+                        baselineTarget,
+                        promptReferences: promptRefsForSegment(host, state.segmentPromptReferences, i, segSource, plan.direction),
+                      });
+                    }
+                    for (let j = 0; j < item.index; j += 1) {
+                      const segSource = tailSegments[j] ?? '';
+                      const segTarget = (plan.pieces[j] ?? '').trim();
+                      if (!segSource.trim() || !segTarget) continue;
+                      completed.push({
+                        source: segSource,
+                        target: segTarget,
+                        authority: 'auto',
+                        promptReferences: plan.stepPromptReferences?.[j]
+                          ?? promptRefsForSegment(host, state.segmentPromptReferences, prefixSegments.length + j, segSource, plan.direction),
+                      });
+                    }
+                    return projectIncrementalEstablishedRenderings(host, {
+                      direction: plan.direction,
+                      segments: completed,
+                      currentSource: coreText,
+                      longDocLedger: longDocLedgerOn,
+                      maxTotalScalars,
+                    });
+                  }
+                : undefined,
+              longDocLedger: longDocLedgerOn,
               planBasis: plan.tmBasis,
             });
           })()
@@ -626,8 +791,8 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
             direction: plan.direction,
             docSegments: segEntries.map(entry => entry.sourceCore),
             currentSegmentIndex: pairView.pair.index,
-            establishedRenderings: state.usePrecedents
-              ? collectEstablishedRenderings(
+            projectEstablishedRenderings: state.usePrecedents
+              ? (maxTotalScalars) => collectEstablishedRenderings(
                   host,
                   pairDraft,
                   state.semantic,
@@ -638,9 +803,13 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
                     segEntries,
                     segmentPromptReferences: state.segmentPromptReferences,
                     stagedPromptReferences: plan.staged?.segmentPromptReferences,
+                    untouchedMachineTargetSegments: plan.staged ? [] : state.untouchedMachineTargetSegments,
+                    longDocLedger: longDocLedgerOn,
+                    maxTotalScalars,
                   },
                 )
-              : [],
+              : undefined,
+            longDocLedger: longDocLedgerOn,
             planBasis: plan.tmBasis,
           })
         : {};
@@ -804,6 +973,7 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
     host.recordTranslationBaseline(plan.direction, coreText, {
       targetText: body.text,
       promptReferences: resolvedReferences?.items ?? null,
+      origin: 'machine',
     });
     if (staged?.segmentPromptReferences) {
       for (const rec of Object.values(staged.segmentPromptReferences)) {
@@ -811,6 +981,7 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
           host.recordTranslationBaseline(plan.direction, rec.sourceText, {
             targetText: rec.targetText,
             promptReferences: null,
+            origin: 'human',
           });
         }
       }
@@ -1302,6 +1473,7 @@ export async function startIncrementalTmTranslateRun(
         host.recordTranslationBaseline(startDraft.direction, unit.sourceText, {
           targetText: unit.targetText,
           promptReferences: null,
+          origin: 'human',
         });
       }
       const { sourceRevision: nextSourceRevision, targetRevision: nextTargetRevision } = nextDraftRevisions(
@@ -1436,15 +1608,15 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
   const precedents = state.usePrecedents
     ? selectPrecedents({ items: host.precedentItems(d, state.semantic), source: d.source, pairs: list, segmentIndex: view.pair.index })
     : [];
-  const { contextOn, retrievalOn, userMemoryContextOn, promptRefsOn } = translationRequestFlags(state.capabilities, state.includePromptReferences);
+  const { contextOn, retrievalOn, userMemoryContextOn, longDocLedgerOn, promptRefsOn } = translationRequestFlags(state.capabilities, state.includePromptReferences);
   const userMemory = userMemoryContextOn
     ? buildUserMemoryContext(host, {
         coreText: view.sCore,
         direction: d.direction,
         docSegments: segEntries.map(entry => entry.sourceCore),
         currentSegmentIndex: view.pair.index,
-        establishedRenderings: state.usePrecedents
-          ? collectEstablishedRenderings(
+        projectEstablishedRenderings: state.usePrecedents
+          ? (maxTotalScalars) => collectEstablishedRenderings(
               host,
               d,
               state.semantic,
@@ -1454,9 +1626,13 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
               {
                 segEntries,
                 segmentPromptReferences: state.segmentPromptReferences,
+                untouchedMachineTargetSegments: state.untouchedMachineTargetSegments,
+                longDocLedger: longDocLedgerOn,
+                maxTotalScalars,
               },
             )
-          : [],
+          : undefined,
+        longDocLedger: longDocLedgerOn,
       })
     : {};
   const context = contextOn
@@ -1507,6 +1683,7 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
     host.recordTranslationBaseline(d.direction, view.sCore, {
       targetText: body.text,
       promptReferences: references?.items ?? null,
+      origin: 'machine',
     });
     const buildPairRecord = (nextDraft: Draft): PromptReferenceRecord | null => {
       if (!promptRefsOn || references === null) return null;

@@ -26,6 +26,7 @@ import { MyTerms, type MyTermsPersisted, type TermbaseDraftSeed, type TermbaseEx
 import { QuickTermLookup, type QuickTermLookupPersisted, type QuickTermLookupRequestManager } from '../quick-term-lookup';
 import { ConsistencyLqaLayer, StructureLayer, StyleLayer, TargetedReviewLayer } from '../review-layers';
 import { SemanticWorkbench } from '../semantic-workbench';
+import { EntityProfilesCard } from './entity-profiles-card';
 import { SegmentFilterBar } from './segment-filter-bar';
 
 export type SharedToolsProps = {
@@ -214,6 +215,7 @@ type InspectorProps = {
   readyCount: number;
   structureOn: boolean;
   semanticOn: boolean;
+  longDocLedgerOn: boolean;
   layer1Summary: ReturnType<typeof structureSummary>;
   consistencyScan: ConsistencyScanResult;
   layer2: { listed: number; pending: number; high: number; medium: number; low: number; covered: number };
@@ -255,6 +257,7 @@ export function WorkspaceInspector({
   readyCount,
   structureOn,
   semanticOn,
+  longDocLedgerOn,
   layer1Summary,
   consistencyScan,
   layer2,
@@ -307,7 +310,9 @@ export function WorkspaceInspector({
         onClick={() => onSelectTab('terms')}
       >
         <span>{w.inspectorTerms}</span>
-        {tools.termbaseEntries.length > 0 && <span className="inspector-badge">{tools.termbaseEntries.length}</span>}
+        {(tools.termbaseEntries.length + snapshot.entityProfiles.length) > 0 && (
+          <span className="inspector-badge">{tools.termbaseEntries.length + snapshot.entityProfiles.length}</span>
+        )}
       </button>
       <button
         type="button"
@@ -401,6 +406,16 @@ export function WorkspaceInspector({
       <LookupPanel quick={false} embedded tools={tools} />
       <KnowledgePanel quick={false} embedded tools={tools} />
       <TermsPanel tools={tools} />
+      <EntityProfilesCard
+        lang={lang}
+        profiles={snapshot.entityProfiles}
+        longDocLedgerOn={longDocLedgerOn}
+        capabilitiesLoaded={snapshot.capabilities !== null}
+        resetSignal={snapshot.resetSignal}
+        onUpsert={(input, editingIndex) => doc.upsertEntityProfile(input, editingIndex)}
+        onRemove={index => doc.removeEntityProfile(index)}
+        onClear={() => doc.clearEntityProfiles()}
+      />
     </div>
     <div
       id="inspector-panel-memory"

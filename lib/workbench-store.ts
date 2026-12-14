@@ -1,12 +1,15 @@
 // Shared store types, constants, pure manuscript helpers, and internal host
 // contract for the WuwaTerm workbench controller submodules. Zero React imports.
 import type {
+  DocumentAnchorRenderingAuthority,
   DocumentAnchorRenderingPayload,
+  EntityProfile,
   EstablishedRenderingAccumulator,
   EstablishedRenderingPromptRef,
 } from './document-anchor.ts';
 import {
   CAPABILITY_KNOWLEDGE_RETRIEVAL,
+  CAPABILITY_LONG_DOC_LEDGER,
   CAPABILITY_PROMPT_REFERENCES,
   CAPABILITY_USER_MEMORY_CONTEXT,
   projectPromptReferences,
@@ -209,6 +212,11 @@ export type WorkbenchSnapshot = {
   autoPropagateOnConfirm: boolean;
   /** Session-only feedback for the most recent auto-propagation check/batch, carrying its optional single-step undo serial. */
   lastAutoPropagate: AutoPropagateFeedback | null;
+  /**
+   * Session-only character profiles for `long-doc-ledger-v1` (Core ADR 0026): at most 6 entries / 180 scalars.
+   * Automatically cleared when the manuscript is cleared or replaced; never persisted to manuscripts or browser storage.
+   */
+  entityProfiles: readonly EntityProfile[];
 };
 
 export type TranslateRunStep =
@@ -220,6 +228,7 @@ export type TranslateRunStep =
 export type TranslationBaseline = {
   targetText: string;
   promptReferences: readonly PromptReferenceItem[] | null;
+  origin?: 'machine' | 'human';
 };
 
 export type TranslateRunPlan = {
@@ -281,6 +290,8 @@ export type CommitInput = {
 export type CachedEstablishedRenderingSegment = {
   source: string;
   target: string;
+  authority: DocumentAnchorRenderingAuthority;
+  baselineTarget: string | null;
   promptReferences: readonly EstablishedRenderingPromptRef[] | null;
 };
 
@@ -551,12 +562,20 @@ export function resolvePromptReferences(
 export function translationRequestFlags(
   capabilities: readonly string[] | null,
   includePromptReferences: boolean,
-): { contextOn: boolean; retrievalOn: boolean; userMemoryContextOn: boolean; promptRefsOn: boolean } {
+): {
+  contextOn: boolean;
+  retrievalOn: boolean;
+  userMemoryContextOn: boolean;
+  longDocLedgerOn: boolean;
+  promptRefsOn: boolean;
+} {
   const contextOn = Boolean(capabilities?.includes(CAPABILITY_TRANSLATION_CONTEXT));
+  const userMemoryContextOn = contextOn && Boolean(capabilities?.includes(CAPABILITY_USER_MEMORY_CONTEXT));
   return {
     contextOn,
     retrievalOn: contextOn && Boolean(capabilities?.includes(CAPABILITY_KNOWLEDGE_RETRIEVAL)),
-    userMemoryContextOn: contextOn && Boolean(capabilities?.includes(CAPABILITY_USER_MEMORY_CONTEXT)),
+    userMemoryContextOn,
+    longDocLedgerOn: userMemoryContextOn && Boolean(capabilities?.includes(CAPABILITY_LONG_DOC_LEDGER)),
     promptRefsOn: Boolean(capabilities?.includes(CAPABILITY_PROMPT_REFERENCES) && includePromptReferences),
   };
 }
