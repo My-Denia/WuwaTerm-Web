@@ -378,6 +378,27 @@ test('WorkbenchController fails closed on paragraph mismatch (no silent shift) a
   srtDoc.editText('target', 'AA\n\nCC');
   assert.equal(srtDoc.exportStructured(), null);
   assert.equal(srtDoc.getSnapshot().error?.code, 'structured_export_alignment_mismatch');
+
+  // Counterexample 1: deleting B and appending D keeps paragraph count at 3, but source slot identities changed -> must fail closed!
+  const identityDoc = createWorkbenchController({
+    post: async () => { throw new Error('unexpected network call'); },
+  });
+  await identityDoc.importFile(fileFromText('abc.json', '{"a": "A", "b": "B", "c": "C"}'));
+  identityDoc.editText('source', 'A\n\nC\n\nD');
+  identityDoc.editText('target', 'AA\n\nCC\n\nDD');
+  assert.equal(identityDoc.exportStructured(), null);
+  assert.equal(identityDoc.getSnapshot().error?.code, 'structured_export_alignment_mismatch');
+
+  // Counterexample 2: partially aligned CSV where user appends uncovered target paragraph DD -> must fail closed instead of silently dropping DD!
+  const partialCsvDoc = createWorkbenchController({
+    post: async () => { throw new Error('unexpected network call'); },
+  });
+  await partialCsvDoc.importFile(fileFromText('partial.csv', 'source,target\nA,AA\nB,\nC,CC\n'));
+  assert.equal(partialCsvDoc.getSnapshot().draft.alignments?.length, 3);
+  partialCsvDoc.editText('target', 'AA\n\nCC\n\nDD');
+  assert.equal(partialCsvDoc.getSnapshot().draft.alignments?.length, 3);
+  assert.equal(partialCsvDoc.exportStructured(), null);
+  assert.equal(partialCsvDoc.getSnapshot().error?.code, 'structured_export_alignment_mismatch');
 });
 
 test('WorkbenchController preserves ragged CSV metadata columns, blank lines, and protects unsaved edits on column switch', async () => {

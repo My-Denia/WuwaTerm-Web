@@ -288,6 +288,11 @@ function resolveExportSlots(
     if (liveSourceSlots.length !== expected) {
       throw new StructuredFormatError('structured_export_alignment_mismatch');
     }
+    for (let i = 0; i < expected; i += 1) {
+      if (liveSourceSlots[i] !== envelope.sourceSlots[i]) {
+        throw new StructuredFormatError('structured_export_alignment_mismatch');
+      }
+    }
   }
 
   if (alignments !== null) {
@@ -310,14 +315,38 @@ function resolveExportSlots(
       throw new StructuredFormatError('structured_export_alignment_mismatch');
     }
     const resolved: (string | null)[] = [];
+    const targetSpans: { start: number; end: number }[] = [];
     for (let i = 0; i < expected; i += 1) {
       const [pStart, pEnd] = sourceRanges[i];
       const [coreStart, coreEnd] = core(sourceChars, pStart, pEnd);
-      if (alignments[i].source.start !== coreStart || alignments[i].source.end !== coreEnd) {
+      if (
+        alignments[i].source.start !== coreStart
+        || alignments[i].source.end !== coreEnd
+        || alignments[i].source.text !== envelope.sourceSlots[i]
+      ) {
         throw new StructuredFormatError('structured_export_alignment_mismatch');
       }
       const targetSpan = alignments[i].target;
-      resolved.push(targetSpan && targetSpan.text.trim().length > 0 ? targetSpan.text : null);
+      if (targetSpan && targetSpan.text.trim().length > 0) {
+        targetSpans.push({ start: targetSpan.start, end: targetSpan.end });
+        resolved.push(targetSpan.text);
+      } else {
+        resolved.push(null);
+      }
+    }
+    // Fail closed if any non-whitespace target text sits outside the aligned target spans.
+    targetSpans.sort((a, b) => a.start - b.start);
+    const targetChars = Array.from(targetText);
+    let coveredEnd = 0;
+    for (let i = 0; i < targetSpans.length; i += 1) {
+      const span = targetSpans[i];
+      if (span.start < coveredEnd || targetChars.slice(coveredEnd, span.start).join('').trim().length > 0) {
+        throw new StructuredFormatError('structured_export_alignment_mismatch');
+      }
+      coveredEnd = span.end;
+    }
+    if (targetChars.slice(coveredEnd).join('').trim().length > 0) {
+      throw new StructuredFormatError('structured_export_alignment_mismatch');
     }
     return resolved;
   }
