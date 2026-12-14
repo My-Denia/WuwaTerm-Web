@@ -1452,6 +1452,14 @@ test('async WASM anchorExtract failure degrades safely without poisoning cache, 
 
   // 3. Revoking personal reference sharing consent while async WASM anchorExtract is in flight
   //    must strip user_glossary_references and memory_references before POST.
+  //    The TM pair stays under the 400-scalar few-shot cap, so it really is attached when consent
+  //    is on: a longer segment would make the empty values below pass even if the revocation broke.
+  const consentSeg1 = '心继续向前走。';
+  const consentSource = `${seg0}\n\n${consentSeg1}`;
+  const consentAlignments = [
+    { source: { start: 0, end: Array.from(seg0).length, text: seg0 }, target: { start: 0, end: 'Hsin: Ready.'.length, text: 'Hsin: Ready.' } },
+    { source: { start: Array.from(seg0).length + 2, end: Array.from(consentSource).length, text: consentSeg1 }, target: null },
+  ];
   const consentPosted = [];
   let releaseConsentExtract;
   const consentCtrl = createWorkbenchController({
@@ -1469,7 +1477,7 @@ test('async WASM anchorExtract failure degrades safely without poisoning cache, 
     getTmEntries: () => [{
       id: 'tm-privacy',
       direction: 'en',
-      source_text: seg1,
+      source_text: consentSeg1,
       target_text: 'Hsin kept moving forward.',
       origin: 'human_confirmed',
       updated_at: '2026-12-14T00:00:00Z',
@@ -1481,7 +1489,7 @@ test('async WASM anchorExtract failure degrades safely without poisoning cache, 
     },
   });
   consentCtrl.setSendUserMemoryReferences(true);
-  consentCtrl.edit({ source: fullSource, target: 'Hsin: Ready.', direction: 'en', alignments });
+  consentCtrl.edit({ source: consentSource, target: 'Hsin: Ready.', direction: 'en', alignments: consentAlignments });
   setSharedTextKernelClientOverride({
     anchorExtract: () => new Promise(resolve => {
       releaseConsentExtract = () => resolve({ ok: true, result: { ok: true, data: [{ headings: [], renderings: [['心', 'Hsin']], bounded: [['心', 'Hsin']] }] } });
