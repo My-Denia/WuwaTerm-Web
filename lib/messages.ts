@@ -833,7 +833,7 @@ const zh = {
     structured_no_segments: '未在文件中找到可翻译的文本条目；当前稿件未被替换。',
     structured_reserved_wuwaterm_json: '这是 WuwaTerm 专用数据文件，不能按普通键值 JSON 导入；当前稿件未被替换。',
     structured_forbidden_key: 'JSON 文件包含不允许的键名（__proto__、constructor 或 prototype）；当前稿件未被替换。',
-    structured_export_alignment_mismatch: '无法按原格式安全回填：当前原文或译文的段落数量与导入条目无法一一对应。为避免错行，已中止导出；请补齐或删除多余空行，或在「分段对应」中重新确认每段对应关系后再导出。',
+    structured_export_alignment_mismatch: '无法按原格式安全回填：当前原文或译文的段落内容、数量与导入条目无法一一对应。为避免错行，已中止导出；若修改了原文段落，请恢复导入时的原文段落（或重新导入原文件）；若仅译文分段不一致，请调整空行或在「分段对应」中重新确认每段对应关系后再导出。',
     saveFailed: '无法保存，请检查稿件内容。',
   },
   md: {
@@ -1869,7 +1869,7 @@ const en: typeof zh = {
     structured_no_segments: 'No translatable text entries were found in this file; the current manuscript was not replaced.',
     structured_reserved_wuwaterm_json: 'This is a reserved WuwaTerm data file and cannot be imported as key-value JSON; the current manuscript was not replaced.',
     structured_forbidden_key: 'The JSON file contains a disallowed key (__proto__, constructor, or prototype); the current manuscript was not replaced.',
-    structured_export_alignment_mismatch: 'Export stopped to prevent misaligned rows: the current source or translation paragraphs do not map one-to-one with the imported entries. Restore the matching paragraph count or confirm explicit segment alignments before exporting.',
+    structured_export_alignment_mismatch: 'Export stopped to prevent misaligned rows: the current source or translation paragraphs do not match the imported entries one-to-one. If you edited source paragraphs, restore the imported source text (or re-import the original file); otherwise adjust blank lines or confirm explicit segment alignments before exporting.',
     saveFailed: 'Could not save; please check the manuscript content.',
   },
   md: {
