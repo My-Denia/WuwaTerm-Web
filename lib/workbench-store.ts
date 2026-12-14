@@ -29,7 +29,7 @@ import { paragraphProtectionForSave } from './workbench-protection.ts';
 import { CAPABILITY_TRANSLATION_CONTEXT } from './semantic-review.js';
 import { longHoldsWork } from './semantic-state.js';
 import type { StructureState } from './structure-layer.ts';
-import type { StructuredFormatEnvelope } from './structured-formats.ts';
+import type { SrtQaData, SrtQaPreset, StructuredFormatEnvelope } from './structured-formats.ts';
 import type { LocalStructureChecker, StructureKernelClient } from './structure-worker-client.ts';
 import type { TermbaseEntry } from './termbase.ts';
 import type { TmServiceBasis } from './tm-live-provenance.ts';
@@ -47,6 +47,35 @@ export const MAX_CHOICES = MAX_V4_CHOICES;
 export const MAX_UNDO = 50;
 export const TYPING_COALESCE_MS = 1200;
 export const EMPTY_DRAFT: Draft = { source: '', target: '', direction: 'en', alignments: null };
+
+/**
+ * Deterministic SubRip QA (`subtitle-qa-v1`) session state. Never persisted to
+ * manuscripts, undo history, or browser storage; cleared when the document is
+ * replaced or is not an SRT file.
+ */
+export type SubtitleQaState = {
+  phase: 'idle' | 'running' | 'ready' | 'error';
+  preset: SrtQaPreset | null;
+  data: SrtQaData | null;
+  errorCode: string | null;
+  documentEpoch: number;
+  sourceRevision: number;
+  targetRevision: number;
+  draft: Draft | null;
+  structuredFormat: StructuredFormatEnvelope | null;
+};
+
+export const emptySubtitleQa = (): SubtitleQaState => ({
+  phase: 'idle',
+  preset: null,
+  data: null,
+  errorCode: null,
+  documentEpoch: 0,
+  sourceRevision: 0,
+  targetRevision: 0,
+  draft: null,
+  structuredFormat: null,
+});
 
 /**
  * Precedents are sent by default only because the Core evaluation's M′ gates
@@ -208,6 +237,8 @@ export type WorkbenchSnapshot = {
   segmentPromptReferences: Record<number, PromptReferenceRecord>;
   /** Session-only parsed structured localization skeleton (SRT/CSV/TSV/KV JSON); its persisted form is `formatEnvelope`. Never written to browser storage. */
   structuredFormat: StructuredFormatEnvelope | null;
+  /** Session-only deterministic SubRip QA (`subtitle-qa-v1`) state for the active SRT document; never persisted. */
+  subtitleQa: SubtitleQaState;
   /**
    * The persisted form of `structuredFormat` (the v6 format envelope), with its content digests computed once when the
    * skeleton was imported or its columns changed, never per keystroke. Session state; written only to a saved v6 file.
@@ -327,6 +358,9 @@ export type WorkbenchRuntimeState = {
   capabilitiesPromise: Promise<string[]> | null;
   structureAbort: AbortController | null;
   structureWorker: StructureKernelClient | null;
+  subtitleQaAbort: AbortController | null;
+  subtitleQaSeq: number;
+  proofsheetExportSeq: number;
   targetedAbort: AbortController | null;
   tmPrepareAbort: AbortController | null;
   tmPrepareGeneration: number;

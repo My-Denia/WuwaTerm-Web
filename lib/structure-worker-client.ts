@@ -1,6 +1,7 @@
 // Lazy Web Worker client and direct Node/main-thread loader for the shared Core
-// Rust WASM text kernel (`0.3.0`: `structure-check-v1`, `structured-formats-v1`,
-// `consistency-lqa-v1`, `document-anchor-extract-v1`).
+// Rust WASM text kernel (`0.4.0`: `structure-check-v1`, `structured-formats-v1`,
+// `subtitle-qa-v1`, `proofsheet-export-v1`, `consistency-lqa-v1`,
+// `document-anchor-extract-v1`).
 // Supports AbortSignal cancellation (discarding stale in-flight replies) and
 // background Worker warm-up so structured exports stay inside browser transient
 // user-activation windows. Zero React imports.
@@ -17,6 +18,7 @@ import {
   acquireFormatsDocument,
   createKernelSessions,
   exportFormatsFromSession,
+  exportProofsheetFromSession,
   lqaSnapshotKey,
   planLqaSession,
   planLqaWithSnapshot,
@@ -24,35 +26,44 @@ import {
   releaseFormatsSession,
   releaseKernelSessions,
   scanLqaSession,
+  srtQaFormatsFromSession,
 } from './kernel-sessions.ts';
 import { workbenchPath } from './ui-runtime.ts';
 import {
   CONSISTENCY_LQA_VERSION,
   DOCUMENT_ANCHOR_EXTRACT_VERSION,
+  PROOFSHEET_EXPORT_VERSION,
   SEGMENT_LIMIT,
   STRUCTURED_FORMATS_VERSION,
   STRUCTURE_CHECK_VERSION,
+  SUBTITLE_QA_VERSION,
   loadKernel,
   type AnchorHarvest,
   type AnchorSegment,
   type ColumnSelection,
   type FormatsExportData,
+  type FormatsExportProofsheetRequest,
   type FormatsExportRequest,
   type FormatsHandleExportRequest,
   type FormatsParseData,
   type FormatsParseRequest,
+  type FormatsProofsheetData,
   type FormatsResult,
+  type FormatsSrtQaRequest,
   type FormatsValidateSlotsData,
   type FormatsValidateSlotsRequest,
   type LqaPlanRequest,
   type LqaPlanWithoutExpectedTarget,
   type LqaReport,
   type LqaSnapshot,
+  type ProofsheetSelection,
   type ReviewResult,
   type Rfc4180FormatRowsData,
   type Rfc4180FormatRowsRequest,
   type Rfc4180ParseRowsData,
   type Rfc4180ParseRowsRequest,
+  type SrtQaData,
+  type SrtQaSelection,
   type StructureBatchResult,
   type StructureBatchSegmentInput,
   type WuwaTermTextKernel,
@@ -60,14 +71,16 @@ import {
 
 /** Pinned static asset path and manifest metadata for `wuwaterm_text_kernel_wasm.wasm`. */
 export const STRUCTURE_KERNEL_WASM_PATH = '/wasm/wuwaterm_text_kernel_wasm.wasm';
-export const STRUCTURE_KERNEL_VERSION = '0.3.0';
-export const STRUCTURE_KERNEL_SOURCE_COMMIT = '4d898614e021de99e1c9c848540261469036ae41';
-export const STRUCTURE_KERNEL_WASM_SHA256 = '4ca6486e298d72301c2b3d457861b1080641f80d83e30974bdc5804a1ffc6c68';
+export const STRUCTURE_KERNEL_VERSION = '0.4.0';
+export const STRUCTURE_KERNEL_SOURCE_COMMIT = '6b47a701a9128b426dbd86dcd7409ba7bb244903';
+export const STRUCTURE_KERNEL_WASM_SHA256 = 'cf376c85306d5cb44ad70952e61c833a6a77f54bd59945e4b1296598bf9e7d6c';
 export const STRUCTURE_KERNEL_TIMEOUT_MS = 10_000;
 
 export const TEXT_KERNEL_REQUIRED_CAPABILITIES = [
   STRUCTURE_CHECK_VERSION,
   STRUCTURED_FORMATS_VERSION,
+  SUBTITLE_QA_VERSION,
+  PROOFSHEET_EXPORT_VERSION,
   CONSISTENCY_LQA_VERSION,
   DOCUMENT_ANCHOR_EXTRACT_VERSION,
 ] as const;
@@ -96,6 +109,10 @@ export type StructureKernelClient = {
   formatsParse(request: FormatsParseRequest, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<FormatsParseData>>>;
   formatsExport(request: FormatsExportRequest, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<FormatsExportData>>>;
   formatsExportHandle(documentKey: string, request: FormatsHandleExportRequest, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<FormatsExportData>>>;
+  formatsSrtQa(request: FormatsSrtQaRequest, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<SrtQaData>>>;
+  formatsSrtQaHandle(documentKey: string, request: SrtQaSelection, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<SrtQaData>>>;
+  formatsExportProofsheet(request: FormatsExportProofsheetRequest, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<FormatsProofsheetData>>>;
+  formatsExportProofsheetHandle(documentKey: string, request: ProofsheetSelection, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<FormatsProofsheetData>>>;
   formatsReconfigure(documentKey: string, columns: ColumnSelection, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<FormatsParseData>>>;
   formatsRelease(documentKey?: string): void;
   formatsValidateSlots(request: FormatsValidateSlotsRequest, signal?: AbortSignal): Promise<TextKernelOutcome<FormatsResult<FormatsValidateSlotsData>>>;
@@ -304,6 +321,27 @@ export function createStructureKernelClient(options: StructureKernelClientOption
     formatsExportHandle(documentKey: string, request: FormatsHandleExportRequest, signal?: AbortSignal) {
       return send<FormatsResult<FormatsExportData>>(
         base => ({ ...base, op: 'formats_export_handle', documentKey, request }),
+        signal,
+      );
+    },
+    formatsSrtQa(request: FormatsSrtQaRequest, signal?: AbortSignal) {
+      return send<FormatsResult<SrtQaData>>(base => ({ ...base, op: 'formats_srt_qa', request }), signal);
+    },
+    formatsSrtQaHandle(documentKey: string, request: SrtQaSelection, signal?: AbortSignal) {
+      return send<FormatsResult<SrtQaData>>(
+        base => ({ ...base, op: 'formats_srt_qa_handle', documentKey, request }),
+        signal,
+      );
+    },
+    formatsExportProofsheet(request: FormatsExportProofsheetRequest, signal?: AbortSignal) {
+      return send<FormatsResult<FormatsProofsheetData>>(
+        base => ({ ...base, op: 'formats_export_proofsheet', request }),
+        signal,
+      );
+    },
+    formatsExportProofsheetHandle(documentKey: string, request: ProofsheetSelection, signal?: AbortSignal) {
+      return send<FormatsResult<FormatsProofsheetData>>(
+        base => ({ ...base, op: 'formats_export_proofsheet_handle', documentKey, request }),
         signal,
       );
     },
@@ -563,6 +601,32 @@ function toSessionExport(request: FormatsExportRequest): FormatsHandleExportRequ
   };
 }
 
+function toSessionSrtQa(request: FormatsSrtQaRequest): SrtQaSelection {
+  return {
+    target: request.target,
+    ...(request.source !== undefined ? { source: request.source } : {}),
+    ...(request.alignments !== undefined ? { alignments: request.alignments } : {}),
+    preset: request.preset,
+    ...(request.thresholds !== undefined ? { thresholds: request.thresholds } : {}),
+    ...(request.report_untranslated !== undefined ? { report_untranslated: request.report_untranslated } : {}),
+  };
+}
+
+function toSessionProofsheet(request: FormatsExportProofsheetRequest): ProofsheetSelection {
+  return {
+    target: request.target,
+    ...(request.source !== undefined ? { source: request.source } : {}),
+    ...(request.alignments !== undefined ? { alignments: request.alignments } : {}),
+    ...(request.segment_notes !== undefined ? { segment_notes: request.segment_notes } : {}),
+    ...(request.delimiter !== undefined ? { delimiter: request.delimiter } : {}),
+    ...(request.include_bom !== undefined ? { include_bom: request.include_bom } : {}),
+    ...(request.eol !== undefined ? { eol: request.eol } : {}),
+    ...(request.header_locale !== undefined ? { header_locale: request.header_locale } : {}),
+    ...(request.neutralize_formulas !== undefined ? { neutralize_formulas: request.neutralize_formulas } : {}),
+    ...(request.qa_config !== undefined ? { qa_config: request.qa_config } : {}),
+  };
+}
+
 export function wasmFormatsParse(
   request: FormatsParseRequest,
   signal?: AbortSignal,
@@ -600,6 +664,66 @@ export async function wasmFormatsExport(
   return runSharedOp(
     client => client.formatsExport(request, signal),
     kernel => kernel.formatsExport(request),
+    signal,
+  );
+}
+
+export async function wasmFormatsSrtQa(
+  request: FormatsSrtQaRequest,
+  signal?: AbortSignal,
+  documentKey?: string,
+): Promise<FormatsResult<SrtQaData>> {
+  if (documentKey) {
+    const selection = toSessionSrtQa(request);
+    try {
+      return await runSharedOp(
+        client => typeof client.formatsSrtQaHandle === 'function'
+          ? client.formatsSrtQaHandle(documentKey, selection, signal)
+          : Promise.resolve({ ok: false, reason: 'handle_miss' } as const),
+        kernel => {
+          const result = srtQaFormatsFromSession(directSessions, kernel, documentKey, selection);
+          if (!result) throw new HandleMissError();
+          return result;
+        },
+        signal,
+      );
+    } catch (error) {
+      if (!(error instanceof HandleMissError)) throw error;
+    }
+  }
+  return runSharedOp(
+    client => client.formatsSrtQa(request, signal),
+    kernel => kernel.formatsSrtQa(request),
+    signal,
+  );
+}
+
+export async function wasmFormatsExportProofsheet(
+  request: FormatsExportProofsheetRequest,
+  signal?: AbortSignal,
+  documentKey?: string,
+): Promise<FormatsResult<FormatsProofsheetData>> {
+  if (documentKey) {
+    const selection = toSessionProofsheet(request);
+    try {
+      return await runSharedOp(
+        client => typeof client.formatsExportProofsheetHandle === 'function'
+          ? client.formatsExportProofsheetHandle(documentKey, selection, signal)
+          : Promise.resolve({ ok: false, reason: 'handle_miss' } as const),
+        kernel => {
+          const result = exportProofsheetFromSession(directSessions, kernel, documentKey, selection);
+          if (!result) throw new HandleMissError();
+          return result;
+        },
+        signal,
+      );
+    } catch (error) {
+      if (!(error instanceof HandleMissError)) throw error;
+    }
+  }
+  return runSharedOp(
+    client => client.formatsExportProofsheet(request, signal),
+    kernel => kernel.formatsExportProofsheet(request),
     signal,
   );
 }

@@ -139,6 +139,7 @@ export function MyTerms({ source, direction, entries, setEntries, open: controll
           ...prev,
           seenSeed: draftSeed.key,
           pendingSeed: draftSeed,
+          feedback: null,
         };
       }
       return {

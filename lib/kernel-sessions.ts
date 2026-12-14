@@ -1,5 +1,5 @@
 // Single-slot lifetimes for the Core text kernel's stateful handles
-// (`LqaSession` and `FormatsDocument`, Web wrapper 0.3.0 / Core 0.27.0).
+// (`LqaSession` and `FormatsDocument`, Web wrapper 0.4.0 / Core 0.27.0).
 //
 // Both kernel handle tables are fixed size (16 slots), so a cache holds at most
 // one handle of each kind: acquiring a new identity frees the previous handle
@@ -15,13 +15,17 @@ import {
   type FormatsHandleExportRequest,
   type FormatsParseData,
   type FormatsParseRequest,
+  type FormatsProofsheetData,
   type FormatsResult,
   type LqaPlanSelection,
   type LqaPlanWithoutExpectedTarget,
   type LqaReport,
   type LqaSessionHandle,
   type LqaSnapshot,
+  type ProofsheetSelection,
   type ReviewResult,
+  type SrtQaData,
+  type SrtQaSelection,
   type StructuredError,
   type WuwaTermTextKernel,
 } from './wasm/index.mjs';
@@ -184,6 +188,28 @@ export function exportFormatsFromSession(
   const cached = sessions.formats;
   if (!cached || cached.kernel !== kernel || cached.key !== documentKey) return null;
   return cached.handle.export(request);
+}
+
+export function srtQaFormatsFromSession(
+  sessions: KernelSessions,
+  kernel: WuwaTermTextKernel,
+  documentKey: string,
+  request: SrtQaSelection,
+): FormatsResult<SrtQaData> | null {
+  const cached = sessions.formats;
+  if (!cached || cached.kernel !== kernel || cached.key !== documentKey) return null;
+  return cached.handle.srtQa(request);
+}
+
+export function exportProofsheetFromSession(
+  sessions: KernelSessions,
+  kernel: WuwaTermTextKernel,
+  documentKey: string,
+  request: ProofsheetSelection,
+): FormatsResult<FormatsProofsheetData> | null {
+  const cached = sessions.formats;
+  if (!cached || cached.kernel !== kernel || cached.key !== documentKey) return null;
+  return cached.handle.exportProofsheet(request);
 }
 
 export function reconfigureFormatsSession(

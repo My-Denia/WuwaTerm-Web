@@ -1,44 +1,55 @@
 // Dedicated Web Worker for off-main-thread deterministic text operations via the
-// shared Core Rust WASM text kernel (`0.3.0`: `structure-check-v1`,
-// `structured-formats-v1`, `consistency-lqa-v1`, `document-anchor-extract-v1`).
+// shared Core Rust WASM text kernel (`0.4.0`: `structure-check-v1`,
+// `structured-formats-v1`, `subtitle-qa-v1`, `proofsheet-export-v1`,
+// `consistency-lqa-v1`, `document-anchor-extract-v1`).
 // Lazily loads, verifies, and caches a single WuwaTermTextKernel instance.
 // Zero React imports.
 import {
   acquireFormatsDocument,
   createKernelSessions,
   exportFormatsFromSession,
+  exportProofsheetFromSession,
   planLqaSession,
   planLqaWithSnapshot,
   reconfigureFormatsSession,
   releaseFormatsSession,
   scanLqaSession,
+  srtQaFormatsFromSession,
 } from './kernel-sessions.ts';
 import {
   CONSISTENCY_LQA_VERSION,
   DOCUMENT_ANCHOR_EXTRACT_VERSION,
+  PROOFSHEET_EXPORT_VERSION,
   SEGMENT_LIMIT,
   STRUCTURED_FORMATS_VERSION,
   STRUCTURE_CHECK_VERSION,
+  SUBTITLE_QA_VERSION,
   loadKernel,
   type AnchorHarvest,
   type AnchorSegment,
   type ColumnSelection,
   type FormatsExportData,
+  type FormatsExportProofsheetRequest,
   type FormatsExportRequest,
   type FormatsHandleExportRequest,
   type FormatsParseData,
   type FormatsParseRequest,
+  type FormatsProofsheetData,
   type FormatsResult,
+  type FormatsSrtQaRequest,
   type FormatsValidateSlotsData,
   type FormatsValidateSlotsRequest,
   type LqaPlanWithoutExpectedTarget,
   type LqaReport,
   type LqaSnapshot,
+  type ProofsheetSelection,
   type ReviewResult,
   type Rfc4180FormatRowsData,
   type Rfc4180FormatRowsRequest,
   type Rfc4180ParseRowsData,
   type Rfc4180ParseRowsRequest,
+  type SrtQaData,
+  type SrtQaSelection,
   type StructureBatchResult,
   type StructureBatchSegmentInput,
   type WuwaTermTextKernel,
@@ -78,6 +89,10 @@ export type TextKernelWorkerRequest =
   | (TextKernelWorkerBaseRequest & { op: 'formats_parse'; request: FormatsParseRequest })
   | (TextKernelWorkerBaseRequest & { op: 'formats_export'; request: FormatsExportRequest })
   | (TextKernelWorkerBaseRequest & { op: 'formats_export_handle'; documentKey: string; request: FormatsHandleExportRequest })
+  | (TextKernelWorkerBaseRequest & { op: 'formats_srt_qa'; request: FormatsSrtQaRequest })
+  | (TextKernelWorkerBaseRequest & { op: 'formats_srt_qa_handle'; documentKey: string; request: SrtQaSelection })
+  | (TextKernelWorkerBaseRequest & { op: 'formats_export_proofsheet'; request: FormatsExportProofsheetRequest })
+  | (TextKernelWorkerBaseRequest & { op: 'formats_export_proofsheet_handle'; documentKey: string; request: ProofsheetSelection })
   | (TextKernelWorkerBaseRequest & { op: 'formats_reconfigure_handle'; documentKey: string; request: { columns: ColumnSelection } })
   | (TextKernelWorkerBaseRequest & { op: 'formats_release'; documentKey?: string })
   | (TextKernelWorkerBaseRequest & { op: 'formats_validate_slots'; request: FormatsValidateSlotsRequest })
@@ -104,6 +119,8 @@ export type TextKernelWorkerResult =
   | StructureBatchResult
   | FormatsResult<FormatsParseData>
   | FormatsResult<FormatsExportData>
+  | FormatsResult<SrtQaData>
+  | FormatsResult<FormatsProofsheetData>
   | FormatsResult<FormatsValidateSlotsData>
   | FormatsResult<Rfc4180ParseRowsData>
   | FormatsResult<Rfc4180FormatRowsData>
@@ -122,6 +139,8 @@ export type StructureKernelWorkerResponse = TextKernelWorkerResponse<StructureBa
 const REQUIRED_CAPABILITIES = [
   STRUCTURE_CHECK_VERSION,
   STRUCTURED_FORMATS_VERSION,
+  SUBTITLE_QA_VERSION,
+  PROOFSHEET_EXPORT_VERSION,
   CONSISTENCY_LQA_VERSION,
   DOCUMENT_ANCHOR_EXTRACT_VERSION,
 ] as const;
@@ -257,6 +276,18 @@ async function dispatchKernelRequest(kernel: WuwaTermTextKernel, req: TextKernel
     if (!result) throw new KernelFailure('handle_miss', 'formats document handle is not cached');
     return result;
   }
+  if (op === 'formats_srt_qa_handle') {
+    const handleReq = req as Extract<TextKernelWorkerRequest, { op: 'formats_srt_qa_handle' }>;
+    const result = srtQaFormatsFromSession(sessions, kernel, handleReq.documentKey, handleReq.request);
+    if (!result) throw new KernelFailure('handle_miss', 'formats document handle is not cached');
+    return result;
+  }
+  if (op === 'formats_export_proofsheet_handle') {
+    const handleReq = req as Extract<TextKernelWorkerRequest, { op: 'formats_export_proofsheet_handle' }>;
+    const result = exportProofsheetFromSession(sessions, kernel, handleReq.documentKey, handleReq.request);
+    if (!result) throw new KernelFailure('handle_miss', 'formats document handle is not cached');
+    return result;
+  }
   if (op === 'formats_reconfigure_handle') {
     const handleReq = req as Extract<TextKernelWorkerRequest, { op: 'formats_reconfigure_handle' }>;
     const result = reconfigureFormatsSession(sessions, kernel, handleReq.documentKey, handleReq.request.columns);
@@ -269,6 +300,12 @@ async function dispatchKernelRequest(kernel: WuwaTermTextKernel, req: TextKernel
   }
   if (op === 'formats_export') {
     return kernel.formatsExport((req as Extract<TextKernelWorkerRequest, { op: 'formats_export' }>).request);
+  }
+  if (op === 'formats_srt_qa') {
+    return kernel.formatsSrtQa((req as Extract<TextKernelWorkerRequest, { op: 'formats_srt_qa' }>).request);
+  }
+  if (op === 'formats_export_proofsheet') {
+    return kernel.formatsExportProofsheet((req as Extract<TextKernelWorkerRequest, { op: 'formats_export_proofsheet' }>).request);
   }
   if (op === 'formats_validate_slots') {
     return kernel.formatsValidateSlots((req as Extract<TextKernelWorkerRequest, { op: 'formats_validate_slots' }>).request);

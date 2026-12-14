@@ -8,6 +8,7 @@ import {
   type OfficialTermIndex,
 } from '../../lib/consistency-lqa';
 import { warmupTextKernel } from '../../lib/structure-worker-client';
+import { defaultSrtQaPreset, type SrtQaPreset } from '../../lib/structured-formats';
 import type { TermbaseEntry } from '../../lib/termbase';
 import {
   FILTERS, filterFindings, findingVerdictCounts, reconcileActiveId,
@@ -107,6 +108,10 @@ export function DocumentWorkspace() {
 
   const [pendingImport, setPendingImport] = useState<PendingReplacement | null>(null);
   const [styleOn, setStyleOn] = useState(false);
+  const [subtitleQaPresetChoice, setSubtitleQaPresetChoice] = useState<{ documentEpoch: number; preset: SrtQaPreset } | null>(null);
+  const subtitleQaPreset: SrtQaPreset = subtitleQaPresetChoice && subtitleQaPresetChoice.documentEpoch === snapshot.documentEpoch
+    ? subtitleQaPresetChoice.preset
+    : defaultSrtQaPreset(direction);
   const [waitTick, setWaitTick] = useState<{ since: number; now: number } | null>(null);
   useEffect(() => {
     if (!translating) return;
@@ -329,6 +334,22 @@ export function DocumentWorkspace() {
       warmupTextKernel();
     }
   }, [quick, snapshot.structuredFormat, deferred.longDocument]);
+
+  useEffect(() => {
+    if (quick || snapshot.structuredFormat?.kind !== 'srt') return;
+    const abort = new AbortController();
+    void doc.runSubtitleQa({ preset: subtitleQaPreset, signal: abort.signal });
+    return () => {
+      abort.abort();
+    };
+  }, [
+    quick,
+    doc,
+    snapshot.structuredFormat,
+    snapshot.documentEpoch,
+    deferred.draft,
+    subtitleQaPreset,
+  ]);
 
   useEffect(() => {
     if (!canRunConsistency) return;
@@ -639,7 +660,17 @@ export function DocumentWorkspace() {
     [quick, deferred, layer1, source, target, sm.layers.rules, sm.categories],
   );
 
-  const reviewBadgeCount = (layer1Summary.findings + layer1Summary.omitted) + consistencyScan.issues.length + (longDocument ? termTotal : findingCounts.actionable) + layer2.pending;
+  const subtitleQaActiveData = !quick
+    && snapshot.structuredFormat?.kind === 'srt'
+    && snapshot.subtitleQa.structuredFormat === snapshot.structuredFormat
+    && snapshot.subtitleQa.documentEpoch === snapshot.documentEpoch
+    ? snapshot.subtitleQa.data
+    : null;
+  const reviewBadgeCount = (subtitleQaActiveData?.findings.length ?? 0)
+    + (layer1Summary.findings + layer1Summary.omitted)
+    + consistencyScan.issues.length
+    + (longDocument ? termTotal : findingCounts.actionable)
+    + layer2.pending;
   const selectInspectorTab = (tab: 'review' | 'terms' | 'memory') => {
     setInspectorTab(tab);
     if (tab === 'terms') termbase.setTermbaseOpen(true);
@@ -755,6 +786,18 @@ export function DocumentWorkspace() {
               if (out) downloadFile(out.filename, out.content, out.mimeType);
             });
           }}
+          onExportProofsheet={delimiter => {
+            void doc.exportProofsheet({
+              delimiter: delimiter ?? ',',
+              headerLocale: lang === 'zh' ? 'zh' : 'en',
+              qaPreset: snapshot.structuredFormat?.kind === 'srt' ? subtitleQaPreset : undefined,
+              consistencyScan,
+              layer1,
+              lang,
+            }).then(out => {
+              if (out) downloadFile(out.filename, out.content, out.mimeType);
+            });
+          }}
           onChangeStructuredColumns={(sourceCol, targetCol) => {
             void doc.setStructuredCsvColumns(sourceCol, targetCol).then(outcome => {
               if (outcome.status === 'needs_confirm') {
@@ -769,7 +812,9 @@ export function DocumentWorkspace() {
           lang={lang} doc={doc} snapshot={snapshot} pool={pool} inspectorTab={inspectorTab}
           onSelectTab={selectInspectorTab} reviewBadgeCount={reviewBadgeCount} reconciled={reconciled}
           readyCount={ready.length} structureOn={structureOn} semanticOn={semanticOn} longDocLedgerOn={longDocLedgerOn}
-          layer1Summary={layer1Summary} consistencyScan={consistencyScan} consistencyScanError={consistencyScanError} layer2={layer2} termTotal={termTotal} ambiguousTotal={ambiguousTotal}
+          layer1Summary={layer1Summary} subtitleQaPreset={subtitleQaPreset}
+          onSubtitleQaPresetChange={next => setSubtitleQaPresetChoice({ documentEpoch: snapshot.documentEpoch, preset: next })}
+          consistencyScan={consistencyScan} consistencyScanError={consistencyScanError} layer2={layer2} termTotal={termTotal} ambiguousTotal={ambiguousTotal}
           styleOn={styleOn} onStyleChange={setStyleOn} onJumpTo={jumpTo} termTrack={termTrack}
           onPromoteToTermbase={termbase.promoteToTermbase} onActiveSemanticChange={setActiveSemanticId}
           segmentStatusRows={segmentStatusRows} segmentRowStamp={segmentRowStamp} segmentRowsStale={segmentRowsStale}

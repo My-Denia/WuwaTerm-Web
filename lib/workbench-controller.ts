@@ -18,7 +18,7 @@ import { emptyTargetedReview, isLong, sessionReviewFeatures, type RepairPreviewR
 import { initialRun } from './semantic-run.js';
 import { emptySemantic, mapSemanticEdit, reconcileState, semanticSegmentViews } from './semantic-state.js';
 import { emptyStructure } from './structure-layer.ts';
-import { releaseStructuredDocument } from './structured-formats.ts';
+import { releaseStructuredDocument, type SrtQaData } from './structured-formats.ts';
 import { createStructureKernelClient, type LocalStructureChecker } from './structure-worker-client.ts';
 import type { TermbaseEntry } from './termbase.ts';
 import type { TmServiceBasis } from './tm-live-provenance.ts';
@@ -110,6 +110,7 @@ import {
   cleanSnapshot,
   defaultClock,
   defaultUid,
+  emptySubtitleQa,
   historyEntryMatchesLive,
   isRunActive,
   liveSegmentMatchesView,
@@ -118,6 +119,7 @@ import {
   workPresent,
   type CommitInput,
   type QuickTranslation,
+  type SubtitleQaState,
   type TranslationBaseline,
   type UndoEntry,
   type WorkbenchClock,
@@ -144,15 +146,19 @@ import {
 import { postWorkbench } from './workbench-transport.ts';
 import {
   exportMarkdown as ioExportMarkdown,
+  exportProofsheet as ioExportProofsheet,
   exportProseTxt as ioExportProseTxt,
   exportResult as ioExportResult,
   exportStructured as ioExportStructured,
   exportTxt as ioExportTxt,
   importFile as ioImportFile,
   resolveConflictingChoicesAndSave as ioResolveConflictsAndSave,
+  runSubtitleQa as ioRunSubtitleQa,
   saveCompatibleCopy as ioSaveCompatibleCopy,
   saveWorkfile as ioSaveWorkfile,
   shouldConfirmImport as ioShouldConfirmImport,
+  type ExportProofsheetControllerOptions,
+  type RunSubtitleQaOptions,
 } from './workbench-workfile-io.ts';
 
 export {
@@ -174,12 +180,15 @@ export type {
   AutoPropagateResult,
   EntityProfile,
   EntityProfileValidationErrorCode,
+  ExportProofsheetControllerOptions,
   PromptReferenceCall,
   PromptReferenceEntryKind,
   PromptReferenceItem,
   PromptReferenceRecord,
   PromptReferencesData,
   QuickTranslation,
+  RunSubtitleQaOptions,
+  SubtitleQaState,
   TranslationBaseline,
   TranslationRetrievalMode,
   WorkbenchClock,
@@ -241,6 +250,9 @@ export class WorkbenchController {
       capabilitiesPromise: null,
       structureAbort: null,
       structureWorker: null,
+      subtitleQaAbort: null,
+      subtitleQaSeq: 0,
+      proofsheetExportSeq: 0,
       targetedAbort: null,
       tmPrepareAbort: null,
       tmPrepareGeneration: 0,
@@ -300,6 +312,7 @@ export class WorkbenchController {
       documentPromptReference: null,
       segmentPromptReferences: {},
       structuredFormat: null,
+      subtitleQa: emptySubtitleQa(),
       formatEnvelope: null,
       paragraphProtection: [],
       untouchedMachineTargetSegments: [],
@@ -395,6 +408,10 @@ export class WorkbenchController {
     this.rt.structureAbort = null;
     this.rt.structureWorker?.dispose();
     this.rt.structureWorker = null;
+    this.rt.subtitleQaAbort?.abort();
+    this.rt.subtitleQaAbort = null;
+    this.rt.subtitleQaSeq += 1;
+    this.rt.proofsheetExportSeq += 1;
     this.rt.targetedAbort?.abort();
     this.rt.targetedAbort = null;
     this.rt.tmPrepareAbort?.abort();
@@ -493,6 +510,7 @@ export class WorkbenchController {
     this.setState({
       alignmentInvalidations: [],
       structuredFormat: null,
+      subtitleQa: emptySubtitleQa(),
       formatEnvelope: null,
       paragraphProtection: [],
       entityProfiles: [],
@@ -526,6 +544,10 @@ export class WorkbenchController {
     this.rt.structureAbort = null;
     this.rt.structureWorker?.dispose();
     this.rt.structureWorker = null;
+    this.rt.subtitleQaAbort?.abort();
+    this.rt.subtitleQaAbort = null;
+    this.rt.subtitleQaSeq += 1;
+    this.rt.proofsheetExportSeq += 1;
     // The document the cached kernel handle belonged to is gone (or was
     // replaced); free its slot instead of leaving it to the next acquire.
     if (previousStructured && this.state.structuredFormat !== previousStructured) {
@@ -995,6 +1017,8 @@ export class WorkbenchController {
   exportProseTxt(): ExportArtifact { return ioExportProseTxt(this.host); }
   exportTxt(): ExportArtifact { return ioExportTxt(this.host); }
   exportStructured(options?: { bilingual?: boolean }): Promise<ExportArtifact | null> { return ioExportStructured(this.host, options); }
+  runSubtitleQa(options?: RunSubtitleQaOptions): Promise<SrtQaData | null> { return ioRunSubtitleQa(this.host, options); }
+  exportProofsheet(options?: ExportProofsheetControllerOptions): Promise<ExportArtifact | null> { return ioExportProofsheet(this.host, options); }
   exportResult(): ExportArtifact { return ioExportResult(this.host); }
   exportMarkdown(lang: UiLanguage = this.state.lang): ExportArtifact { return ioExportMarkdown(this.host, lang); }
 

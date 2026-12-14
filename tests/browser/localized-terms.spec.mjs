@@ -385,6 +385,7 @@ test('zh/en misses prefill My terms with right direction and refuse silent trunc
   await page.locator('.term-lookup').getByRole('button', { name: '查术语', exact: true }).click();
   await page.getByTestId('localized-add-my-term').click();
   await expect(page.getByTestId('my-terms-seed-confirm')).toBeVisible();
+  await expect(page.locator('.my-terms .my-terms-feedback')).toHaveCount(0);
   await expect(page.locator('#my-terms-source')).toHaveValue('Custom Lore Term');
   await expect(page.locator('#my-terms-target')).toHaveValue('自定设定词');
   await expect(page.locator('#my-terms-note')).toHaveValue('保留中的备注');
