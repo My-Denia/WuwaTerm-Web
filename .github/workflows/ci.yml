@@ -304,10 +304,13 @@ jobs:
           wheels=("$RUNNER_TEMP"/dist-windows-native-wheel/*.whl)
           test "${#wheels[@]}" -eq 1
           "$venv_dir/bin/python" -m pip install --force-reinstall "${wheels[0]}"
+          "$venv_dir/bin/python" -m pip install --no-deps -e ./windows-core
           "$venv_dir/bin/python" -I -B - <<'PY'
           import os
           import _wuwaterm_text_kernel as kernel
+          import wuwaterm.native_kernel as native_kernel
           assert kernel.SOURCE_COMMIT == os.environ["WUWATERM_KERNEL_SOURCE_COMMIT"], kernel.SOURCE_COMMIT
+          assert native_kernel.require_native_module() is kernel
           PY
           echo "python=$venv_dir/bin/python" >> "$GITHUB_OUTPUT"
       - run: python -m pip install -e './backend[dev]'
