@@ -1,7 +1,7 @@
 // Pure client-side lossless round-trip adapters for structured localization
 // formats (SRT subtitles, RFC 4180 CSV/TSV bilingual tables, and flat/nested
 // key-value JSON). Zero third-party dependencies, zero React imports, ES2017 safe.
-import { MAX_SEGMENTS, MAX_WORKFILE_BYTES } from './manuscript.js';
+import { MAX_SEGMENTS, MAX_WORKFILE_BYTES, validAlignments } from './manuscript.js';
 import { core, paragraphRanges } from './segmentation.ts';
 import { scalarOffset, type Alignment, type Span } from './workbench-model.ts';
 
@@ -24,7 +24,8 @@ export type StructuredFormatErrorCode =
   | 'structured_invalid_json'
   | 'structured_no_segments'
   | 'structured_reserved_wuwaterm_json'
-  | 'structured_forbidden_key';
+  | 'structured_forbidden_key'
+  | 'structured_export_alignment_mismatch';
 
 export class StructuredFormatError extends Error {
   readonly code: StructuredFormatErrorCode;
@@ -60,6 +61,7 @@ export type SrtEnvelope = {
   eol: '\r\n' | '\n';
   trailingGap: string;
   cues: SrtCueEntry[];
+  sourceSlots: string[];
   segmentCount: number;
   slotCount: number;
 };
@@ -90,12 +92,16 @@ export type CsvEnvelope = {
   targetColIndex: number;
   appendedTargetHeader: string;
   entries: CsvEntryMapping[];
+  sourceSlots: string[];
+  initialSource: string;
+  initialTarget: string;
   segmentCount: number;
   slotCount: number;
 };
 
 export type JsonLeafEntry = {
-  path: (string | number)[];
+  start: number;
+  end: number;
   originalText: string;
   slotMeta: SlotSplitMeta;
 };
@@ -104,11 +110,9 @@ export type JsonEnvelope = {
   kind: 'json';
   filename: string;
   hasBom: boolean;
-  eol: '\r\n' | '\n';
-  hasTrailingNewline: boolean;
-  indent: string | undefined;
-  root: unknown;
+  rawBody: string;
   entries: JsonLeafEntry[];
+  sourceSlots: string[];
   segmentCount: number;
   slotCount: number;
 };
@@ -123,6 +127,7 @@ export type StructuredParseResult = {
 };
 
 export type StructuredExportOptions = {
+  sourceText?: string;
   bilingual?: boolean;
   bilingualOrder?: 'target-first' | 'source-first';
   alignments?: readonly Alignment[] | null;
@@ -135,7 +140,6 @@ export type StructuredExportResult = {
   exportedCount: number;
   totalCount: number;
   untranslatedCount: number;
-  segmentMismatch: boolean;
 };
 
 const FORBIDDEN_JSON_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype']);
@@ -252,32 +256,6 @@ function reassembleSlots(slotValues: readonly string[], meta: SlotSplitMeta): st
   return restoreInternalNewlines(out, meta.internalEol);
 }
 
-/**
- * Consumes `meta.slotCount` paragraph slots from `targetSlots` starting at `cursor`.
- * When this is the final entry and extra target paragraphs exist, appends them to
- * the final slot rather than silently discarding user text.
- */
-function consumeTargetSlots(
-  targetSlots: readonly string[],
-  cursor: number,
-  meta: SlotSplitMeta,
-  totalSlotCount: number,
-): string | null {
-  const needed = meta.slotCount;
-  if (targetSlots.length === 0 || cursor >= targetSlots.length) return null;
-  const taken: string[] = [];
-  for (let s = 0; s < needed; s += 1) {
-    const idx = cursor + s;
-    if (idx >= targetSlots.length || targetSlots[idx].trim().length === 0) return null;
-    taken.push(targetSlots[idx]);
-  }
-  if (cursor + needed === totalSlotCount && targetSlots.length > totalSlotCount) {
-    const extras = targetSlots.slice(totalSlotCount);
-    taken[taken.length - 1] = `${taken[taken.length - 1]}\n${extras.join('\n')}`;
-  }
-  return reassembleSlots(taken, meta);
-}
-
 function extractParagraphTexts(text: string): string[] {
   if (!text) return [];
   const chars = Array.from(text);
@@ -289,6 +267,98 @@ function extractParagraphTexts(text: string): string[] {
     out.push(chars.slice(cs, ce).join(''));
   }
   return out;
+}
+
+/**
+ * Resolves each imported paragraph slot to its verified target string (or `null`
+ * when intentionally untranslated). Fails closed with
+ * `structured_export_alignment_mismatch` whenever source/target paragraphs or
+ * explicit alignments cannot be uniquely mapped to the imported skeleton.
+ */
+function resolveExportSlots(
+  envelope: StructuredFormatEnvelope,
+  targetText: string,
+  options: StructuredExportOptions,
+): (string | null)[] {
+  const expected = envelope.slotCount;
+  const alignments = options.alignments ?? null;
+
+  if (options.sourceText !== undefined) {
+    const liveSourceSlots = extractParagraphTexts(options.sourceText);
+    if (liveSourceSlots.length !== expected) {
+      throw new StructuredFormatError('structured_export_alignment_mismatch');
+    }
+  }
+
+  if (alignments !== null) {
+    if (alignments.length === 0) {
+      if (targetText.trim().length === 0) {
+        return new Array<string | null>(expected).fill(null);
+      }
+      throw new StructuredFormatError('structured_export_alignment_mismatch');
+    }
+    if (alignments.length !== expected) {
+      throw new StructuredFormatError('structured_export_alignment_mismatch');
+    }
+    const checkSource = options.sourceText ?? envelope.sourceSlots.join('\n\n');
+    if (!validAlignments(alignments, checkSource, targetText)) {
+      throw new StructuredFormatError('structured_export_alignment_mismatch');
+    }
+    const sourceChars = Array.from(checkSource);
+    const sourceRanges = paragraphRanges(sourceChars);
+    if (sourceRanges.length !== expected) {
+      throw new StructuredFormatError('structured_export_alignment_mismatch');
+    }
+    const resolved: (string | null)[] = [];
+    for (let i = 0; i < expected; i += 1) {
+      const [pStart, pEnd] = sourceRanges[i];
+      const [coreStart, coreEnd] = core(sourceChars, pStart, pEnd);
+      if (alignments[i].source.start !== coreStart || alignments[i].source.end !== coreEnd) {
+        throw new StructuredFormatError('structured_export_alignment_mismatch');
+      }
+      const targetSpan = alignments[i].target;
+      resolved.push(targetSpan && targetSpan.text.trim().length > 0 ? targetSpan.text : null);
+    }
+    return resolved;
+  }
+
+  if (targetText.trim().length === 0) {
+    return new Array<string | null>(expected).fill(null);
+  }
+
+  const targetSlots = extractParagraphTexts(targetText);
+  if (targetSlots.length !== expected) {
+    throw new StructuredFormatError('structured_export_alignment_mismatch');
+  }
+  return targetSlots;
+}
+
+/**
+ * Consumes `meta.slotCount` verified slots for one structured entry. If a
+ * multi-slot entry has only a subset of its internal slots translated, fails
+ * closed rather than mixing translated and untranslated fragments.
+ */
+function consumeResolvedSlots(
+  resolvedSlots: readonly (string | null)[],
+  cursor: number,
+  meta: SlotSplitMeta,
+): string | null {
+  const needed = meta.slotCount;
+  const taken: string[] = [];
+  let missingCount = 0;
+  for (let s = 0; s < needed; s += 1) {
+    const value = resolvedSlots[cursor + s] ?? null;
+    if (value === null) {
+      missingCount += 1;
+    } else {
+      taken.push(value);
+    }
+  }
+  if (missingCount === needed) return null;
+  if (missingCount > 0) {
+    throw new StructuredFormatError('structured_export_alignment_mismatch');
+  }
+  return reassembleSlots(taken, meta);
 }
 
 function makeOutputFilename(inputName: string, ext: string, suffix: string): string {
@@ -395,7 +465,6 @@ export function parseSrt(text: string, filename = 'subtitles.srt'): StructuredPa
       }
     }
 
-    // Trailing terminator of the last line in this block belongs to the gap after it.
     cues.push({
       indexLine,
       timingLine,
@@ -421,6 +490,7 @@ export function parseSrt(text: string, filename = 'subtitles.srt'): StructuredPa
     eol,
     trailingGap: pendingGap,
     cues,
+    sourceSlots: allSlots,
     segmentCount,
     slotCount: allSlots.length,
   };
@@ -435,13 +505,11 @@ export function parseSrt(text: string, filename = 'subtitles.srt'): StructuredPa
 
 function exportSrt(
   envelope: SrtEnvelope,
-  targetSlots: readonly string[],
+  resolvedSlots: readonly (string | null)[],
   options: StructuredExportOptions,
 ): StructuredExportResult {
   const bilingual = options.bilingual === true;
   const bilingualOrder = options.bilingualOrder ?? 'target-first';
-  const hasAnyTarget = targetSlots.length > 0;
-  const segmentMismatch = hasAnyTarget && targetSlots.length !== envelope.slotCount;
 
   const chunks: string[] = [];
   let slotCursor = 0;
@@ -461,7 +529,7 @@ function exportSrt(
       continue;
     }
 
-    const translatedText = consumeTargetSlots(targetSlots, slotCursor, cue.slotMeta, envelope.slotCount);
+    const translatedText = consumeResolvedSlots(resolvedSlots, slotCursor, cue.slotMeta);
     if (translatedText !== null) exportedCount += 1;
     else untranslatedCount += 1;
     slotCursor += cue.slotMeta.slotCount;
@@ -490,7 +558,6 @@ function exportSrt(
     exportedCount,
     totalCount: envelope.segmentCount,
     untranslatedCount,
-    segmentMismatch,
   };
 }
 
@@ -543,7 +610,6 @@ function detectCsvColumns(headers: readonly string[], dataRows: readonly CsvRowE
 
   if (sourceColIndex < 0) {
     if (zhIndex >= 0 && enIndex >= 0) {
-      // Respect left-to-right column order for bilingual zh/en tables.
       sourceColIndex = Math.min(zhIndex, enIndex);
       if (targetColIndex < 0) {
         targetColIndex = Math.max(zhIndex, enIndex);
@@ -588,6 +654,10 @@ function chooseAppendedTargetHeader(headers: readonly string[]): string {
   let n = 2;
   while (lower.has(`translation_${n}`)) n += 1;
   return `translation_${n}`;
+}
+
+function isBlankCsvRow(row: CsvRowEntry): boolean {
+  return row.rawCells.length === 1 && row.rawCells[0] === '';
 }
 
 function parseRfc4180Rows(body: string, delimiter: ',' | '\t'): { rows: CsvRowEntry[]; hasTrailingNewline: boolean } {
@@ -741,7 +811,6 @@ function buildCsvParseResult(
   if (resolvedTargetCol >= 0) {
     const nonEmptyCount = entries.filter(e => e.existingTarget.trim().length > 0).length;
     if (nonEmptyCount === entries.length) {
-      // Check if every entry's existing target matches its slot count so paragraphs align 1-to-1.
       const targetSlots: string[] = [];
       let alignedBySlots = true;
       for (let i = 0; i < entries.length; i += 1) {
@@ -762,8 +831,6 @@ function buildCsvParseResult(
       && entries.length <= MAX_AUTO_ALIGNMENTS
       && entries.every(e => e.slotMeta.slotCount === 1)
     ) {
-      // Partial translation column within the 64-alignment cap: map translated rows
-      // and leave untranslated rows as `target: null` so resumable batch translate works natively.
       const targetChunks: string[] = [];
       const builtAlignments: Alignment[] = [];
       let srcScalarCursor = 0;
@@ -778,7 +845,7 @@ function buildCsvParseResult(
           end: scalarOffset(srcScalarCursor + sLen),
           text: sSlot,
         };
-        srcScalarCursor += sLen + 2; // '\n\n'
+        srcScalarCursor += sLen + 2;
 
         const rawTarget = entries[i].existingTarget;
         if (rawTarget.trim().length > 0) {
@@ -823,6 +890,9 @@ function buildCsvParseResult(
     targetColIndex: resolvedTargetCol,
     appendedTargetHeader: chooseAppendedTargetHeader(headers),
     entries,
+    sourceSlots,
+    initialSource: sourceText,
+    initialTarget: targetText,
     segmentCount: entries.length,
     slotCount: sourceSlots.length,
   };
@@ -897,23 +967,18 @@ export function reconfigureCsvColumns(
 
 function exportCsv(
   envelope: CsvEnvelope,
-  targetSlots: readonly string[],
-  options: StructuredExportOptions,
+  resolvedSlots: readonly (string | null)[],
 ): StructuredExportResult {
   const appendMode = envelope.targetColIndex < 0;
-  const headerColCount = envelope.headers.length;
-  const writeColIndex = appendMode ? headerColCount : envelope.targetColIndex;
 
-  // Check if explicit alignments provide exact per-entry targets (used for partially translated tables).
-  const alignments = options.alignments ?? null;
-  const useAlignments = alignments !== null
-    && alignments.length === envelope.entries.length
-    && envelope.entries.every(e => e.slotMeta.slotCount === 1);
-
-  const hasAnyTarget = useAlignments
-    ? alignments!.some(a => a.target !== null && a.target.text.trim().length > 0)
-    : targetSlots.length > 0;
-  const segmentMismatch = !useAlignments && hasAnyTarget && targetSlots.length !== envelope.slotCount;
+  // Use the widest row across the entire table when auto-appending a target column
+  // so ragged extra metadata columns on data rows are never overwritten.
+  let maxColCount = envelope.headers.length;
+  for (let r = 0; r < envelope.rows.length; r += 1) {
+    const rowLen = envelope.rows[r].rawCells.length;
+    if (rowLen > maxColCount) maxColCount = rowLen;
+  }
+  const writeColIndex = appendMode ? maxColCount : envelope.targetColIndex;
 
   const updatedByRow = new Map<number, string>();
   let slotCursor = 0;
@@ -922,19 +987,7 @@ function exportCsv(
 
   for (let i = 0; i < envelope.entries.length; i += 1) {
     const entry = envelope.entries[i];
-    if (useAlignments) {
-      const aligned = alignments![i];
-      if (aligned.target && aligned.target.text.trim().length > 0) {
-        updatedByRow.set(entry.rowIndex, reassembleSlots([aligned.target.text], entry.slotMeta));
-        exportedCount += 1;
-      } else {
-        updatedByRow.set(entry.rowIndex, entry.existingTarget);
-        untranslatedCount += 1;
-      }
-      continue;
-    }
-
-    const translated = consumeTargetSlots(targetSlots, slotCursor, entry.slotMeta, envelope.slotCount);
+    const translated = consumeResolvedSlots(resolvedSlots, slotCursor, entry.slotMeta);
     if (translated !== null) {
       updatedByRow.set(entry.rowIndex, translated);
       exportedCount += 1;
@@ -945,32 +998,38 @@ function exportCsv(
     slotCursor += entry.slotMeta.slotCount;
   }
 
+  const shouldAppendColumn = appendMode && exportedCount > 0;
   const outLines: string[] = [];
   for (let rowIndex = 0; rowIndex < envelope.rows.length; rowIndex += 1) {
     const row = envelope.rows[rowIndex];
-    const cells = row.rawCells.slice();
+    const lineEol = row.rowEol || (rowIndex < envelope.rows.length - 1 ? envelope.eol : (envelope.hasTrailingNewline ? envelope.eol : ''));
 
+    // Preserve completely blank lines verbatim without injecting empty delimiters.
+    if (rowIndex > 0 && isBlankCsvRow(row)) {
+      outLines.push(lineEol);
+      continue;
+    }
+
+    const cells = row.rawCells.slice();
     if (rowIndex === 0) {
-      if (appendMode) {
+      if (shouldAppendColumn) {
+        while (cells.length < writeColIndex) cells.push('');
         cells.push(formatCsvCell(envelope.appendedTargetHeader, envelope.delimiter));
       }
-    } else if (updatedByRow.has(rowIndex)) {
+    } else if (updatedByRow.has(rowIndex) && (!appendMode || shouldAppendColumn)) {
       const nextValue = updatedByRow.get(rowIndex)!;
       while (cells.length <= writeColIndex) cells.push('');
       const originalValue = !appendMode && writeColIndex < row.values.length ? row.values[writeColIndex] : null;
       if (originalValue !== null && nextValue === originalValue) {
-        // Exact same value as original cell: keep raw cell token byte-for-byte.
         cells[writeColIndex] = row.rawCells[writeColIndex] ?? '';
       } else {
         cells[writeColIndex] = formatCsvCell(nextValue, envelope.delimiter);
       }
-    } else if (appendMode) {
-      // Non-translatable data row: keep row column count consistent with added target header.
+    } else if (shouldAppendColumn) {
       while (cells.length < writeColIndex) cells.push('');
       cells.push('');
     }
 
-    const lineEol = row.rowEol || (rowIndex < envelope.rows.length - 1 ? envelope.eol : (envelope.hasTrailingNewline ? envelope.eol : ''));
     outLines.push(cells.join(envelope.delimiter) + lineEol);
   }
 
@@ -984,131 +1043,192 @@ function exportCsv(
     exportedCount,
     totalCount: envelope.segmentCount,
     untranslatedCount,
-    segmentMismatch,
   };
 }
 
 // ============================================================================
-// 3. Flat / Nested Key-Value JSON Adapter
+// 3. Flat / Nested Key-Value JSON Adapter (Lossless Span Replacement)
 // ============================================================================
 
-function detectJsonIndent(body: string): string | undefined {
-  const match = /\r?\n([ \t]+)/.exec(body);
-  if (!match) return undefined;
-  const raw = match[1];
-  if (raw.charCodeAt(0) === 0x09) return '\t';
-  return raw.slice(0, 10);
+type JsonScannerState = {
+  body: string;
+  pos: number;
+  entries: JsonLeafEntry[];
+  slots: string[];
+};
+
+function skipJsonWs(state: JsonScannerState): void {
+  const { body } = state;
+  while (state.pos < body.length) {
+    const c = body.charCodeAt(state.pos);
+    if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) {
+      state.pos += 1;
+    } else {
+      break;
+    }
+  }
 }
 
-function safeCloneJson(value: unknown, depth = 0): unknown {
+function scanJsonStringSpan(state: JsonScannerState): { start: number; end: number; value: string } {
+  const { body } = state;
+  const start = state.pos;
+  if (start >= body.length || body.charCodeAt(start) !== 0x22) {
+    throw new StructuredFormatError('structured_invalid_json');
+  }
+  state.pos += 1;
+  while (state.pos < body.length) {
+    const c = body.charCodeAt(state.pos);
+    if (c === 0x5c) {
+      // Backslash escape: skip escaped character (next 4 hex digits for \uXXXX are ordinary chars).
+      state.pos += 2;
+      continue;
+    }
+    if (c === 0x22) {
+      state.pos += 1;
+      const end = state.pos;
+      let decoded: unknown;
+      try {
+        decoded = JSON.parse(body.slice(start, end));
+      } catch {
+        throw new StructuredFormatError('structured_invalid_json');
+      }
+      if (typeof decoded !== 'string') {
+        throw new StructuredFormatError('structured_invalid_json');
+      }
+      return { start, end, value: decoded };
+    }
+    state.pos += 1;
+  }
+  throw new StructuredFormatError('structured_invalid_json');
+}
+
+function scanJsonPrimitive(state: JsonScannerState): void {
+  const { body } = state;
+  if (body.startsWith('true', state.pos)) { state.pos += 4; return; }
+  if (body.startsWith('false', state.pos)) { state.pos += 5; return; }
+  if (body.startsWith('null', state.pos)) { state.pos += 4; return; }
+  // JSON number literal (RFC 8259): keep raw digits untouched so 64-bit ints and float formatting never lose precision.
+  const start = state.pos;
+  if (state.pos < body.length && body.charCodeAt(state.pos) === 0x2d) state.pos += 1;
+  while (state.pos < body.length) {
+    const c = body.charCodeAt(state.pos);
+    if (
+      (c >= 0x30 && c <= 0x39)
+      || c === 0x2e
+      || c === 0x65 || c === 0x45
+      || c === 0x2b || c === 0x2d
+    ) {
+      state.pos += 1;
+    } else {
+      break;
+    }
+  }
+  if (state.pos === start) {
+    throw new StructuredFormatError('structured_invalid_json');
+  }
+}
+
+function scanJsonValue(state: JsonScannerState, depth: number): void {
   if (depth > MAX_JSON_DEPTH) {
     throw new StructuredFormatError('structured_too_deep');
   }
-  if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) {
-    const out: unknown[] = [];
-    for (let i = 0; i < value.length; i += 1) {
-      out.push(safeCloneJson(value[i], depth + 1));
-    }
-    return out;
+  skipJsonWs(state);
+  const { body } = state;
+  if (state.pos >= body.length) {
+    throw new StructuredFormatError('structured_invalid_json');
   }
-  const src = value as Record<string, unknown>;
-  const out: Record<string, unknown> = {};
-  const keys = Object.keys(src);
-  for (let i = 0; i < keys.length; i += 1) {
-    const key = keys[i];
-    if (FORBIDDEN_JSON_KEYS.has(key)) {
-      throw new StructuredFormatError('structured_forbidden_key');
-    }
-    Object.defineProperty(out, key, {
-      value: safeCloneJson(src[key], depth + 1),
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
-  }
-  return out;
-}
+  const ch = body.charCodeAt(state.pos);
 
-function collectJsonLeaves(
-  value: unknown,
-  path: (string | number)[],
-  depth: number,
-  entries: JsonLeafEntry[],
-  slots: string[],
-): void {
-  if (depth > MAX_JSON_DEPTH) {
-    throw new StructuredFormatError('structured_too_deep');
-  }
-  if (typeof value === 'string') {
-    if (!value.trim()) return;
-    const split = splitIntoSlots(value);
+  if (ch === 0x22) {
+    const span = scanJsonStringSpan(state);
+    if (!span.value.trim()) return;
+    const split = splitIntoSlots(span.value);
     if (split.slots.length === 0) return;
-    if (slots.length + split.slots.length > MAX_STRUCTURED_SEGMENTS) {
+    if (state.slots.length + split.slots.length > MAX_STRUCTURED_SEGMENTS) {
       throw new StructuredFormatError('structured_too_many_segments');
     }
     for (let s = 0; s < split.slots.length; s += 1) {
-      slots.push(split.slots[s]);
+      state.slots.push(split.slots[s]);
     }
-    entries.push({
-      path: path.slice(),
-      originalText: value,
+    state.entries.push({
+      start: span.start,
+      end: span.end,
+      originalText: span.value,
       slotMeta: split.meta,
     });
     return;
   }
-  if (value === null || typeof value !== 'object') return;
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i += 1) {
-      path.push(i);
-      collectJsonLeaves(value[i], path, depth + 1, entries, slots);
-      path.pop();
-    }
-    return;
-  }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj);
-  for (let i = 0; i < keys.length; i += 1) {
-    const key = keys[i];
-    if (FORBIDDEN_JSON_KEYS.has(key)) {
-      throw new StructuredFormatError('structured_forbidden_key');
-    }
-    path.push(key);
-    collectJsonLeaves(obj[key], path, depth + 1, entries, slots);
-    path.pop();
-  }
-}
 
-function setAtJsonPath(root: unknown, path: readonly (string | number)[], nextValue: string): void {
-  let curr: unknown = root;
-  for (let i = 0; i < path.length - 1; i += 1) {
-    const seg = path[i];
-    if (Array.isArray(curr) && typeof seg === 'number') {
-      curr = curr[seg];
-    } else if (curr && typeof curr === 'object' && typeof seg === 'string') {
-      curr = (curr as Record<string, unknown>)[seg];
-    } else {
+  if (ch === 0x7b) {
+    // Object '{'
+    state.pos += 1;
+    skipJsonWs(state);
+    if (state.pos < body.length && body.charCodeAt(state.pos) === 0x7d) {
+      state.pos += 1;
       return;
     }
+    for (;;) {
+      skipJsonWs(state);
+      const keySpan = scanJsonStringSpan(state);
+      if (FORBIDDEN_JSON_KEYS.has(keySpan.value)) {
+        throw new StructuredFormatError('structured_forbidden_key');
+      }
+      skipJsonWs(state);
+      if (state.pos >= body.length || body.charCodeAt(state.pos) !== 0x3a) {
+        throw new StructuredFormatError('structured_invalid_json');
+      }
+      state.pos += 1;
+      scanJsonValue(state, depth + 1);
+      skipJsonWs(state);
+      if (state.pos >= body.length) {
+        throw new StructuredFormatError('structured_invalid_json');
+      }
+      const sep = body.charCodeAt(state.pos);
+      if (sep === 0x2c) {
+        state.pos += 1;
+        continue;
+      }
+      if (sep === 0x7d) {
+        state.pos += 1;
+        return;
+      }
+      throw new StructuredFormatError('structured_invalid_json');
+    }
   }
-  const leaf = path[path.length - 1];
-  if (Array.isArray(curr) && typeof leaf === 'number') {
-    curr[leaf] = nextValue;
-  } else if (curr && typeof curr === 'object' && typeof leaf === 'string' && !FORBIDDEN_JSON_KEYS.has(leaf)) {
-    Object.defineProperty(curr, leaf, {
-      value: nextValue,
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
+
+  if (ch === 0x5b) {
+    // Array '['
+    state.pos += 1;
+    skipJsonWs(state);
+    if (state.pos < body.length && body.charCodeAt(state.pos) === 0x5d) {
+      state.pos += 1;
+      return;
+    }
+    for (;;) {
+      scanJsonValue(state, depth + 1);
+      skipJsonWs(state);
+      if (state.pos >= body.length) {
+        throw new StructuredFormatError('structured_invalid_json');
+      }
+      const sep = body.charCodeAt(state.pos);
+      if (sep === 0x2c) {
+        state.pos += 1;
+        continue;
+      }
+      if (sep === 0x5d) {
+        state.pos += 1;
+        return;
+      }
+      throw new StructuredFormatError('structured_invalid_json');
+    }
   }
+
+  scanJsonPrimitive(state);
 }
 
 export function parseStructuredJson(text: string, filename = 'strings.json'): StructuredParseResult {
   assertValidRawText(text);
   const { hasBom, body } = stripBom(text);
-  const eol = detectEol(body);
-  const hasTrailingNewline = body.endsWith('\n') || body.endsWith('\r');
 
   let parsed: unknown;
   try {
@@ -1125,12 +1245,29 @@ export function parseStructuredJson(text: string, filename = 'strings.json'): St
     throw new StructuredFormatError('structured_reserved_wuwaterm_json');
   }
 
-  const root = safeCloneJson(parsed, 0);
-  const entries: JsonLeafEntry[] = [];
-  const slots: string[] = [];
-  collectJsonLeaves(root, [], 0, entries, slots);
+  const state: JsonScannerState = {
+    body,
+    pos: 0,
+    entries: [],
+    slots: [],
+  };
+  scanJsonValue(state, 0);
+  skipJsonWs(state);
+  if (state.pos !== body.length) {
+    throw new StructuredFormatError('structured_invalid_json');
+  }
 
-  if (entries.length === 0) {
+  // Verify all recorded spans are strictly increasing and non-overlapping before accepting.
+  let prevEnd = 0;
+  for (let i = 0; i < state.entries.length; i += 1) {
+    const entry = state.entries[i];
+    if (entry.start < prevEnd || entry.end <= entry.start || entry.end > body.length) {
+      throw new StructuredFormatError('structured_invalid_json');
+    }
+    prevEnd = entry.end;
+  }
+
+  if (state.entries.length === 0) {
     throw new StructuredFormatError('structured_no_segments');
   }
 
@@ -1138,18 +1275,16 @@ export function parseStructuredJson(text: string, filename = 'strings.json'): St
     kind: 'json',
     filename,
     hasBom,
-    eol,
-    hasTrailingNewline,
-    indent: detectJsonIndent(body),
-    root,
-    entries,
-    segmentCount: entries.length,
-    slotCount: slots.length,
+    rawBody: body,
+    entries: state.entries,
+    sourceSlots: state.slots,
+    segmentCount: state.entries.length,
+    slotCount: state.slots.length,
   };
 
   return {
     envelope,
-    source: slots.join('\n\n'),
+    source: state.slots.join('\n\n'),
     target: '',
     alignments: null,
   };
@@ -1157,21 +1292,24 @@ export function parseStructuredJson(text: string, filename = 'strings.json'): St
 
 function exportJson(
   envelope: JsonEnvelope,
-  targetSlots: readonly string[],
+  resolvedSlots: readonly (string | null)[],
 ): StructuredExportResult {
-  const hasAnyTarget = targetSlots.length > 0;
-  const segmentMismatch = hasAnyTarget && targetSlots.length !== envelope.slotCount;
-  const cloned = safeCloneJson(envelope.root, 0);
-
+  const replacements: { start: number; end: number; literal: string }[] = [];
   let slotCursor = 0;
   let exportedCount = 0;
   let untranslatedCount = 0;
 
   for (let i = 0; i < envelope.entries.length; i += 1) {
     const entry = envelope.entries[i];
-    const translated = consumeTargetSlots(targetSlots, slotCursor, entry.slotMeta, envelope.slotCount);
+    const translated = consumeResolvedSlots(resolvedSlots, slotCursor, entry.slotMeta);
     if (translated !== null) {
-      setAtJsonPath(cloned, entry.path, translated);
+      if (translated !== entry.originalText) {
+        replacements.push({
+          start: entry.start,
+          end: entry.end,
+          literal: JSON.stringify(translated),
+        });
+      }
       exportedCount += 1;
     } else {
       untranslatedCount += 1;
@@ -1179,25 +1317,22 @@ function exportJson(
     slotCursor += entry.slotMeta.slotCount;
   }
 
-  let serialized = JSON.stringify(cloned, null, envelope.indent);
-  if (envelope.eol === '\r\n') {
-    serialized = serialized.replace(/\n/g, '\r\n');
+  // Splice only the modified string literals in reverse order so 64-bit integers,
+  // float formatting, key order, indentation, and EOL remain 100% byte-for-byte intact.
+  let out = envelope.rawBody;
+  for (let i = replacements.length - 1; i >= 0; i -= 1) {
+    const rep = replacements[i];
+    out = out.slice(0, rep.start) + rep.literal + out.slice(rep.end);
   }
-  if (envelope.hasTrailingNewline) {
-    serialized += envelope.eol;
-  }
-  if (envelope.hasBom) {
-    serialized = '\uFEFF' + serialized;
-  }
+  const content = (envelope.hasBom ? '\uFEFF' : '') + out;
 
   return {
     filename: makeOutputFilename(envelope.filename, '.json', '-translated'),
-    content: serialized,
+    content,
     mimeType: 'application/json;charset=utf-8',
     exportedCount,
     totalCount: envelope.segmentCount,
     untranslatedCount,
-    segmentMismatch,
   };
 }
 
@@ -1219,12 +1354,12 @@ export function exportStructuredDocument(
   targetText: string,
   options: StructuredExportOptions = {},
 ): StructuredExportResult {
-  const targetSlots = extractParagraphTexts(targetText);
+  const resolvedSlots = resolveExportSlots(envelope, targetText, options);
   if (envelope.kind === 'srt') {
-    return exportSrt(envelope, targetSlots, options);
+    return exportSrt(envelope, resolvedSlots, options);
   }
-  if (envelope.kind === 'csv' || envelope.kind === 'tsv') {
-    return exportCsv(envelope, targetSlots, options);
+  if (envelope.kind === 'json') {
+    return exportJson(envelope, resolvedSlots);
   }
-  return exportJson(envelope, targetSlots);
+  return exportCsv(envelope, resolvedSlots);
 }

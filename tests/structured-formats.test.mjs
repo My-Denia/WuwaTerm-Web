@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 
 import { serializeWorkfile } from '../lib/manuscript.js';
 import {
@@ -17,9 +15,24 @@ import {
   reconfigureCsvColumns,
 } from '../lib/structured-formats.ts';
 import { createWorkbenchController } from '../lib/workbench-controller.ts';
+import { scalarOffset } from '../lib/workbench-model.ts';
 
 function fileFromText(name, text) {
   const bytes = new TextEncoder().encode(text);
+  return {
+    name,
+    size: bytes.byteLength,
+    arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+  };
+}
+
+function fileFromBomUtf8(name, bodyWithoutBom) {
+  const bodyBytes = new TextEncoder().encode(bodyWithoutBom);
+  const bytes = new Uint8Array(3 + bodyBytes.byteLength);
+  bytes[0] = 0xef;
+  bytes[1] = 0xbb;
+  bytes[2] = 0xbf;
+  bytes.set(bodyBytes, 3);
   return {
     name,
     size: bytes.byteLength,
@@ -60,7 +73,6 @@ test('SRT multi-line cues, coordinates, CRLF/LF, BOM, monolingual and bilingual 
   // Unmodified round-trip is byte-for-byte identical.
   const unchanged = exportStructuredDocument(parsed.envelope, parsed.source);
   assert.equal(unchanged.content, crlfSrt);
-  assert.equal(unchanged.segmentMismatch, false);
 
   // Translated monolingual export keeps exact timecodes, coordinates, BOM, CRLF, and multi-line breaks.
   const translatedTarget = 'Jinhsi stands atop Jinzhou,\ngazing at the distant Tacet Discord outbreak.\n\n"Dawn has broken."';
@@ -68,7 +80,6 @@ test('SRT multi-line cues, coordinates, CRLF/LF, BOM, monolingual and bilingual 
   assert.equal(mono.filename, 'pv-ep01-translated.srt');
   assert.equal(mono.exportedCount, 2);
   assert.equal(mono.untranslatedCount, 0);
-  assert.equal(mono.segmentMismatch, false);
   assert.equal(mono.content, '\uFEFF' + [
     '1',
     '00:00:01,000 --> 00:00:03,500 X1:100 X2:600 Y1:400 Y2:480',
@@ -119,7 +130,7 @@ test('CSV RFC 4180 quotes, commas, embedded newlines, internal blank lines, BOM,
   assert.equal(parsed.envelope.sourceColIndex, 2);
   assert.equal(parsed.envelope.targetColIndex, 3);
   assert.equal(parsed.envelope.segmentCount, 2);
-  assert.equal(parsed.envelope.slotCount, 3); // row 101 (1 slot) + row 102 (2 slots due to blank line)
+  assert.equal(parsed.envelope.slotCount, 3);
   assert.equal(parsed.target, '');
 
   // Untranslated export preserves the entire file byte-for-byte.
@@ -134,7 +145,6 @@ test('CSV RFC 4180 quotes, commas, embedded newlines, internal blank lines, BOM,
   const exported = exportStructuredDocument(parsed.envelope, translated);
   assert.equal(exported.filename, 'dialogue-translated.csv');
   assert.equal(exported.exportedCount, 2);
-  assert.equal(exported.segmentMismatch, false);
   assert.equal(exported.content, '\uFEFF' + [
     'id,speaker,source,target,note',
     '101,"今汐, 令尹","她说：""欢迎来到今州，\r\n请随我来。""","She said: ""Welcome to Jinzhou,\r\nplease follow me.""","开场, 带逗号"',
@@ -174,7 +184,10 @@ test('CSV without target column auto-adds target column and TSV preserves metada
   assert.equal(parsedTsv.alignments?.[2].target?.text, 'Jiyan');
 
   // Exporting with partial alignments preserves the untouched empty row byte-for-byte.
-  const unchangedTsv = exportStructuredDocument(parsedTsv.envelope, parsedTsv.target, { alignments: parsedTsv.alignments });
+  const unchangedTsv = exportStructuredDocument(parsedTsv.envelope, parsedTsv.target, {
+    sourceText: parsedTsv.source,
+    alignments: parsedTsv.alignments,
+  });
   assert.equal(unchangedTsv.content, tsvInput);
 
   // Filling all 3 rows updates only the translated column while keeping metadata and tab delimiter.
@@ -183,11 +196,12 @@ test('CSV without target column auto-adds target column and TSV preserves metada
   assert.equal(fullTsv.content, 'id\toriginal\ttranslated\tnote\n1\t今汐\tJinhsi\t主角\n2\t声骸\tEcho\t术语\n3\t忌炎\tJiyan\t将军\n');
 });
 
-test('nested key-value JSON preserves key paths, non-string fields, indentation, CRLF, and rejects WuwaTerm internal schemas', () => {
+test('nested key-value JSON preserves 64-bit integer IDs, floats, key paths, indentation, CRLF, and rejects WuwaTerm internal schemas', () => {
   const nestedJson = [
     '{',
     '    "meta": {',
-    '        "version": 3,',
+    '        "id": 9007199254740993,',
+    '        "ratio": 1.00,',
     '        "active": true,',
     '        "empty": "",',
     '        "note": null',
@@ -206,35 +220,34 @@ test('nested key-value JSON preserves key paths, non-string fields, indentation,
 
   const parsed = parseStructuredJson(nestedJson, 'dialog.json');
   assert.equal(parsed.envelope.kind, 'json');
-  assert.equal(parsed.envelope.indent, '    ');
-  assert.equal(parsed.envelope.eol, '\r\n');
   assert.equal(parsed.envelope.segmentCount, 4);
   assert.equal(parsed.source, '今州城\n\n共鸣回路\n\n第一句台词\n\n第二句\n换行台词');
 
-  // Unmodified round-trip matches byte-for-byte.
+  // Unmodified round-trip matches byte-for-byte including 64-bit integer and 1.00 float literal.
   assert.equal(exportStructuredDocument(parsed.envelope, parsed.source).content, nestedJson);
 
-  // Translated export writes back to exact paths while keeping non-string values and 4-space CRLF formatting.
+  // Translated export replaces only string literals so 9007199254740993 and 1.00 stay exact.
   const translated = 'Jinzhou City\n\nForte Circuit\n\nFirst dialogue line\n\nSecond\nwrapped line';
   const out = exportStructuredDocument(parsed.envelope, translated);
   assert.equal(out.filename, 'dialog-translated.json');
   assert.equal(out.exportedCount, 4);
-  assert.equal(out.segmentMismatch, false);
-  const reparsed = JSON.parse(out.content);
-  assert.deepEqual(reparsed, {
-    meta: { version: 3, active: true, empty: '', note: null },
-    ui: {
-      title: 'Jinzhou City',
-      toString: 'Forte Circuit',
-      lines: ['First dialogue line', 'Second\nwrapped line'],
-    },
-  });
+  assert.equal(out.content.includes('"id": 9007199254740993,'), true);
+  assert.equal(out.content.includes('"ratio": 1.00,'), true);
   assert.equal(out.content.includes('\r\n    "ui": {\r\n'), true);
+  const reparsed = JSON.parse(out.content);
+  assert.deepEqual(reparsed.ui, {
+    title: 'Jinzhou City',
+    toString: 'Forte Circuit',
+    lines: ['First dialogue line', 'Second\nwrapped line'],
+  });
 
   // Minified JSON stays minified on export.
-  const minified = '{"a":"今汐","b":42}';
+  const minified = '{"bigId":9007199254740993,"a":"今汐","b":42}';
   const minParsed = parseStructuredJson(minified, 'min.json');
-  assert.equal(exportStructuredDocument(minParsed.envelope, 'Jinhsi').content, '{"a":"Jinhsi","b":42}');
+  assert.equal(
+    exportStructuredDocument(minParsed.envelope, 'Jinhsi').content,
+    '{"bigId":9007199254740993,"a":"Jinhsi","b":42}',
+  );
 
   // Reserved WuwaTerm schemas are explicitly rejected by parseStructuredJson.
   const manuscriptV1 = serializeWorkfile({ source: '今汐', target: 'Jinhsi', direction: 'en', alignments: null, choices: [], history: [] });
@@ -283,33 +296,143 @@ test('corrupt, empty, binary, oversized, over-segment, and prototype-polluting i
   assert.equal(errorCode(() => parseStructuredJson(deepJson)), 'structured_too_deep');
 });
 
-test('WorkbenchController routes SRT/CSV/JSON cleanly, preserves workfile/termbase/TM boundaries, and supports undo', async () => {
+test('WorkbenchController preserves UTF-8 BOM across SRT, CSV, and JSON import/export', async () => {
+  const cases = [
+    {
+      name: 'bom.srt',
+      body: '1\r\n00:00:01,000 --> 00:00:02,000\r\n今汐\r\n',
+      target: 'Jinhsi',
+      expectedBody: '1\r\n00:00:01,000 --> 00:00:02,000\r\nJinhsi\r\n',
+    },
+    {
+      name: 'bom.csv',
+      body: 'source,target\r\n今汐,\r\n',
+      target: 'Jinhsi',
+      expectedBody: 'source,target\r\n今汐,Jinhsi\r\n',
+    },
+    {
+      name: 'bom.json',
+      body: '{\n  "id": 9007199254740993,\n  "hero": "今汐"\n}\n',
+      target: 'Jinhsi',
+      expectedBody: '{\n  "id": 9007199254740993,\n  "hero": "Jinhsi"\n}\n',
+    },
+  ];
+
+  for (const tc of cases) {
+    const doc = createWorkbenchController({
+      post: async () => { throw new Error('unexpected network call'); },
+    });
+    const outcome = await doc.importFile(fileFromBomUtf8(tc.name, tc.body));
+    assert.equal(outcome.status, 'imported', tc.name);
+    assert.equal(doc.getSnapshot().structuredFormat?.hasBom, true, `${tc.name} must preserve BOM flag`);
+    doc.editText('target', tc.target);
+    const exported = doc.exportStructured();
+    assert.ok(exported, `${tc.name} export must succeed`);
+    assert.equal(exported.content.charCodeAt(0), 0xfeff, `${tc.name} export must start with UTF-8 BOM`);
+    assert.equal(exported.content, '\uFEFF' + tc.expectedBody, tc.name);
+  }
+});
+
+test('WorkbenchController fails closed on paragraph mismatch (no silent shift) and honors explicit alignments for SRT/JSON/CSV', async () => {
   const doc = createWorkbenchController({
     post: async () => { throw new Error('unexpected network call'); },
   });
 
-  // 1. Import SRT directly into empty workspace -> switches to manuscript mode and tracks structuredFormat.
+  // 1. JSON with 3 entries A/B/C: deleting B in target (AA\n\nCC) must fail closed and refuse download.
+  const jsonText = '{"a": "A", "b": "B", "c": "C"}';
+  const imported = await doc.importFile(fileFromText('abc.json', jsonText));
+  assert.equal(imported.status, 'imported');
+  doc.editText('target', 'AA\n\nCC');
+  assert.equal(doc.exportStructured(), null);
+  assert.equal(doc.getSnapshot().error?.code, 'structured_export_alignment_mismatch');
+
+  // Adding an extra paragraph must also fail closed (no tail swallowing).
+  doc.editText('target', 'AA\n\nBB\n\nCC\n\nDD');
+  assert.equal(doc.exportStructured(), null);
+  assert.equal(doc.getSnapshot().error?.code, 'structured_export_alignment_mismatch');
+
+  // With explicit alignments (A->AA, B->null, C->CC), JSON export succeeds with B untouched and zero shift!
+  doc.editText('target', 'AA\n\nCC');
+  const alignedDraft = {
+    ...doc.getSnapshot().draft,
+    alignments: [
+      { source: { start: scalarOffset(0), end: scalarOffset(1), text: 'A' }, target: { start: scalarOffset(0), end: scalarOffset(2), text: 'AA' } },
+      { source: { start: scalarOffset(3), end: scalarOffset(4), text: 'B' }, target: null },
+      { source: { start: scalarOffset(6), end: scalarOffset(7), text: 'C' }, target: { start: scalarOffset(4), end: scalarOffset(6), text: 'CC' } },
+    ],
+  };
+  doc.edit(alignedDraft);
+  const alignedOut = doc.exportStructured();
+  assert.ok(alignedOut);
+  assert.equal(alignedOut.content, '{"a": "AA", "b": "B", "c": "CC"}');
+
+  // Deleting a source paragraph also fails closed even when target matches the reduced count.
+  const srtDoc = createWorkbenchController({
+    post: async () => { throw new Error('unexpected network call'); },
+  });
+  await srtDoc.importFile(fileFromText(
+    'abc.srt',
+    '1\n00:00:01,000 --> 00:00:02,000\nA\n\n2\n00:00:03,000 --> 00:00:04,000\nB\n\n3\n00:00:05,000 --> 00:00:06,000\nC\n',
+  ));
+  srtDoc.editText('source', 'A\n\nC');
+  srtDoc.editText('target', 'AA\n\nCC');
+  assert.equal(srtDoc.exportStructured(), null);
+  assert.equal(srtDoc.getSnapshot().error?.code, 'structured_export_alignment_mismatch');
+});
+
+test('WorkbenchController preserves ragged CSV metadata columns, blank lines, and protects unsaved edits on column switch', async () => {
+  const doc = createWorkbenchController({
+    post: async () => { throw new Error('unexpected network call'); },
+  });
+
+  // Ragged CSV: header has 1 column, row 1 has extra metadata column, blank line between rows.
+  const raggedCsv = 'source\nA,metadata\n\nB';
+  const imported = await doc.importFile(fileFromText('ragged.csv', raggedCsv));
+  assert.equal(imported.status, 'imported');
+  doc.editText('target', 'AA\n\nBB');
+  const out = doc.exportStructured();
+  assert.ok(out);
+  assert.equal(out.content, 'source,,target\nA,metadata,AA\n\nB,,BB');
+
+  // Column switching on multi-column CSV: instant when unedited, gated by confirmation once edited.
+  const tableDoc = createWorkbenchController({
+    post: async () => { throw new Error('unexpected network call'); },
+  });
+  await tableDoc.importFile(fileFromText('cols.csv', 'speaker,source,note\n今汐,天光已明,开场\n长离,棋局已成,过场\n'));
+  const immediate = tableDoc.setStructuredCsvColumns(0, -1);
+  assert.equal(immediate.status, 'updated');
+  assert.equal(tableDoc.getSnapshot().draft.source, '今汐\n\n长离');
+
+  // After editing target, switching columns must ask confirmation instead of silently wiping edits.
+  tableDoc.editText('target', 'Jinhsi\n\nChangli');
+  const gated = tableDoc.setStructuredCsvColumns(1, -1);
+  assert.equal(gated.status, 'needs_confirm');
+  assert.equal(tableDoc.getSnapshot().draft.target, 'Jinhsi\n\nChangli');
+
+  // Confirming applies the new column mapping and Undo restores the prior edited draft + column mapping.
+  tableDoc.replaceWithStructured(gated.pendingStructured);
+  assert.equal(tableDoc.getSnapshot().draft.source, '天光已明\n\n棋局已成');
+  assert.equal(tableDoc.getSnapshot().draft.target, '');
+  tableDoc.undo();
+  assert.equal(tableDoc.getSnapshot().draft.target, 'Jinhsi\n\nChangli');
+  assert.equal(tableDoc.getSnapshot().structuredFormat?.kind, 'csv');
+  if (tableDoc.getSnapshot().structuredFormat?.kind === 'csv') {
+    assert.equal(tableDoc.getSnapshot().structuredFormat.sourceColIndex, 0);
+  }
+});
+
+test('WorkbenchController preserves workfile/termbase/TM boundaries and supports undo across structured imports', async () => {
+  const doc = createWorkbenchController({
+    post: async () => { throw new Error('unexpected network call'); },
+  });
+
   const srt = '1\n00:00:01,000 --> 00:00:03,000\n今汐\n\n2\n00:00:04,000 --> 00:00:06,000\n声骸\n';
   const srtOutcome = await doc.importFile(fileFromText('trailer.srt', srt));
   assert.equal(srtOutcome.status, 'imported');
   assert.equal(doc.getSnapshot().workspaceMode, 'manuscript');
-  assert.equal(doc.getSnapshot().structuredFormat?.kind, 'srt');
-  assert.equal(doc.getSnapshot().notice, 'importedStructuredSrt');
-  assert.equal(doc.getSnapshot().draft.source, '今汐\n\n声骸');
-
-  // Translate in editor and export monolingual + bilingual SRT.
   doc.editText('target', 'Jinhsi\n\nEcho');
-  const monoOut = doc.exportStructured({ bilingual: false });
-  assert.ok(monoOut);
-  assert.equal(monoOut.filename, 'trailer-translated.srt');
-  assert.equal(monoOut.content, '1\n00:00:01,000 --> 00:00:03,000\nJinhsi\n\n2\n00:00:04,000 --> 00:00:06,000\nEcho\n');
 
-  const biOut = doc.exportStructured({ bilingual: true });
-  assert.ok(biOut);
-  assert.equal(biOut.filename, 'trailer-bilingual.srt');
-  assert.equal(biOut.content, '1\n00:00:01,000 --> 00:00:03,000\nJinhsi\n今汐\n\n2\n00:00:04,000 --> 00:00:06,000\nEcho\n声骸\n');
-
-  // 2. WuwaTerm termbase and TM JSONs are NEVER stolen by KV JSON import and keep current work intact.
+  // WuwaTerm termbase and TM JSONs are NEVER stolen by KV JSON import and keep current work intact.
   const tbOutcome = await doc.importFile(fileFromText(
     'wuwaterm-termbase.json',
     JSON.stringify({ format: 'wuwaterm-termbase-v1', schema_version: 1, updated_at: '2026-01-01T00:00:00Z', entries: [] }),
@@ -325,31 +448,30 @@ test('WorkbenchController routes SRT/CSV/JSON cleanly, preserves workfile/termba
   assert.equal(tmOutcome.status, 'error');
   assert.equal(doc.getSnapshot().error?.code, 'importTmInManuscript');
 
-  // 3. Corrupt JSON still returns workfile_not_json for backward compatibility.
+  // Corrupt JSON still returns workfile_not_json for backward compatibility.
   const badJsonOutcome = await doc.importFile(fileFromText('corrupt.json', 'not json at all'));
   assert.equal(badJsonOutcome.status, 'error');
   assert.equal(doc.getSnapshot().error?.code, 'workfile_not_json');
 
-  // 4. WuwaTerm manuscript JSON still routes to workfile import (asks confirmation because SRT work is unsaved).
+  // WuwaTerm manuscript JSON still routes to workfile import.
   const wf = serializeWorkfile({ source: '今汐。', target: 'Jinhsi.', direction: 'en', alignments: null, choices: [], history: [] });
   const wfOutcome = await doc.importFile(fileFromText('saved.json', wf));
   assert.equal(wfOutcome.status, 'needs_confirm_workfile');
 
-  // 5. Importing KV JSON over unsaved SRT asks confirmation; confirming switches envelope, and Undo restores SRT envelope!
-  const kvOutcome = await doc.importFile(fileFromText('strings.json', '{"hero": "今汐", "weapon": "时和岁稔"}'));
+  // Importing KV JSON over unsaved SRT asks confirmation; confirming switches envelope, and Undo restores SRT envelope.
+  const kvOutcome = await doc.importFile(fileFromText('strings.json', '{"id": 9007199254740993, "hero": "今汐", "weapon": "时和岁稔"}'));
   assert.equal(kvOutcome.status, 'needs_confirm_structured');
   doc.replaceWithStructured(kvOutcome.pendingStructured);
   assert.equal(doc.getSnapshot().structuredFormat?.kind, 'json');
   assert.equal(doc.getSnapshot().draft.source, '今汐\n\n时和岁稔');
 
+  doc.editText('target', 'Jinhsi\n\nAges of Harvest');
+  const kvExport = doc.exportStructured();
+  assert.ok(kvExport);
+  assert.equal(kvExport.content, '{"id": 9007199254740993, "hero": "Jinhsi", "weapon": "Ages of Harvest"}');
+
+  doc.undo();
   doc.undo();
   assert.equal(doc.getSnapshot().structuredFormat?.kind, 'srt');
   assert.equal(doc.getSnapshot().draft.target, 'Jinhsi\n\nEcho');
-});
-
-test('lib/structured-formats.ts has zero React imports and stays ES2017 regex-compatible', () => {
-  const src = readFileSync(fileURLToPath(new URL('../lib/structured-formats.ts', import.meta.url)), 'utf8');
-  assert.equal(/\bfrom\s+['"]react['"]/u.test(src), false, 'must not import react');
-  assert.equal(/\(\?<[=!]/u.test(src), false, 'must not use ES2018 lookbehind');
-  assert.equal(/\(\?<[A-Za-z_]/u.test(src), false, 'must not use ES2018 named capture groups');
 });

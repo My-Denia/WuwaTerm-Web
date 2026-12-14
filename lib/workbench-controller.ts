@@ -79,7 +79,7 @@ import type {
   ParagraphCut, PendingStructuredImport, PendingWorkfile, PromptReferenceCall, PromptReferenceEntryKind,
   PromptReferenceItem, PromptReferenceRecord, PromptReferencesData, Region, RunItem,
   RunKind, RunState, SemanticDecisionCommand, SemanticDecisionResult, SemanticState,
-  SessionBasis, Snapshot, Span, TargetRevisionCommand, TargetRevisionResult,
+  SessionBasis, Snapshot, Span, StructuredColumnChangeOutcome, TargetRevisionCommand, TargetRevisionResult,
   TermCandidateRef, TermFindingRef, TermOccurrenceAction, TranslationRetrievalMode,
 } from './workbench-model.ts';
 import {
@@ -803,7 +803,9 @@ export class WorkbenchController {
   restoreDocumentCheckpoint(): boolean { return docRestoreDocumentCheckpoint(this.host); }
   replaceWithText(text: string, notice: NoticeState = 'importedSourceText'): void { docReplaceWithText(this.host, text, notice); }
   replaceWithStructured(pending: PendingStructuredImport): void { docReplaceWithStructured(this.host, pending); }
-  setStructuredCsvColumns(sourceColIndex: number, targetColIndex: number): boolean { return docSetStructuredCsvColumns(this.host, sourceColIndex, targetColIndex); }
+  setStructuredCsvColumns(sourceColIndex: number, targetColIndex: number, options?: { force?: boolean }): StructuredColumnChangeOutcome {
+    return docSetStructuredCsvColumns(this.host, sourceColIndex, targetColIndex, options);
+  }
   replaceWithWorkfile(pending: PendingWorkfile): void { docReplaceWithWorkfile(this.host, pending); }
   clearDraft(): boolean { return docClearDraft(this.host); }
 

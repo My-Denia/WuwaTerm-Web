@@ -205,6 +205,10 @@ export type ImportOutcome =
   | { status: 'needs_confirm_workfile'; pendingWorkfile: PendingWorkfile }
   | { status: 'needs_confirm_structured'; pendingStructured: PendingStructuredImport };
 
+export type StructuredColumnChangeOutcome =
+  | { status: 'updated' | 'unchanged' | 'error' }
+  | { status: 'needs_confirm'; pendingStructured: PendingStructuredImport };
+
 export type TranslationRetrievalMode = 'auto' | 'off' | 'lexical';
 
 export type PromptReferenceCall = {

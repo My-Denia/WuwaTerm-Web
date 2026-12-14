@@ -779,7 +779,6 @@ const zh = {
     structuredColumnsUpdated: '已切换表格列映射并重新提取当前稿件；按「撤销修订」可恢复。',
     exportStructured: '已让浏览器开始按原格式下载译文文件；原结构、时间轴或非译文列已完整保留。这不是可导入的稿件，也没有改变稿件保存状态。',
     exportStructuredBilingual: '已让浏览器开始下载双语对照 SRT 字幕；原时间轴与序号已完整保留。这不是可导入的稿件，也没有改变稿件保存状态。',
-    exportStructuredMismatch: '已按原格式导出文件，但译文段落数与导入条目数不一致：缺失条目已保留原内容，请核对分段是否对齐。',
   },
   structured: {
     barAria: '结构化格式与原格式导出',
@@ -797,6 +796,9 @@ const zh = {
     exportOriginalTsv: '导出原格式 (.tsv)',
     exportOriginalJson: '导出原格式 (.json)',
     replaceBody: '当前稿件有未保存的工作。导入结构化文件会替换当前原文、译文、术语选择与报告，并保留原格式骨架用于回填导出；可以撤销此次替换。需要续作时请先保存稿件文件。',
+    columnsReplaceTitle: '切换表格列映射并替换当前编辑？',
+    columnsReplaceBody: '当前稿件已有未保存的编辑或审校记录。切换原文列或译文列会重新提取表格文本并替换当前编辑；可以按「撤销修订」恢复。',
+    columnsReplaceConfirm: '切换列并替换',
   },
   errors: {
     workfile_too_large: '稿件文件超过大小上限（v1/v2 为 1 MiB，v3、v4、v5 为 44 MiB）；当前稿件未被替换。请把稿件拆成较小的几份。',
@@ -831,6 +833,7 @@ const zh = {
     structured_no_segments: '未在文件中找到可翻译的文本条目；当前稿件未被替换。',
     structured_reserved_wuwaterm_json: '这是 WuwaTerm 专用数据文件，不能按普通键值 JSON 导入；当前稿件未被替换。',
     structured_forbidden_key: 'JSON 文件包含不允许的键名（__proto__、constructor 或 prototype）；当前稿件未被替换。',
+    structured_export_alignment_mismatch: '无法按原格式安全回填：当前原文或译文的段落数量与导入条目无法一一对应。为避免错行，已中止导出；请补齐或删除多余空行，或在「分段对应」中重新确认每段对应关系后再导出。',
     saveFailed: '无法保存，请检查稿件内容。',
   },
   md: {
@@ -1812,7 +1815,6 @@ const en: typeof zh = {
     structuredColumnsUpdated: 'Updated table column mapping and reloaded the draft; click “Undo edit” to restore.',
     exportStructured: 'The browser was asked to download the translation in its original format with structure, timecodes, or metadata columns intact. This is not an importable manuscript, and the manuscript save state is unchanged.',
     exportStructuredBilingual: 'The browser was asked to download the bilingual SRT subtitle file with original timecodes intact. This is not an importable manuscript, and the manuscript save state is unchanged.',
-    exportStructuredMismatch: 'Exported in the original format, but the target paragraph count differed from the source entries: missing entries kept their original text, so please check paragraph alignment.',
   },
   structured: {
     barAria: 'Structured format and round-trip export',
@@ -1830,6 +1832,9 @@ const en: typeof zh = {
     exportOriginalTsv: 'Export original (.tsv)',
     exportOriginalJson: 'Export original (.json)',
     replaceBody: 'The current manuscript has unsaved work. Importing this structured file replaces the current source, translation, term choices and reports, while keeping the original file structure for round-trip export; you can undo this. Save the manuscript file first if you want to continue it later.',
+    columnsReplaceTitle: 'Switch table columns and replace current edits?',
+    columnsReplaceBody: 'The current manuscript has unsaved edits or review work. Changing the source or target column reloads text from the table and replaces your current edits; you can undo this.',
+    columnsReplaceConfirm: 'Switch columns and replace',
   },
   errors: {
     workfile_too_large: 'The manuscript file is over its size limit (1 MiB for v1/v2, 44 MiB for v3, v4 and v5); the current manuscript was not replaced. Please split the manuscript into smaller parts.',
@@ -1864,6 +1869,7 @@ const en: typeof zh = {
     structured_no_segments: 'No translatable text entries were found in this file; the current manuscript was not replaced.',
     structured_reserved_wuwaterm_json: 'This is a reserved WuwaTerm data file and cannot be imported as key-value JSON; the current manuscript was not replaced.',
     structured_forbidden_key: 'The JSON file contains a disallowed key (__proto__, constructor, or prototype); the current manuscript was not replaced.',
+    structured_export_alignment_mismatch: 'Export stopped to prevent misaligned rows: the current source or translation paragraphs do not map one-to-one with the imported entries. Restore the matching paragraph count or confirm explicit segment alignments before exporting.',
     saveFailed: 'Could not save; please check the manuscript content.',
   },
   md: {

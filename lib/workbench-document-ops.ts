@@ -18,7 +18,7 @@ import {
 import { CAPABILITY_PROMPT_REFERENCES } from './knowledge-query.js';
 import { highlightSegments, revisionOf } from './review-report.js';
 import { diffSplice, fitRequestBody } from './semantic-run.js';
-import { emptySemantic, freshSemantic, mapSemanticEdit } from './semantic-state.js';
+import { emptySemantic, freshSemantic, longHoldsWork, mapSemanticEdit } from './semantic-state.js';
 import { reconfigureCsvColumns } from './structured-formats.ts';
 import { spliceOccurrence } from './target-revision.js';
 import { inferDirection } from './termbase.ts';
@@ -28,7 +28,7 @@ import { scalarOffset } from './workbench-model.ts';
 import type {
   Candidate, Draft, ErrorState, Finding, NoticeState, PendingStructuredImport, PendingWorkfile,
   PromptReferenceRecord, Report, SemanticState, Snapshot, Span,
-  TargetRevisionCommand, TargetRevisionResult,
+  StructuredColumnChangeOutcome, TargetRevisionCommand, TargetRevisionResult,
 } from './workbench-model.ts';
 import {
   EMPTY_DRAFT,
@@ -587,18 +587,45 @@ export function replaceWithStructured(host: WorkbenchHost, pending: PendingStruc
   }, freshSemantic(nextDraft) as SemanticState);
 }
 
-export function setStructuredCsvColumns(host: WorkbenchHost, sourceColIndex: number, targetColIndex: number): boolean {
-  const current = host.getState().structuredFormat;
-  if (!current || (current.kind !== 'csv' && current.kind !== 'tsv')) return false;
-  if (current.sourceColIndex === sourceColIndex && current.targetColIndex === targetColIndex) return true;
+export function setStructuredCsvColumns(
+  host: WorkbenchHost,
+  sourceColIndex: number,
+  targetColIndex: number,
+  options: { force?: boolean } = {},
+): StructuredColumnChangeOutcome {
+  const state = host.getState();
+  const current = state.structuredFormat;
+  if (!current || (current.kind !== 'csv' && current.kind !== 'tsv')) return { status: 'error' };
+  if (current.sourceColIndex === sourceColIndex && current.targetColIndex === targetColIndex) {
+    return { status: 'unchanged' };
+  }
   try {
     const next = reconfigureCsvColumns(current, sourceColIndex, targetColIndex);
-    const { history: nextHistory, checkpoint } = host.pushDocumentUndo('replace');
-    const nextDraft: Draft = {
+    const pendingStructured: PendingStructuredImport = {
+      envelope: next.envelope,
       source: next.source,
       target: next.target,
-      direction: host.getState().draft.direction,
       alignments: next.alignments,
+      notice: 'structuredColumnsUpdated',
+    };
+    const hasUnsavedColumnEdits = !options.force && (
+      state.draft.source !== current.initialSource
+      || state.draft.target !== current.initialTarget
+      || state.choices.length > 0
+      || state.reports.length > 0
+      || state.semantic.decisions.length > 0
+      || state.semantic.results.length > 0
+      || longHoldsWork(state.semantic.long)
+    );
+    if (hasUnsavedColumnEdits) {
+      return { status: 'needs_confirm', pendingStructured };
+    }
+    const { history: nextHistory, checkpoint } = host.pushDocumentUndo('replace');
+    const nextDraft: Draft = {
+      source: pendingStructured.source,
+      target: pendingStructured.target,
+      direction: state.draft.direction,
+      alignments: pendingStructured.alignments,
     };
     host.replaceDocumentState({
       draft: nextDraft,
@@ -608,15 +635,15 @@ export function setStructuredCsvColumns(host: WorkbenchHost, sourceColIndex: num
       history: nextHistory,
       documentCheckpoint: checkpoint,
       importedCanonical: null,
-      structuredFormat: next.envelope,
+      structuredFormat: pendingStructured.envelope,
       sourceDirtyForTranslation: false,
-      notice: 'structuredColumnsUpdated',
+      notice: pendingStructured.notice,
       workspaceMode: 'manuscript',
     }, freshSemantic(nextDraft) as SemanticState);
-    return true;
+    return { status: 'updated' };
   } catch (cause) {
     host.setState({ error: errorFrom(cause, 'structured_invalid_csv') });
-    return false;
+    return { status: 'error' };
   }
 }
 

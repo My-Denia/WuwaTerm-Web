@@ -421,7 +421,7 @@ export function DocumentWorkspace() {
       onConfirmImport={pending => {
         if (pending.kind === 'text') replaceWithText(pending.text);
         else if (pending.kind === 'query') { replaceWithText(pending.text, 'movedQuery'); sourceEditor.current?.focus(); }
-        else if (pending.kind === 'structured') replaceWithStructured(pending.structured);
+        else if (pending.kind === 'structured' || pending.kind === 'structured_columns') replaceWithStructured(pending.structured);
         else replaceWithWorkfile(pending.workfile);
       }}
     />
@@ -464,7 +464,12 @@ export function DocumentWorkspace() {
           onSave={save} onResolveConflictsAndSave={resolveConflictsAndSave} onExportProseTxt={exportProseTxt}
           onExportTxt={() => { const out = doc.exportTxt(); downloadFile(out.filename, out.content, out.mimeType); }}
           onExportStructured={bilingual => { const out = doc.exportStructured({ bilingual }); if (out) downloadFile(out.filename, out.content, out.mimeType); }}
-          onChangeStructuredColumns={(sourceCol, targetCol) => { doc.setStructuredCsvColumns(sourceCol, targetCol); }}
+          onChangeStructuredColumns={(sourceCol, targetCol) => {
+            const outcome = doc.setStructuredCsvColumns(sourceCol, targetCol);
+            if (outcome.status === 'needs_confirm') {
+              setPendingImport({ kind: 'structured_columns', structured: outcome.pendingStructured });
+            }
+          }}
           onExportResult={() => { const out = doc.exportResult(); downloadFile(out.filename, out.content, out.mimeType); }}
           onExportMarkdown={() => { const out = doc.exportMarkdown(lang); downloadFile(out.filename, out.content, out.mimeType); }}
         />
