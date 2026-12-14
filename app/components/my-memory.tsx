@@ -31,6 +31,7 @@ import {
   type TmMatch,
 } from '../../lib/translation-memory';
 import type { TmSegmentAlignmentStatus } from '../../lib/tm-segment';
+import type { SegmentRowSnapshotStamp } from '../../lib/workbench-segment-filter';
 import { useUiLanguage } from './ui-language-context';
 
 type Feedback = { kind: 'notice' | 'error'; text: string } | null;
@@ -105,6 +106,7 @@ type Props = {
   termbaseEntries?: readonly TermbaseEntry[];
   documentEpoch?: number;
   getDocumentEpoch?: () => number;
+  getSnapshotStamp?: () => SegmentRowSnapshotStamp;
   getTermPromoteContext?: (direction: TmDirection, sourceText: string) => {
     beforeTarget: string | null;
     promptReferences: readonly TmLexicalTermReference[];
@@ -115,7 +117,7 @@ type Props = {
     sourceText: string;
     targetText: string;
     entries: readonly TmEntry[];
-    expectedEpoch: number;
+    expectedStamp: SegmentRowSnapshotStamp;
   }) => void;
   autoPropagateOnConfirm?: boolean;
   onAutoPropagateOnConfirmChange?: (enabled: boolean) => void;
@@ -164,6 +166,7 @@ export function MyMemory({
   termbaseEntries,
   documentEpoch = 0,
   getDocumentEpoch,
+  getSnapshotStamp,
   getTermPromoteContext,
   onConfirmedBaseline,
   onConfirmedSegment,
@@ -497,6 +500,7 @@ export function MyMemory({
       return;
     }
     const startEpoch = getDocumentEpoch ? getDocumentEpoch() : documentEpoch;
+    const startStamp = getSnapshotStamp ? getSnapshotStamp() : null;
     const preConfirmCtx = getTermPromoteContext?.(direction, sourceText);
     const priorEntries = entries;
     const trimmedSource = sourceText.trim();
@@ -529,12 +533,16 @@ export function MyMemory({
           setEntries(outcome.entries);
           notice(t.notices.confirmedAdded);
           offerLexicalPromote(priorEntries, alreadyExactInTm, startEpoch, preConfirmCtx);
-          onConfirmedSegment?.({ segmentIndex, sourceText, targetText, entries: outcome.entries, expectedEpoch: startEpoch });
+          if (startStamp) {
+            onConfirmedSegment?.({ segmentIndex, sourceText, targetText, entries: outcome.entries, expectedStamp: startStamp });
+          }
         } else if (outcome.status === 'updated') {
           setEntries(outcome.entries);
           notice(fill(t.notices.confirmedUpdated, { count: outcome.entry.use_count }));
           offerLexicalPromote(priorEntries, alreadyExactInTm, startEpoch, preConfirmCtx);
-          onConfirmedSegment?.({ segmentIndex, sourceText, targetText, entries: outcome.entries, expectedEpoch: startEpoch });
+          if (startStamp) {
+            onConfirmedSegment?.({ segmentIndex, sourceText, targetText, entries: outcome.entries, expectedStamp: startStamp });
+          }
         } else if (outcome.status === 'invalid') {
           reportConfirmInvalid(outcome);
         } else {
@@ -551,14 +559,18 @@ export function MyMemory({
       setEntries(outcome.entries);
       notice(t.notices.confirmedAdded);
       offerLexicalPromote(priorEntries, alreadyExactInTm, startEpoch, preConfirmCtx);
-      onConfirmedSegment?.({ segmentIndex, sourceText, targetText, entries: outcome.entries, expectedEpoch: startEpoch });
+      if (startStamp) {
+        onConfirmedSegment?.({ segmentIndex, sourceText, targetText, entries: outcome.entries, expectedStamp: startStamp });
+      }
       return;
     }
     if (outcome.status === 'updated') {
       setEntries(outcome.entries);
       notice(fill(t.notices.confirmedUpdated, { count: outcome.entry.use_count }));
       offerLexicalPromote(priorEntries, alreadyExactInTm, startEpoch, preConfirmCtx);
-      onConfirmedSegment?.({ segmentIndex, sourceText, targetText, entries: outcome.entries, expectedEpoch: startEpoch });
+      if (startStamp) {
+        onConfirmedSegment?.({ segmentIndex, sourceText, targetText, entries: outcome.entries, expectedStamp: startStamp });
+      }
       return;
     }
     if (outcome.status === 'invalid') {

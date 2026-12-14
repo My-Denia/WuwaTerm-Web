@@ -34,8 +34,9 @@ import {
 import { scalarOffset } from './workbench-model.ts';
 import type {
   Draft, DraftEditSplices, PairView, PromptReferenceItem, PromptReferenceRecord, RunItem, RunState,
-  SegmentInput, SemanticState, SessionBasis, Span, TmRunReceipt,
+  SegmentInput, SemanticState, SessionBasis, Span, Splice, TmRunReceipt,
 } from './workbench-model.ts';
+import { remapUntouchedMachineTargetParagraphs } from './workbench-segment-filter.ts';
 import {
   alignmentNotice,
   chars,
@@ -693,12 +694,21 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
     let nextAlignments: Draft['alignments'] = workingDraft.alignments === null ? null : [];
     let fillRemap: AlignmentRemap | null = null;
     let splices: DraftEditSplices | undefined;
+    let machineSplice: Splice | null = null;
     let resolvedSegmentIndex = item.index;
     if (step.kind === 'blank') {
       const piece = slice(sc, step.segment.start, step.segment.core_start) + body.text + slice(sc, step.segment.core_end, step.segment.end);
       plan.pieces[item.index] = piece;
       nextTarget = plan.base + plan.pieces.join('');
       resolvedSegmentIndex = item.index;
+      if (nextTarget.startsWith(workingDraft.target)) {
+        const beforeLen = chars(workingDraft.target).length;
+        machineSplice = {
+          start: scalarOffset(beforeLen),
+          oldEnd: scalarOffset(beforeLen),
+          newEnd: scalarOffset(chars(nextTarget).length),
+        };
+      }
     } else if (step.kind === 'partial_tail') {
       const tailSc = chars(slice(sc, plan.tailStart, sc.length));
       const piece = slice(tailSc, step.segment.start, step.segment.core_start) + body.text + slice(tailSc, step.segment.core_end, step.segment.end);
@@ -706,6 +716,14 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
       const joined = plan.pieces.join('');
       nextTarget = plan.base + (joined ? plan.appendPrefix + joined : '');
       nextAlignments = null;
+      if (nextTarget.startsWith(workingDraft.target)) {
+        const beforeLen = chars(workingDraft.target).length;
+        machineSplice = {
+          start: scalarOffset(beforeLen),
+          oldEnd: scalarOffset(beforeLen),
+          newEnd: scalarOffset(chars(nextTarget).length),
+        };
+      }
     } else {
       const currentViews = staged
         ? (semanticSegmentViews(workingDraft, { results: curState.semantic.results, long: curState.semantic.long }, curState.basis, host.reviewFeatures()) as { items: PairView[] }).items
@@ -745,18 +763,23 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
         delta,
       );
       nextAlignments = fillRemap.alignments;
+      machineSplice = {
+        start: scalarOffset(insertAt),
+        oldEnd: scalarOffset(insertAt),
+        newEnd: scalarOffset(insertAt + delta),
+      };
       if (!staged) {
-        splices = {
-          target: {
-            start: scalarOffset(insertAt),
-            oldEnd: scalarOffset(insertAt),
-            newEnd: scalarOffset(insertAt + delta),
-          },
-        };
+        splices = { target: machineSplice };
       }
       plan.pieces[item.index] = body.text;
     }
     const nextDraft: Draft = { ...workingDraft, target: nextTarget, alignments: nextAlignments };
+    const nextUntouchedMachine = remapUntouchedMachineTargetParagraphs(
+      workingDraft.target,
+      nextTarget,
+      staged ? [] : curState.untouchedMachineTargetSegments,
+      { splice: machineSplice, markTouchedAsMachine: true },
+    );
     if (step.kind === 'partial_tail') {
       const foundIdx = segmentInputs(nextDraft).items.find(
         entry => entry.pair.source.core_start === plan.tailStart + step.segment.core_start,
@@ -844,10 +867,14 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
           return {
             ...(staged ? { structure: staged.structure } : {}),
             tmReceipt: nextReceipt,
+            untouchedMachineTargetSegments: nextUntouchedMachine,
             ...segmentRefsPatch,
           };
         }
-        return segmentRefsPatch;
+        return {
+          untouchedMachineTargetSegments: nextUntouchedMachine,
+          ...segmentRefsPatch,
+        };
       },
     });
     host.dispatchRun({ type: 'done', key: item.key });
@@ -1503,25 +1530,31 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
       const remap = remapForSplice(latest.alignments, 'target', latest.source, nextTarget, region.core_start, region.core_end, replacementLen);
       const nextDraft: Draft = { ...latest, target: nextTarget, alignments: remap.alignments };
       const pairRecord = buildPairRecord(nextDraft);
+      const targetSplice: Splice = {
+        start: region.core_start,
+        oldEnd: region.core_end,
+        newEnd: scalarOffset(region.core_start + replacementLen),
+      };
+      const nextUntouchedMachine = remapUntouchedMachineTargetParagraphs(
+        latest.target,
+        nextTarget,
+        curState.untouchedMachineTargetSegments,
+        { splice: targetSplice, markTouchedAsMachine: true },
+      );
       host.commit({
         draft: nextDraft,
         invalidated: remap.invalidated,
-        splices: {
-          target: {
-            start: region.core_start,
-            oldEnd: region.core_end,
-            newEnd: scalarOffset(region.core_start + replacementLen),
-          },
-        },
+        splices: { target: targetSplice },
         notice: alignmentNotice(latest.alignments, remap) ?? 'sem:retranslated',
-        ...(pairRecord ? {
-          extraPatch: () => ({
+        extraPatch: () => ({
+          untouchedMachineTargetSegments: nextUntouchedMachine,
+          ...(pairRecord ? {
             segmentPromptReferences: {
               ...host.getState().segmentPromptReferences,
               [view.pair.index]: pairRecord,
             },
-          }),
-        } : {}),
+          } : {}),
+        }),
       });
       return;
     }
@@ -1548,25 +1581,31 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
     );
     const nextDraft: Draft = { ...latest, target: nextTarget, alignments: remap.alignments };
     const pairRecord = buildPairRecord(nextDraft);
+    const targetSplice: Splice = {
+      start: scalarOffset(insertAt),
+      oldEnd: scalarOffset(insertAt),
+      newEnd: scalarOffset(insertAt + delta),
+    };
+    const nextUntouchedMachine = remapUntouchedMachineTargetParagraphs(
+      latest.target,
+      nextTarget,
+      curState.untouchedMachineTargetSegments,
+      { splice: targetSplice, markTouchedAsMachine: true },
+    );
     host.commit({
       draft: nextDraft,
       invalidated: remap.invalidated,
-      splices: {
-        target: {
-          start: scalarOffset(insertAt),
-          oldEnd: scalarOffset(insertAt),
-          newEnd: scalarOffset(insertAt + delta),
-        },
-      },
+      splices: { target: targetSplice },
       notice: alignmentNotice(latest.alignments, remap) ?? 'sem:translated',
-      ...(pairRecord ? {
-        extraPatch: () => ({
+      extraPatch: () => ({
+        untouchedMachineTargetSegments: nextUntouchedMachine,
+        ...(pairRecord ? {
           segmentPromptReferences: {
             ...host.getState().segmentPromptReferences,
             [view.pair.index]: pairRecord,
           },
-        }),
-      } : {}),
+        } : {}),
+      }),
     });
   } catch {
     if (!host.rt.disposed && host.rt.documentEpoch === epoch && !abort.signal.aborted) {

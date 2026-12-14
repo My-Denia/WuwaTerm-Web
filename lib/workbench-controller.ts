@@ -121,7 +121,10 @@ import {
   type WorkbenchSnapshot,
   type WorkspaceMode,
 } from './workbench-store.ts';
-import { remapManualTargetParagraphs } from './workbench-segment-filter.ts';
+import {
+  remapUntouchedMachineTargetParagraphs,
+  type SegmentRowSnapshotStamp,
+} from './workbench-segment-filter.ts';
 import {
   hasResumableTranslate as tmHasResumableTranslate,
   sendTranslate,
@@ -284,7 +287,7 @@ export class WorkbenchController {
       documentPromptReference: null,
       segmentPromptReferences: {},
       structuredFormat: null,
-      manuallyEditedSegments: [],
+      untouchedMachineTargetSegments: [],
       autoPropagateOnConfirm: true,
       lastAutoPropagate: null,
     };
@@ -472,7 +475,7 @@ export class WorkbenchController {
     this.setState({
       alignmentInvalidations: [],
       structuredFormat: null,
-      manuallyEditedSegments: [],
+      untouchedMachineTargetSegments: [],
       ...nextPatch,
       phase: 'idle',
       translating: false,
@@ -511,7 +514,7 @@ export class WorkbenchController {
     this.rt.composition = null;
     this.rt.future = [];
     const serial = ++this.rt.historySerial;
-    const { draft, choices, imported, semantic, history, alignmentInvalidations: invalidations, manuallyEditedSegments } = this.state;
+    const { draft, choices, imported, semantic, history, alignmentInvalidations: invalidations, untouchedMachineTargetSegments } = this.state;
     return {
       serial,
       history: [...history.slice(-(MAX_UNDO - 1)), {
@@ -521,7 +524,7 @@ export class WorkbenchController {
         semantic,
         serial,
         invalidations,
-        manuallyEditedSegments: [...manuallyEditedSegments],
+        untouchedMachineTargetSegments: [...untouchedMachineTargetSegments],
       }],
     };
   }
@@ -531,7 +534,7 @@ export class WorkbenchController {
     this.rt.composition = null;
     this.rt.future = [];
     const serial = ++this.rt.historySerial;
-    const { draft, choices, imported, reports, semantic, history, documentCheckpoint, alignmentInvalidations: invalidations, structuredFormat, manuallyEditedSegments } = this.state;
+    const { draft, choices, imported, reports, semantic, history, documentCheckpoint, alignmentInvalidations: invalidations, structuredFormat, untouchedMachineTargetSegments } = this.state;
     const saved: UndoEntry = {
       draft,
       choices,
@@ -542,7 +545,7 @@ export class WorkbenchController {
       replacedDocument: true,
       invalidations,
       structuredFormat,
-      manuallyEditedSegments: [...manuallyEditedSegments],
+      untouchedMachineTargetSegments: [...untouchedMachineTargetSegments],
     };
     const nextHistory = [...history.slice(-(MAX_UNDO - 1)), saved];
     const checkpoint = kind && workPresent(draft, choices, reports, semantic)
@@ -603,15 +606,15 @@ export class WorkbenchController {
       nextSemantic = update(nextSemantic);
     }
     const extra = extraPatch ? extraPatch(nextSemantic, serial) : {};
-    const autoRemappedManual = next && next !== before.draft && next.target !== before.draft.target && extra.manuallyEditedSegments === undefined
+    const autoRemappedMachine = next && next !== before.draft && next.target !== before.draft.target && extra.untouchedMachineTargetSegments === undefined
       ? {
-          manuallyEditedSegments: remapManualTargetParagraphs(
+          untouchedMachineTargetSegments: remapUntouchedMachineTargetParagraphs(
             before.draft.target,
             next.target,
-            before.manuallyEditedSegments,
+            before.untouchedMachineTargetSegments,
             {
               splice: splices?.target ?? null,
-              markTouchedAsManual: false,
+              markTouchedAsMachine: false,
             },
           ),
         }
@@ -620,7 +623,7 @@ export class WorkbenchController {
       history,
       draft: nextDraft,
       semantic: nextSemantic,
-      ...autoRemappedManual,
+      ...autoRemappedMachine,
       ...(invalidated && invalidated.length ? { alignmentInvalidations: appendInvalidations(before.alignmentInvalidations, invalidated) } : {}),
       sourceDirtyForTranslation,
       phase,
@@ -880,6 +883,7 @@ export class WorkbenchController {
     sourceText: string;
     targetText: string;
     tmEntries?: readonly TmEntry[];
+    expectedStamp?: SegmentRowSnapshotStamp;
   }): AutoPropagateResult {
     return longAutoPropagateConfirmedSegment(this.host, input);
   }

@@ -75,6 +75,7 @@ export type SharedToolsProps = {
   onInsertConcordanceTarget: (text: string) => void;
   documentEpoch: number;
   getDocumentEpoch: () => number;
+  getSnapshotStamp: () => SegmentRowSnapshotStamp;
   getTermPromoteContext: (direction: TmDirection, sourceText: string) => {
     beforeTarget: string | null;
     promptReferences: readonly TmLexicalTermReference[];
@@ -85,7 +86,7 @@ export type SharedToolsProps = {
     sourceText: string;
     targetText: string;
     entries: readonly TmEntry[];
-    expectedEpoch: number;
+    expectedStamp: SegmentRowSnapshotStamp;
   }) => void;
   autoPropagateOnConfirm: boolean;
   onAutoPropagateOnConfirmChange: (enabled: boolean) => void;
@@ -165,6 +166,7 @@ function MemoryPanel({ tools }: { tools: SharedToolsProps }) {
     termbaseEntries={tools.termbaseEntries}
     documentEpoch={tools.documentEpoch}
     getDocumentEpoch={tools.getDocumentEpoch}
+    getSnapshotStamp={tools.getSnapshotStamp}
     getTermPromoteContext={tools.getTermPromoteContext}
     onConfirmedBaseline={tools.onConfirmedTmBaseline}
     onConfirmedSegment={tools.onConfirmedTmSegment}

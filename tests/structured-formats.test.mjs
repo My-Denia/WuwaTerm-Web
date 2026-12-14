@@ -296,6 +296,87 @@ test('corrupt, empty, binary, oversized, over-segment, and prototype-polluting i
   assert.equal(errorCode(() => parseStructuredJson(deepJson)), 'structured_too_deep');
 });
 
+test('structured JSON rejects decoded NUL, lone surrogates, and illegal C0 controls while allowing valid surrogate pairs and whitespace escapes', async () => {
+  const rejected = [
+    '{"dialogue": "今汐\\u0000你好"}', // decoded NUL
+    '{"k": "\\ud800"}',                 // lone high surrogate
+    '{"k": "\\udfff"}',                 // lone low surrogate
+    '{"k": "\\udc00\\ud800"}',          // reversed surrogate pair
+    '{"k": "a\\u0007b"}',               // C0 BEL
+    '{"k": "\\u0001"}',                 // C0 SOH
+    '{"k": "\\u000b"}',                 // C0 VT (even whitespace-only)
+    '{"k": "\\u000c"}',                 // C0 FF (even whitespace-only)
+    '{"k": "a\\u001fb"}',               // C0 US
+  ];
+  for (const body of rejected) {
+    assert.equal(errorCode(() => parseStructuredJson(body)), 'structured_binary_content', body);
+  }
+
+  // Valid emoji surrogate pair (\uD83D\uDE00 = 😀) and \n / \t / \r escapes are allowed.
+  const validJson = '{"emoji": "今汐\\uD83D\\uDE00", "multiline": "第一行\\n\\t第二行\\r\\n第三行"}';
+  const parsed = parseStructuredJson(validJson, 'valid.json');
+  assert.equal(parsed.envelope.segmentCount, 2);
+  assert.equal(parsed.source, '今汐😀\n\n第一行\n\t第二行\n第三行');
+  assert.equal(exportStructuredDocument(parsed.envelope, parsed.source).content, validJson);
+
+  // WorkbenchController.importFile also surfaces structured_binary_content cleanly without replacing current draft.
+  const doc = createWorkbenchController({
+    post: async () => { throw new Error('unexpected network call'); },
+  });
+  doc.replaceWithText('保留原稿');
+  const outcome = await doc.importFile(fileFromText('bad-escape.json', '{"dialogue": "今汐\\u0000你好"}'));
+  assert.equal(outcome.status, 'error');
+  assert.equal(doc.getSnapshot().error?.code, 'structured_binary_content');
+  assert.equal(doc.getSnapshot().draft.source, '保留原稿');
+});
+
+test('CSV unedited cells/short rows and mixed CRLF/LF SRT round-trip byte-for-byte (Windows parity)', () => {
+  const csvSamples = [
+    'source,target\nA," B "\n',                       // quoted padding around translation
+    'source,target\nA\nB,b\n\nC',                     // short rows with missing target column
+    'source,target\r\n"a ""quoted"", cell",  \r\n',   // unquoted whitespace-only target cell
+    'source\nA,metadata\n\nB',                        // extra metadata cell, no target column
+  ];
+  for (const sample of csvSamples) {
+    const parsed = parseCsv(sample, 'parity.csv');
+    const out = exportStructuredDocument(parsed.envelope, parsed.target, {
+      sourceText: parsed.source,
+      alignments: parsed.alignments,
+    });
+    assert.equal(out.content, sample, sample);
+  }
+
+  // Editing a padded CSV target cell preserves its original cell padding.
+  const padded = parseCsv('source,target\nA," B "\n', 'pad.csv');
+  assert.equal(exportStructuredDocument(padded.envelope, 'See').content, 'source,target\nA, See \n');
+
+  // Mixed CRLF/LF SRT preserves every line terminator on both unmodified and translated export.
+  const mixedSrt =
+    '1\r\n00:00:01,000 --> 00:00:02,000\n今汐\r\n'
+    + '\r\n'
+    + '2\n00:00:03,000 --> 00:00:04,000\r\n天光已明\n';
+  const parsedSrt = parseSrt(mixedSrt, 'mixed.srt');
+  assert.equal(exportStructuredDocument(parsedSrt.envelope, parsedSrt.source).content, mixedSrt);
+  assert.equal(
+    exportStructuredDocument(parsedSrt.envelope, 'Jinhsi\n\nDawn').content,
+    '1\r\n00:00:01,000 --> 00:00:02,000\nJinhsi\r\n\r\n2\n00:00:03,000 --> 00:00:04,000\r\nDawn\n',
+  );
+
+  // Mixed-EOL multi-line SRT (CRLF header + LF multi-line cue body): bilingual export must not
+  // mistake CRLF-reconstructed source text for a translation and duplicate the cue body.
+  const mixedMultilineSrt = '1\r\n00:00:01,000 --> 00:00:02,000\n甲\n乙\n';
+  const parsedMixedMulti = parseSrt(mixedMultilineSrt, 'mixed-multi.srt');
+  assert.equal(parsedMixedMulti.envelope.eol, '\r\n');
+  assert.equal(
+    exportStructuredDocument(parsedMixedMulti.envelope, parsedMixedMulti.source, { bilingual: true }).content,
+    mixedMultilineSrt,
+  );
+  assert.equal(
+    exportStructuredDocument(parsedMixedMulti.envelope, 'Alpha\nBeta', { bilingual: true }).content,
+    '1\r\n00:00:01,000 --> 00:00:02,000\nAlpha\nBeta\r\n甲\n乙\n',
+  );
+});
+
 test('WorkbenchController preserves UTF-8 BOM across SRT, CSV, and JSON import/export', async () => {
   const cases = [
     {
