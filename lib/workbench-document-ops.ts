@@ -833,10 +833,14 @@ export async function translateInReviewDocument(host: WorkbenchHost, options: { 
     const known = host.getState().capabilities ?? await (host.rt.capabilitiesPromise ?? Promise.resolve([]));
     if (host.rt.disposed || abort.signal.aborted || host.rt.docGeneration !== mine) return;
     const beforePost = host.getState();
-    const { contextOn, retrievalOn, userMemoryContextOn, promptRefsOn } = translationRequestFlags(known, beforePost.includePromptReferences);
+    const { contextOn, retrievalOn, userMemoryContextOn, longDocLedgerOn, promptRefsOn } = translationRequestFlags(known, beforePost.includePromptReferences);
     const effectiveDirection = auto ? inferDirection(source) : direction;
     const userMemory = userMemoryContextOn
-      ? buildUserMemoryContext(host, { coreText: source, direction: effectiveDirection })
+      ? buildUserMemoryContext(host, {
+          coreText: source,
+          direction: effectiveDirection,
+          longDocLedger: longDocLedgerOn,
+        })
       : {};
     const context = contextOn
       ? {

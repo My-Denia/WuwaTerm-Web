@@ -7,6 +7,11 @@ import type {
   KnownOfficialTerm,
   OfficialTermIndex,
 } from './consistency-lqa.ts';
+import {
+  validateEntityProfileDraft,
+  type EntityProfile,
+  type EntityProfileValidationErrorCode,
+} from './document-anchor.ts';
 import type { EditRangeHint } from './editor-coords.ts';
 import { emptyTargetedReview, isLong, sessionReviewFeatures, type RepairPreviewResult } from './long-review.ts';
 import { initialRun } from './semantic-run.js';
@@ -162,6 +167,8 @@ export {
 };
 export type {
   AutoPropagateResult,
+  EntityProfile,
+  EntityProfileValidationErrorCode,
   PromptReferenceCall,
   PromptReferenceEntryKind,
   PromptReferenceItem,
@@ -290,6 +297,7 @@ export class WorkbenchController {
       untouchedMachineTargetSegments: [],
       autoPropagateOnConfirm: true,
       lastAutoPropagate: null,
+      entityProfiles: [],
     };
 
     this.host = {
@@ -498,6 +506,7 @@ export class WorkbenchController {
       tmPreparing: false,
       documentPromptReference: null,
       segmentPromptReferences: {},
+      entityProfiles: [],
     });
     this.rt.structureAbort?.abort();
     this.rt.structureAbort = null;
@@ -696,6 +705,33 @@ export class WorkbenchController {
   dismissAutoPropagateFeedback(): void { this.setState({ lastAutoPropagate: null }); }
   setRetrievalMode(mode: TranslationRetrievalMode): void { this.setState({ retrievalMode: mode }); }
   setIncludePromptReferences(include: boolean): void { this.setState({ includePromptReferences: include }); }
+
+  upsertEntityProfile(
+    input: { name: string; rendering?: string; pronoun?: string; address?: string },
+    editingIndex: number | null = null,
+  ): { ok: true; profiles: readonly EntityProfile[]; totalScalars: number } | { ok: false; code: EntityProfileValidationErrorCode; max?: number } {
+    const existing = this.state.entityProfiles;
+    const validated = validateEntityProfileDraft(input, existing, editingIndex);
+    if (!validated.ok) return validated;
+    const isEditing = editingIndex !== null && Number.isInteger(editingIndex) && editingIndex >= 0 && editingIndex < existing.length;
+    const next = isEditing
+      ? existing.map((item, idx) => (idx === editingIndex ? validated.profile : item))
+      : [...existing, validated.profile];
+    this.setState({ entityProfiles: next });
+    return { ok: true, profiles: next, totalScalars: validated.totalScalars };
+  }
+
+  removeEntityProfile(index: number): boolean {
+    const existing = this.state.entityProfiles;
+    if (!Number.isInteger(index) || index < 0 || index >= existing.length) return false;
+    this.setState({ entityProfiles: existing.filter((_, idx) => idx !== index) });
+    return true;
+  }
+
+  clearEntityProfiles(): void {
+    if (this.state.entityProfiles.length === 0) return;
+    this.setState({ entityProfiles: [] });
+  }
 
   private restoreUserMemoryPreference = (event?: StorageEvent): void => {
     if (event?.key != null && event.key !== USER_MEMORY_PREFERENCE) return;

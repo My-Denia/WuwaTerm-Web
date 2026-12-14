@@ -471,6 +471,9 @@ footer div { display:flex; gap:20px; }
 .my-terms-form select { margin-bottom:9px; }
 .my-terms-form input { margin-bottom:9px; }
 .my-terms-form label { margin-bottom:5px; }
+.entity-profiles-unsupported { margin:8px 0 0; padding:6px 8px; border:1px solid var(--caution-line); border-radius:6px; background:var(--caution-bg); color:var(--caution-text); font-size:11px; line-height:1.6; overflow-wrap:anywhere; }
+.entity-profiles-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 10px; }
+.entity-profiles-grid > div { min-width:0; }
 
 .manuscript-workspace { gap:18px; }
 .document-workspace[data-mode="manuscript"] { width:min(1440px,100%); }
@@ -686,6 +689,7 @@ footer div { display:flex; gap:20px; }
   .manuscript-editor-pane,.manuscript-review-pane,.term-lookup,.my-terms,.my-memory,.concordance-panel { padding:14px; }
   .workspace-inspector { padding:0; }
   .inspector-panel { padding:14px; }
+  .entity-profiles-grid { grid-template-columns:minmax(0,1fr); }
   .inspector-tabs [role="tab"] { min-height:40px; padding:6px 6px; font-size:11px; }
   .cm6-editor-host .cm-scroller { min-height:180px; max-height:360px; }
   .toolbar-segment-pill { margin-left:0; }
