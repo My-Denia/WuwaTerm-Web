@@ -361,6 +361,20 @@ test('CSV unedited cells/short rows and mixed CRLF/LF SRT round-trip byte-for-by
     exportStructuredDocument(parsedSrt.envelope, 'Jinhsi\n\nDawn').content,
     '1\r\n00:00:01,000 --> 00:00:02,000\nJinhsi\r\n\r\n2\n00:00:03,000 --> 00:00:04,000\r\nDawn\n',
   );
+
+  // Mixed-EOL multi-line SRT (CRLF header + LF multi-line cue body): bilingual export must not
+  // mistake CRLF-reconstructed source text for a translation and duplicate the cue body.
+  const mixedMultilineSrt = '1\r\n00:00:01,000 --> 00:00:02,000\n甲\n乙\n';
+  const parsedMixedMulti = parseSrt(mixedMultilineSrt, 'mixed-multi.srt');
+  assert.equal(parsedMixedMulti.envelope.eol, '\r\n');
+  assert.equal(
+    exportStructuredDocument(parsedMixedMulti.envelope, parsedMixedMulti.source, { bilingual: true }).content,
+    mixedMultilineSrt,
+  );
+  assert.equal(
+    exportStructuredDocument(parsedMixedMulti.envelope, 'Alpha\nBeta', { bilingual: true }).content,
+    '1\r\n00:00:01,000 --> 00:00:02,000\nAlpha\nBeta\r\n甲\n乙\n',
+  );
 });
 
 test('WorkbenchController preserves UTF-8 BOM across SRT, CSV, and JSON import/export', async () => {

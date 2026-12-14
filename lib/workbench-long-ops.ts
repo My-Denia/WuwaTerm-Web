@@ -48,7 +48,9 @@ import { emptyStructure, structurePlan } from './structure-layer.ts';
 import type { TmEntry } from './translation-memory.ts';
 import {
   applyAutoPropagateToDraft,
+  isSegmentRowSnapshotCurrent,
   type AutoPropagateSkippedSegment,
+  type SegmentRowSnapshotStamp,
 } from './workbench-segment-filter.ts';
 import { scalarOffset } from './workbench-model.ts';
 import type {
@@ -644,9 +646,22 @@ export function autoPropagateConfirmedSegment(
     sourceText: string;
     targetText: string;
     tmEntries?: readonly TmEntry[];
+    expectedStamp?: SegmentRowSnapshotStamp;
   },
 ): AutoPropagateResult {
   const state = host.getState();
+  if (input.expectedStamp && !isSegmentRowSnapshotCurrent(state, input.expectedStamp)) {
+    return {
+      applied: 0,
+      skippedProtected: 0,
+      skippedConfirmed: 0,
+      skippedDifferentContext: 0,
+      skippedUnaligned: 0,
+      appliedSegments: [],
+      skippedSegments: [],
+      undoSerial: null,
+    };
+  }
   const outcome = applyAutoPropagateToDraft({
     draft: state.draft,
     sourceSegmentIndex: input.segmentIndex,

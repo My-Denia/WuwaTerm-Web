@@ -121,7 +121,10 @@ import {
   type WorkbenchSnapshot,
   type WorkspaceMode,
 } from './workbench-store.ts';
-import { remapUntouchedMachineTargetParagraphs } from './workbench-segment-filter.ts';
+import {
+  remapUntouchedMachineTargetParagraphs,
+  type SegmentRowSnapshotStamp,
+} from './workbench-segment-filter.ts';
 import {
   hasResumableTranslate as tmHasResumableTranslate,
   sendTranslate,
@@ -880,6 +883,7 @@ export class WorkbenchController {
     sourceText: string;
     targetText: string;
     tmEntries?: readonly TmEntry[];
+    expectedStamp?: SegmentRowSnapshotStamp;
   }): AutoPropagateResult {
     return longAutoPropagateConfirmedSegment(this.host, input);
   }

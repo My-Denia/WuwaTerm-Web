@@ -573,6 +573,7 @@ export function DocumentWorkspace() {
     concordanceRequestManager, onInsertConcordanceTarget: insertConcordanceTarget,
     documentEpoch: snapshot.documentEpoch,
     getDocumentEpoch: tm.getDocumentEpoch,
+    getSnapshotStamp: tm.getSnapshotStamp,
     getTermPromoteContext: tm.getTermPromoteContext,
     onConfirmedTmBaseline: tm.recordConfirmedTmBaseline,
     onConfirmedTmSegment: tm.handleConfirmedSegment,

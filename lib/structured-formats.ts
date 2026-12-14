@@ -631,7 +631,10 @@ function exportSrt(
     let bodyText: string;
     if (translatedText === null) {
       bodyText = cue.originalBody;
-    } else if (bilingual && translatedText.trim() !== cue.originalText.trim()) {
+    } else if (
+      bilingual
+      && normalizeInternalNewlines(translatedText).normalized.trim() !== cue.originalText.trim()
+    ) {
       const translatedFormatted = joinSrtLines(translatedText, cue.bodyTerms, envelope.eol);
       bodyText = bilingualOrder === 'source-first'
         ? `${cue.originalBody}${envelope.eol}${translatedFormatted}`
@@ -925,18 +928,18 @@ function buildCsvParseResult(
   let alignments: Alignment[] | null = null;
 
   if (resolvedTargetCol >= 0) {
-    const nonEmptyCount = entries.filter(e => e.existingTarget.trim().length > 0).length;
+    const nonEmptyCount = entries.filter(e => e.originalTargetSlots.length > 0).length;
     if (nonEmptyCount === entries.length) {
       const targetSlots: string[] = [];
       let alignedBySlots = true;
       for (let i = 0; i < entries.length; i += 1) {
-        const tSplit = splitIntoSlots(entries[i].existingTarget);
-        if (tSplit.slots.length !== entries[i].slotMeta.slotCount) {
+        const tSlots = entries[i].originalTargetSlots;
+        if (tSlots.length !== entries[i].slotMeta.slotCount) {
           alignedBySlots = false;
           break;
         }
-        for (let s = 0; s < tSplit.slots.length; s += 1) {
-          targetSlots.push(tSplit.slots[s]);
+        for (let s = 0; s < tSlots.length; s += 1) {
+          targetSlots.push(tSlots[s]);
         }
       }
       if (alignedBySlots) {
@@ -963,14 +966,13 @@ function buildCsvParseResult(
         };
         srcScalarCursor += sLen + 2;
 
-        const rawTarget = entries[i].existingTarget;
-        if (rawTarget.trim().length > 0) {
-          const tSplit = splitIntoSlots(rawTarget);
-          if (tSplit.slots.length !== 1) {
+        const tSlots = entries[i].originalTargetSlots;
+        if (tSlots.length > 0) {
+          if (tSlots.length !== 1) {
             canAlign = false;
             break;
           }
-          const tSlot = tSplit.slots[0];
+          const tSlot = tSlots[0];
           const tLen = Array.from(tSlot).length;
           if (targetChunks.length > 0) tgtScalarCursor += 2;
           const tgtSpan: Span = {

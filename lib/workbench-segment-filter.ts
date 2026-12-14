@@ -169,6 +169,21 @@ function toIndexSet(input: readonly number[] | ReadonlySet<number> | null | unde
   return new Set<number>(input);
 }
 
+/**
+ * Captures the complete live snapshot stamp checked before and after async segment confirmations.
+ */
+export function captureSegmentRowSnapshotStamp(
+  live: { documentEpoch: number; sourceRevision: number; targetRevision: number; draft: Pick<Draft, 'direction' | 'alignments'> },
+): SegmentRowSnapshotStamp {
+  return {
+    documentEpoch: live.documentEpoch,
+    sourceRevision: live.sourceRevision,
+    targetRevision: live.targetRevision,
+    direction: live.draft.direction,
+    alignments: live.draft.alignments,
+  };
+}
+
 /** Verifies whether a deferred segment filter snapshot still matches the live controller state. */
 export function isSegmentRowSnapshotCurrent(
   live: { documentEpoch: number; sourceRevision: number; targetRevision: number; draft: Pick<Draft, 'direction' | 'alignments'> },
@@ -1063,7 +1078,9 @@ export function remapUntouchedMachineTargetParagraphs(
       if (matched && matched.text === ap.text && priorSet.has(matched.index)) {
         nextUntouched.push(i);
       }
-    } else if (markTouchedAsMachine) {
+    } else if (markTouchedAsMachine && splice.start <= ap.coreStart && splice.newEnd >= ap.coreEnd) {
+      // Only whitelist a target paragraph when the machine write completely covers its core;
+      // partial sub-span overwrites inside a shared target paragraph stay conservatively protected.
       nextUntouched.push(i);
     }
   }

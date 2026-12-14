@@ -23,6 +23,7 @@ import {
   applyAutoPropagateToDraft,
   batchConfirmSegmentsToTm,
   buildSegmentStatusRows,
+  captureSegmentRowSnapshotStamp,
   countSegmentStatuses,
   filterSegmentRows,
   isSegmentRowSnapshotCurrent,
@@ -635,6 +636,126 @@ test('stale deferred snapshot stamp rejects confirmation after edit, alignment c
   // Replacing document invalidates documentEpoch.
   doc.replaceWithText('丙\n\n丁');
   assert.equal(isSegmentRowSnapshotCurrent(doc.getSnapshot(), stamp2), false);
+});
+
+test('partial machine retranslation inside a shared explicitly-aligned target paragraph never whitelists adjacent human text', async () => {
+  // Each paragraph is ~1,000 chars (< SEGMENT_LIMIT 1800, sum of any two > 1800) so `semanticSegmentViews`
+  // exposes all 6 explicit alignments as individual pairs (0..5).
+  // Two identical context blocks (`fillerA` / `dupSource` / `fillerB`).
+  // In block 2, seg 4 (`dupSource`) and seg 5 (`fillerB`) share target paragraph 4 (`"HUMAN old"`) via explicit sub-spans.
+  const fillerA = `前文：${'鸣潮剧情背景说明。'.repeat(110)}`;
+  const dupSource = `重复台词：${'今汐站在今州城头。'.repeat(110)}`;
+  const fillerB = `后文：${'远方残象潮逐渐退去。'.repeat(110)}`;
+  const sourceParas = [fillerA, dupSource, fillerB, fillerA, dupSource, fillerB];
+  const source = sourceParas.join('\n\n');
+  const targetParas = ['Prev A', 'Confirmed', 'Tail B', 'Prev A', 'HUMAN old'];
+  const target = targetParas.join('\n\n');
+
+  let sCur = 0;
+  const srcSpans = sourceParas.map(text => {
+    const start = sCur;
+    const end = start + Array.from(text).length;
+    sCur = end + 2;
+    return { start: scalarOffset(start), end: scalarOffset(end), text };
+  });
+  let tCur = 0;
+  const tgtParaSpans = targetParas.map(text => {
+    const start = tCur;
+    const end = start + Array.from(text).length;
+    tCur = end + 2;
+    return { start, end, text };
+  });
+  const sharedParaStart = tgtParaSpans[4].start;
+  const alignments = [
+    { source: srcSpans[0], target: { start: scalarOffset(tgtParaSpans[0].start), end: scalarOffset(tgtParaSpans[0].end), text: 'Prev A' } },
+    { source: srcSpans[1], target: { start: scalarOffset(tgtParaSpans[1].start), end: scalarOffset(tgtParaSpans[1].end), text: 'Confirmed' } },
+    { source: srcSpans[2], target: { start: scalarOffset(tgtParaSpans[2].start), end: scalarOffset(tgtParaSpans[2].end), text: 'Tail B' } },
+    { source: srcSpans[3], target: { start: scalarOffset(tgtParaSpans[3].start), end: scalarOffset(tgtParaSpans[3].end), text: 'Prev A' } },
+    { source: srcSpans[4], target: { start: scalarOffset(sharedParaStart), end: scalarOffset(sharedParaStart + 5), text: 'HUMAN' } },
+    { source: srcSpans[5], target: { start: scalarOffset(sharedParaStart + 6), end: scalarOffset(sharedParaStart + 9), text: 'old' } },
+  ];
+
+  // Reopen manuscript (empty whitelist), then machine-retranslate ONLY sub-span seg 5 (`old` -> `new`).
+  let replyText = 'new';
+  const doc = createWorkbenchController({
+    disableLocalStructureWorker: true,
+    post: async () => ({
+      response: new Response(null, { status: 200 }),
+      value: { text: replyText, kind: 'llm', direction: 'en' },
+    }),
+  });
+  loadDraft(doc, makeDraft(source, target, 'en', alignments));
+  assert.deepEqual(doc.getSnapshot().untouchedMachineTargetSegments, []);
+
+  await doc.translatePair(5);
+  assert.equal(doc.getSnapshot().draft.target.endsWith('HUMAN new'), true);
+  // Shared paragraph 4 was only partially overwritten -> MUST NOT enter the machine whitelist!
+  assert.deepEqual(doc.getSnapshot().untouchedMachineTargetSegments, []);
+
+  // Confirming seg 1 (`dupSource` -> `Confirmed`) MUST NOT overwrite adjacent `"HUMAN"` in seg 4!
+  const prop = doc.autoPropagateConfirmedSegment({
+    segmentIndex: 1,
+    sourceText: dupSource,
+    targetText: 'Confirmed',
+  });
+  assert.equal(prop.applied, 0);
+  assert.equal(prop.skippedProtected, 1);
+  assert.equal(prop.skippedSegments.some(s => s.segmentIndex === 4 && s.reason === 'protected_target'), true);
+  assert.equal(doc.getSnapshot().draft.target.endsWith('HUMAN new'), true);
+
+  // Positive contrast: retranslating seg 2 (`Tail B`, which owns its entire target paragraph 2) DOES whitelist paragraph 2.
+  replyText = 'Retranslated Tail';
+  await doc.translatePair(2);
+  assert.deepEqual(doc.getSnapshot().untouchedMachineTargetSegments, [2]);
+});
+
+test('async confirm snapshot stamp cancels auto-propagate when source context, target, direction, alignments, or epoch drifts in flight', async () => {
+  const initialSource = ['A', 'X', 'B', 'C', 'X', 'B'].join('\n\n');
+  const initialTarget = ['tA', 'Confirmed X', 'tB', 'tC', 'Old X', 'tB'].join('\n\n');
+  const doc = createWorkbenchController({
+    disableLocalStructureWorker: true,
+    post: async () => ({
+      response: new Response(null, { status: 200 }),
+      value: { text: initialTarget, kind: 'llm', direction: 'en' },
+    }),
+  });
+  doc.replaceWithText(initialSource);
+  await translateWholeViaMock(doc, initialTarget);
+  assert.deepEqual(doc.getSnapshot().untouchedMachineTargetSegments, [0, 1, 2, 3, 4, 5]);
+
+  // Capture full stamp when async confirm starts on seg 1 (`X`, originally in context A/B != C/B).
+  const startStamp = captureSegmentRowSnapshotStamp(doc.getSnapshot());
+  const startEpoch = doc.getSnapshot().documentEpoch;
+
+  // User edits seg 0 source `A` -> `C` while async confirm is still in flight (same documentEpoch!).
+  doc.editText('source', ['C', 'X', 'B', 'C', 'X', 'B'].join('\n\n'), { coalesce: false });
+  assert.equal(doc.getSnapshot().documentEpoch, startEpoch);
+  assert.equal(isSegmentRowSnapshotCurrent(doc.getSnapshot(), startStamp), false);
+
+  // Stale stamp MUST cancel auto-propagate completely even though new live context now matches (C/B == C/B).
+  const historyBefore = doc.getSnapshot().history.length;
+  const staleProp = doc.autoPropagateConfirmedSegment({
+    segmentIndex: 1,
+    sourceText: 'X',
+    targetText: 'Confirmed X',
+    expectedStamp: startStamp,
+  });
+  assert.equal(staleProp.applied, 0);
+  assert.equal(staleProp.undoSerial, null);
+  assert.equal(doc.getSnapshot().draft.target, initialTarget);
+  assert.equal(doc.getSnapshot().history.length, historyBefore);
+  assert.equal(doc.getSnapshot().lastAutoPropagate, null);
+
+  // With a fresh current stamp on the updated draft, auto-propagate succeeds cleanly.
+  const freshStamp = captureSegmentRowSnapshotStamp(doc.getSnapshot());
+  const freshProp = doc.autoPropagateConfirmedSegment({
+    segmentIndex: 1,
+    sourceText: 'X',
+    targetText: 'Confirmed X',
+    expectedStamp: freshStamp,
+  });
+  assert.equal(freshProp.applied, 1);
+  assert.deepEqual(freshProp.appliedSegments, [4]);
 });
 
 test('auto-propagate updates same-context untouched machine duplicates in one atomic undo step and skips edited, confirmed, finished, and different-context segments', async () => {

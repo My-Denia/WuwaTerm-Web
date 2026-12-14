@@ -28,6 +28,7 @@ import {
 } from '../../../lib/translation-memory';
 import {
   batchConfirmSegmentsToTm,
+  captureSegmentRowSnapshotStamp,
   isSegmentRowSnapshotCurrent,
   type SegmentRowSnapshotStamp,
   type SegmentStatusRow,
@@ -371,6 +372,7 @@ export function useTmWorkspace(options: {
   }, [doc]);
 
   const getDocumentEpoch = useCallback(() => doc.getSnapshot().documentEpoch, [doc]);
+  const getSnapshotStamp = useCallback(() => captureSegmentRowSnapshotStamp(doc.getSnapshot()), [doc]);
 
   const recordConfirmedTmBaseline = useCallback((
     direction: TmDirection,
@@ -393,16 +395,17 @@ export function useTmWorkspace(options: {
     sourceText: string;
     targetText: string;
     entries: readonly TmEntry[];
-    expectedEpoch: number;
+    expectedStamp: SegmentRowSnapshotStamp;
   }) => {
     const snap = doc.getSnapshot();
-    if (snap.documentEpoch !== info.expectedEpoch) return;
+    if (!isSegmentRowSnapshotCurrent(snap, info.expectedStamp)) return;
     if (!snap.autoPropagateOnConfirm) return;
     doc.autoPropagateConfirmedSegment({
       segmentIndex: info.segmentIndex,
       sourceText: info.sourceText,
       targetText: info.targetText,
       tmEntries: info.entries,
+      expectedStamp: info.expectedStamp,
     });
   }, [doc]);
 
@@ -424,6 +427,7 @@ export function useTmWorkspace(options: {
       return { ok: false, error: 'stale_snapshot' };
     }
     const startEpoch = snap.documentEpoch;
+    const startStamp = captureSegmentRowSnapshotStamp(snap);
     const direction = snap.draft.direction;
     const confirmBasis = getConfirmTmBasis();
     const candidate: TmConfirmCandidate = {
@@ -455,7 +459,7 @@ export function useTmWorkspace(options: {
           sourceText: segment.sourceText,
           targetText: segment.targetText,
           entries: outcome.entries,
-          expectedEpoch: startEpoch,
+          expectedStamp: startStamp,
         });
         return { ok: true, status: outcome.status };
       } finally {
@@ -475,7 +479,7 @@ export function useTmWorkspace(options: {
       sourceText: segment.sourceText,
       targetText: segment.targetText,
       entries: outcome.entries,
-      expectedEpoch: startEpoch,
+      expectedStamp: startStamp,
     });
     return { ok: true, status: outcome.status };
   }, [doc, selfHosted, tmStorageState, tmBatchBusy, getConfirmTmBasis, tmPersistence, recordConfirmedTmBaseline, handleConfirmedSegment]);
@@ -565,6 +569,7 @@ export function useTmWorkspace(options: {
     applyMemorySuggestion,
     getTermPromoteContext,
     getDocumentEpoch,
+    getSnapshotStamp,
     recordConfirmedTmBaseline,
     handleConfirmedSegment,
     confirmSegment,
