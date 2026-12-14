@@ -265,11 +265,10 @@ export function DocumentWorkspace() {
     longDocument,
     activeSemanticId,
     segmentPromptReferences: snapshot.segmentPromptReferences,
-    manuallyEditedSegments: snapshot.manuallyEditedSegments,
     documentEpoch: snapshot.documentEpoch,
     sourceRevision: snapshot.sourceRevision,
     targetRevision: snapshot.targetRevision,
-  }), [draft, snapshot.structure, semantic, basis, reviewFeatures, current, judged, latest, longDocument, activeSemanticId, snapshot.segmentPromptReferences, snapshot.manuallyEditedSegments, snapshot.documentEpoch, snapshot.sourceRevision, snapshot.targetRevision]);
+  }), [draft, snapshot.structure, semantic, basis, reviewFeatures, current, judged, latest, longDocument, activeSemanticId, snapshot.segmentPromptReferences, snapshot.documentEpoch, snapshot.sourceRevision, snapshot.targetRevision]);
   const deferred = useDeferredValue(deferredInput);
   const layer1 = useMemo(
     () => (quick ? EMPTY_LAYER1 : structureViews(deferred.draft, deferred.structure)),
@@ -318,9 +317,8 @@ export function DocumentWorkspace() {
           semantic: deferred.semantic,
           pairViews: deferredPairViews,
           tmEntries: tm.tmEntries,
-          manuallyEditedSegments: deferred.manuallyEditedSegments,
         })),
-    [quick, deferred.draft, layer1, consistencyScan, deferred.latest, deferred.semantic, deferredPairViews, tm.tmEntries, deferred.manuallyEditedSegments],
+    [quick, deferred.draft, layer1, consistencyScan, deferred.latest, deferred.semantic, deferredPairViews, tm.tmEntries],
   );
   const segmentRowStamp = useMemo<SegmentRowSnapshotStamp>(
     () => ({

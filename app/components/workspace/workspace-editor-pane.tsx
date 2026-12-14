@@ -142,10 +142,34 @@ export function WorkspaceEditorPane({
     phase, translating, sourceDirtyForTranslation, notice, error,
     autoDirection, lastTranslation, redoCount, structuredFormat, lastAutoPropagate,
   } = snapshot;
-  const canUndoAutoPropagate = lastAutoPropagate !== null && doc.canUndoLast(lastAutoPropagate.undoSerial);
+  const canUndoAutoPropagate = lastAutoPropagate !== null
+    && lastAutoPropagate.undoSerial !== null
+    && doc.canUndoLast(lastAutoPropagate.undoSerial);
   const autoPropagateSkipped = lastAutoPropagate
-    ? lastAutoPropagate.skippedEdited + lastAutoPropagate.skippedConfirmed
+    ? lastAutoPropagate.skippedProtected + lastAutoPropagate.skippedConfirmed
     : 0;
+  const autoPropagateDiffContext = lastAutoPropagate?.skippedDifferentContext ?? 0;
+  const autoPropagateText = !lastAutoPropagate
+    ? ''
+    : lastAutoPropagate.applied === 0
+      ? fill(m.segmentFilter.propagatedBannerOnlyDiffContext, { diffContext: autoPropagateDiffContext })
+      : autoPropagateSkipped > 0 && autoPropagateDiffContext > 0
+        ? fill(m.segmentFilter.propagatedBannerSkippedAndDiffContext, {
+            n: lastAutoPropagate.applied,
+            skipped: autoPropagateSkipped,
+            diffContext: autoPropagateDiffContext,
+          })
+        : autoPropagateDiffContext > 0
+          ? fill(m.segmentFilter.propagatedBannerDiffContext, {
+              n: lastAutoPropagate.applied,
+              diffContext: autoPropagateDiffContext,
+            })
+          : autoPropagateSkipped > 0
+            ? fill(m.segmentFilter.propagatedBannerSkipped, {
+                n: lastAutoPropagate.applied,
+                skipped: autoPropagateSkipped,
+              })
+            : fill(m.segmentFilter.propagatedBanner, { n: lastAutoPropagate.applied });
   const structuredPillText = structuredFormat
     ? fill(
       structuredFormat.kind === 'srt'
@@ -504,15 +528,9 @@ export function WorkspaceEditorPane({
         aria-live="polite"
         data-testid="auto-propagate-banner"
         data-applied={lastAutoPropagate.applied}
+        data-skipped-different-context={autoPropagateDiffContext}
       >
-        <span className="auto-propagate-text">
-          {autoPropagateSkipped > 0
-            ? fill(m.segmentFilter.propagatedBannerSkipped, {
-                n: lastAutoPropagate.applied,
-                skipped: autoPropagateSkipped,
-              })
-            : fill(m.segmentFilter.propagatedBanner, { n: lastAutoPropagate.applied })}
-        </span>
+        <span className="auto-propagate-text">{autoPropagateText}</span>
         <div className="auto-propagate-actions">
           {canUndoAutoPropagate && (
             <button

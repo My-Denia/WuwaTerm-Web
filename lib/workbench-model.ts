@@ -74,13 +74,14 @@ export type Choice = {
 };
 export type Resolution = { mention_id: string; choice: ChoiceKind; candidate_id?: string };
 export type Snapshot = Draft & { report: Report; trusted: boolean; resolutions: Resolution[] | null };
-export type Undo = { draft: Draft; choices: Choice[]; imported: Choice[]; reports?: Snapshot[]; semantic: SemanticState; serial?: number; replacedDocument?: boolean; structuredFormat?: StructuredFormatEnvelope | null; manuallyEditedSegments?: number[] };
+export type Undo = { draft: Draft; choices: Choice[]; imported: Choice[]; reports?: Snapshot[]; semantic: SemanticState; serial?: number; replacedDocument?: boolean; structuredFormat?: StructuredFormatEnvelope | null; untouchedMachineTargetSegments?: number[] };
 export type AutoPropagateFeedback = {
-  undoSerial: number;
+  undoSerial: number | null;
   sourceSegmentIndex: number;
   applied: number;
-  skippedEdited: number;
+  skippedProtected: number;
   skippedConfirmed: number;
+  skippedDifferentContext: number;
   appliedSegments: number[];
 };
 export type DocumentCheckpoint = { entry: Undo; kind: 'import' | 'replace' | 'clear'; createdAt: number };

@@ -49,8 +49,12 @@ export type SlotSplitMeta = {
 
 export type SrtCueEntry = {
   indexLine: string | null;
+  indexTerm: string;
   timingLine: string;
+  timingTerm: string;
   originalText: string;
+  originalBody: string;
+  bodyTerms: string[];
   translatable: boolean;
   slotMeta: SlotSplitMeta | null;
   leadingGap: string;
@@ -80,6 +84,8 @@ export type CsvEntryMapping = {
   rowIndex: number;
   originalSource: string;
   existingTarget: string;
+  originalTargetSlots: string[];
+  originalTargetMeta: SlotSplitMeta | null;
   slotMeta: SlotSplitMeta;
 };
 
@@ -107,6 +113,7 @@ export type JsonLeafEntry = {
   start: number;
   end: number;
   originalText: string;
+  originalSlots: string[];
   slotMeta: SlotSplitMeta;
 };
 
@@ -155,13 +162,23 @@ const SRT_TIMING_RE = /^[ \t]*(\d{1,}:\d{2}:\d{2}[,.]\d{3})[ \t]*-->[ \t]*(\d{1,
 
 const utf8ByteLength = (text: string): number => new TextEncoder().encode(text).byteLength;
 
-function assertValidRawText(text: string): void {
-  if (utf8ByteLength(text) > MAX_STRUCTURED_FILE_BYTES) {
-    throw new StructuredFormatError('structured_too_large');
-  }
+/**
+ * Rejects NUL (`\u0000`), isolated UTF-16 surrogates (`U+D800–U+DFFF`), and
+ * C0 control characters other than `\t`, `\n`, and `\r` (`\x01–\x08`,
+ * `\x0b–\x0c`, `\x0e–\x1f`). Applied to both raw input files and decoded JSON
+ * string values so `\uXXXX` escapes cannot smuggle unrepresentable characters
+ * into the workbench or manuscript schema.
+ */
+function assertTranslatableText(text: string): void {
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i);
-    if (code === 0 || (code >= 0x01 && code <= 0x08) || (code >= 0x0e && code <= 0x1f)) {
+    if (
+      code === 0
+      || (code >= 0x01 && code <= 0x08)
+      || code === 0x0b
+      || code === 0x0c
+      || (code >= 0x0e && code <= 0x1f)
+    ) {
       throw new StructuredFormatError('structured_binary_content');
     }
     if (code >= 0xd800 && code <= 0xdbff) {
@@ -174,6 +191,13 @@ function assertValidRawText(text: string): void {
       throw new StructuredFormatError('structured_binary_content');
     }
   }
+}
+
+function assertValidRawText(text: string): void {
+  if (utf8ByteLength(text) > MAX_STRUCTURED_FILE_BYTES) {
+    throw new StructuredFormatError('structured_too_large');
+  }
+  assertTranslatableText(text);
   const stripped = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
   if (!stripped.trim()) {
     throw new StructuredFormatError('structured_empty_file');
@@ -203,6 +227,18 @@ function normalizeInternalNewlines(text: string): { normalized: string; internal
 function restoreInternalNewlines(text: string, eol: '\r\n' | '\n'): string {
   const lfOnly = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   return eol === '\r\n' ? lfOnly.replace(/\n/g, '\r\n') : lfOnly;
+}
+
+function joinSrtLines(text: string, terms: readonly string[], eol: '\r\n' | '\n'): string {
+  const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  let out = '';
+  for (let i = 0; i < lines.length; i += 1) {
+    if (i > 0) {
+      out += terms[i - 1] ?? eol;
+    }
+    out += lines[i];
+  }
+  return out;
 }
 
 /**
@@ -366,17 +402,11 @@ function resolveExportSlots(
   return targetSlots;
 }
 
-/**
- * Consumes `meta.slotCount` verified slots for one structured entry. If a
- * multi-slot entry has only a subset of its internal slots translated, fails
- * closed rather than mixing translated and untranslated fragments.
- */
-function consumeResolvedSlots(
+function takeResolvedSlots(
   resolvedSlots: readonly (string | null)[],
   cursor: number,
-  meta: SlotSplitMeta,
-): string | null {
-  const needed = meta.slotCount;
+  needed: number,
+): string[] | null {
   const taken: string[] = [];
   let missingCount = 0;
   for (let s = 0; s < needed; s += 1) {
@@ -391,7 +421,21 @@ function consumeResolvedSlots(
   if (missingCount > 0) {
     throw new StructuredFormatError('structured_export_alignment_mismatch');
   }
-  return reassembleSlots(taken, meta);
+  return taken;
+}
+
+/**
+ * Consumes `meta.slotCount` verified slots for one structured entry. If a
+ * multi-slot entry has only a subset of its internal slots translated, fails
+ * closed rather than mixing translated and untranslated fragments.
+ */
+function consumeResolvedSlots(
+  resolvedSlots: readonly (string | null)[],
+  cursor: number,
+  meta: SlotSplitMeta,
+): string | null {
+  const taken = takeResolvedSlots(resolvedSlots, cursor, meta.slotCount);
+  return taken === null ? null : reassembleSlots(taken, meta);
 }
 
 function makeOutputFilename(inputName: string, ext: string, suffix: string): string {
@@ -467,6 +511,7 @@ export function parseSrt(text: string, filename = 'subtitles.srt'): StructuredPa
     const blockLines = lines.slice(blockStart, i);
 
     let indexLine: string | null = null;
+    let indexTerm = '';
     let timingIdx = -1;
     if (SRT_TIMING_RE.test(blockLines[0].text)) {
       timingIdx = 0;
@@ -475,14 +520,26 @@ export function parseSrt(text: string, filename = 'subtitles.srt'): StructuredPa
         throw new StructuredFormatError('structured_invalid_srt');
       }
       indexLine = blockLines[0].text;
+      indexTerm = blockLines[0].term;
       timingIdx = 1;
     } else {
       throw new StructuredFormatError('structured_invalid_srt');
     }
 
     const timingLine = blockLines[timingIdx].text;
+    const timingTerm = blockLines[timingIdx].term;
     const textLines = blockLines.slice(timingIdx + 1);
     const rawCueText = textLines.map(l => l.text).join('\n');
+    let originalBody = '';
+    const bodyTerms: string[] = [];
+    for (let t = 0; t < textLines.length; t += 1) {
+      if (t < textLines.length - 1) {
+        originalBody += textLines[t].text + textLines[t].term;
+        bodyTerms.push(textLines[t].term);
+      } else {
+        originalBody += textLines[t].text;
+      }
+    }
     const translatable = rawCueText.trim().length > 0;
 
     let slotMeta: SlotSplitMeta | null = null;
@@ -500,8 +557,12 @@ export function parseSrt(text: string, filename = 'subtitles.srt'): StructuredPa
 
     cues.push({
       indexLine,
+      indexTerm,
       timingLine,
+      timingTerm,
       originalText: rawCueText,
+      originalBody,
+      bodyTerms,
       translatable,
       slotMeta,
       leadingGap: pendingGap,
@@ -553,7 +614,7 @@ function exportSrt(
     const cue = envelope.cues[c];
     let block = cue.leadingGap;
     if (cue.indexLine !== null) {
-      block += cue.indexLine + envelope.eol;
+      block += cue.indexLine + cue.indexTerm;
     }
     block += cue.timingLine;
 
@@ -567,19 +628,19 @@ function exportSrt(
     else untranslatedCount += 1;
     slotCursor += cue.slotMeta.slotCount;
 
-    const originalFormatted = restoreInternalNewlines(cue.originalText, envelope.eol);
     let bodyText: string;
     if (translatedText === null) {
-      bodyText = originalFormatted;
-    } else if (bilingual && translatedText.trim() !== originalFormatted.trim()) {
+      bodyText = cue.originalBody;
+    } else if (bilingual && translatedText.trim() !== cue.originalText.trim()) {
+      const translatedFormatted = joinSrtLines(translatedText, cue.bodyTerms, envelope.eol);
       bodyText = bilingualOrder === 'source-first'
-        ? `${originalFormatted}${envelope.eol}${translatedText}`
-        : `${translatedText}${envelope.eol}${originalFormatted}`;
+        ? `${cue.originalBody}${envelope.eol}${translatedFormatted}`
+        : `${translatedFormatted}${envelope.eol}${cue.originalBody}`;
     } else {
-      bodyText = translatedText;
+      bodyText = joinSrtLines(translatedText, cue.bodyTerms, envelope.eol);
     }
 
-    block += envelope.eol + bodyText;
+    block += cue.timingTerm + bodyText;
     chunks.push(block);
   }
 
@@ -838,10 +899,19 @@ function buildCsvParseResult(
       sourceSlots.push(split.slots[s]);
     }
     const existingTarget = resolvedTargetCol >= 0 ? (row.values[resolvedTargetCol] ?? '') : '';
+    let originalTargetSlots: string[] = [];
+    let originalTargetMeta: SlotSplitMeta | null = null;
+    if (existingTarget.trim().length > 0) {
+      const tSplit = splitIntoSlots(existingTarget);
+      originalTargetSlots = tSplit.slots;
+      originalTargetMeta = tSplit.meta;
+    }
     entries.push({
       rowIndex,
       originalSource: sourceVal,
       existingTarget,
+      originalTargetSlots,
+      originalTargetMeta,
       slotMeta: split.meta,
     });
   }
@@ -1033,18 +1103,26 @@ function exportCsv(
 
   for (let i = 0; i < envelope.entries.length; i += 1) {
     const entry = envelope.entries[i];
-    const translated = consumeResolvedSlots(resolvedSlots, slotCursor, entry.slotMeta);
-    if (translated !== null) {
-      updatedByRow.set(entry.rowIndex, translated);
-      exportedCount += 1;
-    } else {
-      updatedByRow.set(entry.rowIndex, entry.existingTarget);
-      untranslatedCount += 1;
-    }
+    const taken = takeResolvedSlots(resolvedSlots, slotCursor, entry.slotMeta.slotCount);
     slotCursor += entry.slotMeta.slotCount;
+    if (taken === null) {
+      untranslatedCount += 1;
+      continue;
+    }
+    exportedCount += 1;
+    const sameAsOriginal = taken.length === entry.originalTargetSlots.length
+      && taken.every((slot, idx) => slot === entry.originalTargetSlots[idx]);
+    if (sameAsOriginal) {
+      // Unchanged target cell: keep original raw bytes, quoting, and padding verbatim.
+      continue;
+    }
+    const targetMeta = entry.originalTargetMeta && entry.originalTargetMeta.slotCount === entry.slotMeta.slotCount
+      ? entry.originalTargetMeta
+      : entry.slotMeta;
+    updatedByRow.set(entry.rowIndex, reassembleSlots(taken, targetMeta));
   }
 
-  const shouldAppendColumn = appendMode && exportedCount > 0;
+  const shouldAppendColumn = appendMode && updatedByRow.size > 0;
   const outLines: string[] = [];
   for (let rowIndex = 0; rowIndex < envelope.rows.length; rowIndex += 1) {
     const row = envelope.rows[rowIndex];
@@ -1062,18 +1140,10 @@ function exportCsv(
         while (cells.length < writeColIndex) cells.push('');
         cells.push(formatCsvCell(envelope.appendedTargetHeader, envelope.delimiter));
       }
-    } else if (updatedByRow.has(rowIndex) && (!appendMode || shouldAppendColumn)) {
+    } else if (updatedByRow.has(rowIndex)) {
       const nextValue = updatedByRow.get(rowIndex)!;
       while (cells.length <= writeColIndex) cells.push('');
-      const originalValue = !appendMode && writeColIndex < row.values.length ? row.values[writeColIndex] : null;
-      if (originalValue !== null && nextValue === originalValue) {
-        cells[writeColIndex] = row.rawCells[writeColIndex] ?? '';
-      } else {
-        cells[writeColIndex] = formatCsvCell(nextValue, envelope.delimiter);
-      }
-    } else if (shouldAppendColumn) {
-      while (cells.length < writeColIndex) cells.push('');
-      cells.push('');
+      cells[writeColIndex] = formatCsvCell(nextValue, envelope.delimiter);
     }
 
     outLines.push(cells.join(envelope.delimiter) + lineEol);
@@ -1187,6 +1257,7 @@ function scanJsonValue(state: JsonScannerState, depth: number): void {
 
   if (ch === 0x22) {
     const span = scanJsonStringSpan(state);
+    assertTranslatableText(span.value);
     if (!span.value.trim()) return;
     const split = splitIntoSlots(span.value);
     if (split.slots.length === 0) return;
@@ -1200,6 +1271,7 @@ function scanJsonValue(state: JsonScannerState, depth: number): void {
       start: span.start,
       end: span.end,
       originalText: span.value,
+      originalSlots: split.slots,
       slotMeta: split.meta,
     });
     return;
@@ -1347,20 +1419,24 @@ function exportJson(
 
   for (let i = 0; i < envelope.entries.length; i += 1) {
     const entry = envelope.entries[i];
-    const translated = consumeResolvedSlots(resolvedSlots, slotCursor, entry.slotMeta);
-    if (translated !== null) {
-      if (translated !== entry.originalText) {
-        replacements.push({
-          start: entry.start,
-          end: entry.end,
-          literal: JSON.stringify(translated),
-        });
-      }
-      exportedCount += 1;
-    } else {
-      untranslatedCount += 1;
-    }
+    const taken = takeResolvedSlots(resolvedSlots, slotCursor, entry.slotMeta.slotCount);
     slotCursor += entry.slotMeta.slotCount;
+    if (taken === null) {
+      untranslatedCount += 1;
+      continue;
+    }
+    exportedCount += 1;
+    const sameAsOriginal = taken.length === entry.originalSlots.length
+      && taken.every((slot, idx) => slot === entry.originalSlots[idx]);
+    if (sameAsOriginal) continue;
+    const translated = reassembleSlots(taken, entry.slotMeta);
+    if (translated !== entry.originalText) {
+      replacements.push({
+        start: entry.start,
+        end: entry.end,
+        literal: JSON.stringify(translated),
+      });
+    }
   }
 
   // Splice only the modified string literals in reverse order so 64-bit integers,

@@ -203,11 +203,11 @@ export type WorkbenchSnapshot = {
   segmentPromptReferences: Record<number, PromptReferenceRecord>;
   /** Session-only structured localization format envelope (SRT/CSV/TSV/KV JSON); never written to workfiles or browser storage. */
   structuredFormat: StructuredFormatEnvelope | null;
-  /** Session-only 0-based paragraph segment indices manually edited on the target side (carried in undo/redo, never persisted). */
-  manuallyEditedSegments: readonly number[];
-  /** Session-only toggle: auto-propagate confirmed segment translations to untouched identical segments (default ON). */
+  /** Session-only 0-based target paragraph indices written by machine translation and still untouched (whitelist; carried in undo/redo, never persisted). */
+  untouchedMachineTargetSegments: readonly number[];
+  /** Session-only toggle: auto-propagate confirmed segment translations to untouched same-context identical segments (default ON). */
   autoPropagateOnConfirm: boolean;
-  /** Session-only feedback for the most recent auto-propagation batch, carrying its single-step undo serial. */
+  /** Session-only feedback for the most recent auto-propagation check/batch, carrying its optional single-step undo serial. */
   lastAutoPropagate: AutoPropagateFeedback | null;
 };
 
