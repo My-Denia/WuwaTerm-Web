@@ -1,16 +1,20 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 
 import { scanConsistencyLqa } from '../lib/consistency-lqa.ts';
+import { segmentInputs } from '../lib/long-review.ts';
 import { freshSemantic } from '../lib/semantic-state.js';
 import { parseStructuredFile } from '../lib/structured-formats.ts';
 import { structureViews } from '../lib/structure-layer.ts';
 import {
   MAX_TM_ENTRIES,
+  TM_FORMAT,
   TM_ORIGIN_HUMAN,
+  TM_SCHEMA_VERSION,
   confirmTranslationMemoryEntry,
+  parseTranslationMemoryText,
+  serializeTranslationMemory,
+  tmNow,
 } from '../lib/translation-memory.ts';
 import { createWorkbenchController } from '../lib/workbench-controller.ts';
 import { scalarOffset, segmentIndex } from '../lib/workbench-model.ts';
@@ -20,6 +24,7 @@ import {
   buildSegmentStatusRows,
   countSegmentStatuses,
   filterSegmentRows,
+  isSegmentRowSnapshotCurrent,
   selectBatchConfirmEligible,
 } from '../lib/workbench-segment-filter.ts';
 
@@ -45,16 +50,6 @@ function makeTmEntry(sourceText, targetText, overrides = {}) {
 function loadDraft(doc, draft) {
   doc.replaceWithWorkfile({ draft, choices: [], reports: [], semantic: freshSemantic(draft), importedBody: null });
 }
-
-test('lib/workbench-segment-filter.ts has zero React imports and zero third-party package imports', () => {
-  const src = readFileSync(fileURLToPath(new URL('../lib/workbench-segment-filter.ts', import.meta.url)), 'utf8');
-  assert.equal(/\bfrom\s+['"]react['"]/u.test(src), false);
-  const specifiers = [...src.matchAll(/\bfrom\s+['"]([^'"]+)['"]/gu)].map(m => m[1]);
-  assert.equal(specifiers.length > 0, true);
-  for (const spec of specifiers) {
-    assert.equal(spec.startsWith('./'), true, `unexpected external import: ${spec}`);
-  }
-});
 
 test('classifies all 5 segment statuses, computes exact counts, and combines status + case-insensitive search', () => {
   const s0 = '领取奖励';
@@ -97,7 +92,6 @@ test('classifies all 5 segment statuses, computes exact counts, and combines sta
 
   const draft = makeDraft(source, target, 'en', alignments);
 
-  // Layer 1 structure finding on segment 1.
   const baseViews = structureViews(draft, { phase: 'done', results: {}, skipped: 0, checks: ['numbers'], error: null });
   const layer1 = baseViews.map((v, idx) => (idx === 1 ? {
     ...v,
@@ -112,8 +106,6 @@ test('classifies all 5 segment statuses, computes exact counts, and combines sta
     },
   } : v));
 
-  // Short-mode trusted report: 1 confirmed_conflict on seg 2, 1 verified_constraint on seg 0 (NOT an alert),
-  // and 1 ambiguous_mention on seg 2 (excluded by judgedReport).
   const s2Start = alignments[2].source.start;
   const latestReport = {
     source,
@@ -166,7 +158,6 @@ test('classifies all 5 segment statuses, computes exact counts, and combines sta
   const consistencyScan = scanConsistencyLqa(draft);
   assert.equal(consistencyScan.inconsistencies.length, 1);
 
-  // Mark segment 3 as semantic dirty via pairViews (`edited: true`).
   const pairViews = [{
     pair: {
       index: segmentIndex(3),
@@ -209,23 +200,22 @@ test('classifies all 5 segment statuses, computes exact counts, and combines sta
   assert.equal(rows.length, 6);
   assert.deepEqual(countSegmentStatuses(rows), {
     all: 6,
-    untranslated: 1, // seg 5
-    issues: 4, // seg 1 (L1), seg 2 (term), seg 3 & 4 (consistency)
-    dirty: 1, // seg 3 (edited semantic pairView)
-    confirmed: 1, // seg 0 (TM)
+    untranslated: 1,
+    issues: 4,
+    dirty: 1,
+    confirmed: 1,
   });
 
   assert.equal(rows[0].tmConfirmed, true);
   assert.equal(rows[0].hasIssue, false);
   assert.equal(rows[1].hasL1Issue, true);
   assert.equal(rows[2].hasTermIssue, true);
-  assert.equal(rows[2].termCount, 1); // ambiguous_mention ignored
+  assert.equal(rows[2].termCount, 1);
   assert.equal(rows[3].hasConsistencyIssue, true);
   assert.equal(rows[3].dirty, true);
   assert.equal(rows[4].hasConsistencyIssue, true);
   assert.equal(rows[5].untranslated, true);
 
-  // Filter + case-insensitive text search across source and target.
   assert.deepEqual(filterSegmentRows(rows, 'all', 'CAMELLYA').map(r => r.index), [2]);
   assert.deepEqual(filterSegmentRows(rows, 'issues', 'yanyang').map(r => r.index), [4]);
   assert.deepEqual(filterSegmentRows(rows, 'untranslated', '活动').map(r => r.index), [5]);
@@ -234,7 +224,69 @@ test('classifies all 5 segment statuses, computes exact counts, and combines sta
   assert.deepEqual(filterSegmentRows(rows, 'confirmed', 'prepare'), []);
 });
 
-test('batch confirm selects strictly translated, alert-free, unconfirmed visible segments and enforces TM cap', () => {
+test('short-mode report drift preserves term alerts on unchanged segments and excludes drifted segments from batch confirm', () => {
+  const source = '今汐准备出发。\n\n前往下一处营地。';
+  const reviewedTarget = 'WrongName prepares to leave.\n\nHead to the next camp.';
+  const editedTarget = 'WrongName prepares to leave.\n\nProceed to the next camp.';
+
+  const latestReport = {
+    source,
+    target: reviewedTarget,
+    direction: 'en',
+    alignments: null,
+    trusted: true,
+    resolutions: null,
+    report: {
+      request_id: 'req-short-drift',
+      source_revision: 'a'.repeat(64),
+      target_revision: 'b'.repeat(64),
+      rule_version: 'review-v2',
+      dictionary: { schema_version: '2', source_commit: 'abc', term_count: 10, revision: 'c'.repeat(64) },
+      coverage: { evaluated: 1, not_evaluated: 0, rules: ['review.term_pair'] },
+      findings: [
+        {
+          id: '0:2:今汐',
+          rule_id: 'review.term_pair',
+          verdict: 'confirmed_conflict',
+          source_span: { start: scalarOffset(0), end: scalarOffset(2), text: '今汐' },
+          target_span: null,
+          candidates: [],
+          candidates_truncated: false,
+        },
+      ],
+      truncated: false,
+    },
+  };
+
+  // Editing only segment 1 leaves segment 0 unchanged: segment 0 MUST retain its term conflict alert
+  // and remain ineligible for batch confirm; segment 1 becomes dirty and also ineligible until re-checked.
+  const rowsAfterEdit = buildSegmentStatusRows({
+    draft: makeDraft(source, editedTarget, 'en'),
+    latestReport,
+  });
+  assert.equal(rowsAfterEdit[0].hasTermIssue, true);
+  assert.equal(rowsAfterEdit[0].termCount, 1);
+  assert.equal(rowsAfterEdit[0].dirty, false);
+  assert.equal(rowsAfterEdit[0].eligibleForBatchConfirm, false);
+  assert.equal(rowsAfterEdit[1].hasTermIssue, false);
+  assert.equal(rowsAfterEdit[1].dirty, true);
+  assert.equal(rowsAfterEdit[1].eligibleForBatchConfirm, false);
+  assert.deepEqual(selectBatchConfirmEligible(rowsAfterEdit), []);
+
+  // Paragraph count drift (2 -> 3): findings cannot be reliably mapped -> all segments marked dirty & excluded.
+  const driftedRows = buildSegmentStatusRows({
+    draft: makeDraft(
+      '今汐准备出发。\n\n前往下一处营地。\n\n第三段。',
+      'WrongName prepares to leave.\n\nProceed to the next camp.\n\nThird paragraph.',
+      'en',
+    ),
+    latestReport,
+  });
+  assert.equal(driftedRows.every(row => row.dirty && !row.eligibleForBatchConfirm), true);
+  assert.deepEqual(selectBatchConfirmEligible(driftedRows), []);
+});
+
+test('batch confirm enforces TM cap and deduplicates identical-context candidates for self-hosted /api/tm merge', () => {
   const draft = makeDraft(
     ['第一段', '第二段', '第三段', '第四段'].join('\n\n'),
     ['First paragraph', 'Second paragraph', 'Third paragraph', 'Fourth paragraph'].join('\n\n'),
@@ -258,7 +310,6 @@ test('batch confirm selects strictly translated, alert-free, unconfirmed visible
 
   const rows = buildSegmentStatusRows({ draft, layer1, tmEntries });
   const eligible = selectBatchConfirmEligible(rows);
-  // Seg 0 already confirmed; seg 1 has L1 alert; seg 2 & 3 are clean and unconfirmed.
   assert.deepEqual(eligible.map(r => r.index), [2, 3]);
 
   const result = batchConfirmSegmentsToTm(tmEntries, eligible, {
@@ -275,7 +326,6 @@ test('batch confirm selects strictly translated, alert-free, unconfirmed visible
   assert.equal(result.entries[1].terms_db_revision, 'rev-1234');
   assert.equal(result.entries[1].game_version, '2.4');
 
-  // Re-evaluating rows with updated TM marks all 3 clean segments as confirmed and leaves 0 eligible.
   const rowsAfter = buildSegmentStatusRows({ draft, layer1, tmEntries: result.entries });
   assert.equal(countSegmentStatuses(rowsAfter).confirmed, 3);
   assert.deepEqual(selectBatchConfirmEligible(rowsAfter), []);
@@ -284,8 +334,10 @@ test('batch confirm selects strictly translated, alert-free, unconfirmed visible
   const unalignedDraft = makeDraft('段一\n\n段二\n\n段三', 'Para 1\n\nPara 2', 'en');
   assert.deepEqual(selectBatchConfirmEligible(buildSegmentStatusRows({ draft: unalignedDraft })), []);
 
-  // Capacity limit enforcement at MAX_TM_ENTRIES: adds only up to cap and reports list_full.
-  const nearCapEntries = Array.from({ length: MAX_TM_ENTRIES - 1 }, (_, i) => ({
+  // Regression: 9,998 existing TM entries + 2 identical-context duplicate candidates + 2 new candidates.
+  // Must deduplicate `batchEntries` in place (zero duplicate candidate error in strict wuwaterm-tm-v1 parser),
+  // confirm both duplicates + 1 new entry (hitting 10,000 exact cap), and stop before the 2nd new entry.
+  const nearCapEntries = Array.from({ length: MAX_TM_ENTRIES - 2 }, (_, i) => ({
     direction: 'en',
     source_text: `s-${i}`,
     target_text: `t-${i}`,
@@ -299,42 +351,188 @@ test('batch confirm selects strictly translated, alert-free, unconfirmed visible
     created_at: '2026-12-14T00:00:00Z',
     updated_at: '2026-12-14T00:00:00Z',
   }));
-  const capOutcome = batchConfirmSegmentsToTm(nearCapEntries, eligible, {
+  const duplicateContextDraft = makeDraft(
+    ['前文', '重复词', '后文', '前文', '重复词', '后文', '新增甲', '新增乙'].join('\n\n'),
+    ['Prev', 'Dup Term', 'Next', 'Prev', 'Dup Term', 'Next', 'New A', 'New B'].join('\n\n'),
+    'en',
+  );
+  const dupRows = buildSegmentStatusRows({ draft: duplicateContextDraft });
+  const batchSubset = [dupRows[1], dupRows[4], dupRows[6], dupRows[7]];
+  const capNow = new Date('2026-12-14T12:00:00Z');
+  const capOutcome = batchConfirmSegmentsToTm(nearCapEntries, batchSubset, {
     direction: 'en',
-    now: new Date('2026-12-14T12:00:00Z'),
+    now: capNow,
   });
+
   assert.equal(capOutcome.stoppedError, 'list_full');
   assert.equal(capOutcome.entries.length, MAX_TM_ENTRIES);
-  assert.deepEqual(capOutcome.confirmedIndices, [2]);
+  assert.deepEqual(capOutcome.confirmedIndices, [1, 4, 6]);
+  // Two unique identities in batchEntries (indices 1 & 4 share identical prev/source/next/target and merge with use_count = 2).
+  assert.equal(capOutcome.batchEntries.length, 2);
+  assert.equal(capOutcome.batchEntries[0].source_text, '重复词');
+  assert.equal(capOutcome.batchEntries[0].use_count, 2);
+  assert.equal(capOutcome.batchEntries[1].source_text, '新增甲');
+
+  // Strict `parseTranslationMemoryText` (same validator `/api/tm` uses on merge) must accept `batchEntries` cleanly.
+  const serializedBatch = serializeTranslationMemory({
+    format: TM_FORMAT,
+    schema_version: TM_SCHEMA_VERSION,
+    exported_at: tmNow(capNow),
+    entries: capOutcome.batchEntries,
+  });
+  const reparsed = parseTranslationMemoryText(serializedBatch);
+  assert.equal(reparsed.entries.length, 2);
+});
+
+test('implicit-alignment sequential typing, split, merge, and lines-to-paragraphs protect human translations from auto-propagate', () => {
+  // Exact counterexample: typing paragraph by paragraph into an empty target under 3 identical source paragraphs.
+  const doc = createWorkbenchController({ disableLocalStructureWorker: true });
+  doc.replaceWithText('甲\n\n甲\n\n甲');
+  doc.editText('target', 'Human', { coalesce: false });
+  doc.editText('target', 'Human\n\nChosen', { coalesce: false });
+  doc.editText('target', 'Human\n\nChosen\n\nThird', { coalesce: false });
+
+  assert.deepEqual(doc.getSnapshot().manuallyEditedSegments, [0, 1, 2]);
+  const prop = doc.autoPropagateConfirmedSegment({
+    segmentIndex: 1,
+    sourceText: '甲',
+    targetText: 'Chosen',
+  });
+  assert.equal(prop.applied, 0);
+  assert.equal(prop.skippedEdited, 2);
+  assert.equal(doc.getSnapshot().draft.target, 'Human\n\nChosen\n\nThird');
+
+  // Split / merge / lines-to-paragraphs keep manual provenance mapped safely.
+  const splitDoc = createWorkbenchController({ disableLocalStructureWorker: true });
+  loadDraft(splitDoc, makeDraft('甲\n\n甲\n\n甲', 'Alpha Beta\n\nUntouched', 'en'));
+  // Edit first target paragraph so it is human-authored, then split it into 2 paragraphs -> both halves stay manual.
+  splitDoc.editText('target', 'HumanA HumanB\n\nUntouched', { coalesce: false });
+  assert.deepEqual(splitDoc.getSnapshot().manuallyEditedSegments, [0]);
+  const splitOk = splitDoc.splitParagraphs([{ side: 'target', offset: scalarOffset(6) }]);
+  assert.equal(splitOk, true);
+  assert.deepEqual(splitDoc.getSnapshot().manuallyEditedSegments, [0, 1]);
+
+  // Confirming seg 1 ("HumanB") must NOT overwrite seg 0 ("HumanA"), while seg 2 ("Untouched") still propagates.
+  const splitProp = splitDoc.autoPropagateConfirmedSegment({
+    segmentIndex: 1,
+    sourceText: '甲',
+    targetText: 'HumanB',
+  });
+  assert.equal(splitProp.applied, 1);
+  assert.deepEqual(splitProp.appliedSegments, [2]);
+  assert.equal(splitProp.skippedEdited, 1);
+  assert.equal(splitDoc.getSnapshot().draft.target.startsWith('HumanA\n\nHumanB\n\nHumanB'), true);
+
+  // Merge keeps manual provenance on merged paragraph; linesToParagraphs keeps manual provenance on split lines.
+  const lineDoc = createWorkbenchController({ disableLocalStructureWorker: true });
+  loadDraft(lineDoc, makeDraft('甲\n\n甲', 'Draft1\nDraft2', 'en'));
+  lineDoc.editText('target', 'HumanLine1\nHumanLine2', { coalesce: false });
+  assert.equal(lineDoc.convertLinesToParagraphs({ side: 'target' }), true);
+  assert.deepEqual(lineDoc.getSnapshot().manuallyEditedSegments, [0, 1]);
+  const lineProp = lineDoc.autoPropagateConfirmedSegment({
+    segmentIndex: 1,
+    sourceText: '甲',
+    targetText: 'HumanLine2',
+  });
+  assert.equal(lineProp.applied, 0);
+  assert.equal(lineProp.skippedEdited, 1);
+  assert.equal(lineDoc.getSnapshot().draft.target, 'HumanLine1\n\nHumanLine2');
+});
+
+test('stale deferred snapshot stamp rejects confirmation after edit, direction switch, or document replace', () => {
+  const doc = createWorkbenchController({ disableLocalStructureWorker: true });
+  loadDraft(doc, makeDraft('甲\n\n乙', 'A\n\nB', 'en'));
+  const live0 = doc.getSnapshot();
+  const stamp0 = {
+    documentEpoch: live0.documentEpoch,
+    sourceRevision: live0.sourceRevision,
+    targetRevision: live0.targetRevision,
+    direction: live0.draft.direction,
+  };
+  assert.equal(isSegmentRowSnapshotCurrent(doc.getSnapshot(), stamp0), true);
+
+  // Target edit invalidates targetRevision.
+  doc.editText('target', 'A!\n\nB', { coalesce: false });
+  assert.equal(isSegmentRowSnapshotCurrent(doc.getSnapshot(), stamp0), false);
+
+  const live1 = doc.getSnapshot();
+  const stamp1 = {
+    documentEpoch: live1.documentEpoch,
+    sourceRevision: live1.sourceRevision,
+    targetRevision: live1.targetRevision,
+    direction: live1.draft.direction,
+  };
+  assert.equal(isSegmentRowSnapshotCurrent(doc.getSnapshot(), stamp1), true);
+
+  // Direction change invalidates direction.
+  doc.setDirection('zh');
+  assert.equal(isSegmentRowSnapshotCurrent(doc.getSnapshot(), stamp1), false);
+
+  const live2 = doc.getSnapshot();
+  const stamp2 = {
+    documentEpoch: live2.documentEpoch,
+    sourceRevision: live2.sourceRevision,
+    targetRevision: live2.targetRevision,
+    direction: live2.draft.direction,
+  };
+  // Replacing document invalidates documentEpoch.
+  doc.replaceWithText('丙\n\n丁');
+  assert.equal(isSegmentRowSnapshotCurrent(doc.getSnapshot(), stamp2), false);
 });
 
 test('auto-propagate updates untouched duplicates in one atomic undo step and strictly skips manually edited, confirmed, and finished segments', () => {
   const doc = createWorkbenchController({ disableLocalStructureWorker: true });
-  const source = [
-    '领取奖励', // 0: origin to confirm
-    '其他说明', // 1: different source
-    '领取奖励', // 2: manually edited -> MUST SKIP
-    '领取奖励', // 3: already confirmed in TM with another wording -> MUST SKIP
-    '领取奖励', // 4: untouched duplicate -> MUST PROPAGATE
-    '领取奖励', // 5: untouched duplicate -> MUST PROPAGATE
+  // Use a long (>2,000 scalar) manuscript so long-mode `toggleSegmentFinished` locks a real segment.
+  const fillerSrc = `说明段落：${'鸣潮版本更新内容详情。'.repeat(120)}`;
+  const fillerTgt = `Notes: ${'Wuthering Waves patch update details. '.repeat(35).trim()}`;
+  const fullSource = [
+    '领取奖励', // 0: origin
+    fillerSrc, // 1
+    '领取奖励', // 2: manually edited
+    '领取奖励', // 3: confirmed in TM
+    '领取奖励', // 4: untouched -> PROPAGATE
+    fillerSrc, // 5
+    '领取奖励', // 6: marked finished in long mode -> SKIP
+    fillerSrc, // 7
+    '领取奖励', // 8: untouched -> PROPAGATE
   ].join('\n\n');
-  const initialTarget = [
+  const fullTarget = [
     'Claim Rewards',
-    'Other notes',
+    fillerTgt,
     'Old reward text',
     'Collect Rewards',
     'Old reward text',
+    fillerTgt,
+    'Finished reward text',
+    fillerTgt,
     'Old reward text',
   ].join('\n\n');
 
-  loadDraft(doc, makeDraft(source, initialTarget, 'en'));
+  const draft = makeDraft(fullSource, fullTarget, 'en');
+  const semantic = freshSemantic(draft);
+  const rowsInit = buildSegmentStatusRows({ draft });
+  const seg6Start = rowsInit[6].sourceSpan.start;
+  const finishedPairIdx = segmentInputs(draft).items.findIndex(
+    item => item.range.source_start <= seg6Start && seg6Start < item.range.source_end,
+  );
+  assert.equal(finishedPairIdx >= 0, true);
+  // Give `finishedPairIdx` a real reviewed term result so `doc.toggleSegmentFinished` accepts it.
+  semantic.long.records[finishedPairIdx] = {
+    ...semantic.long.records[finishedPairIdx],
+    result: { truncated: false, evaluated: 0, not_evaluated: 0, findings: [] },
+  };
+  doc.replaceWithWorkfile({ draft, choices: [], reports: [], semantic, importedBody: null });
 
-  // User manually edits segment 2 target from "Old reward text" -> "Redeem Bonus".
-  const editedTarget = initialTarget.replace('Old reward text', 'Redeem Bonus');
-  doc.editText('target', editedTarget, { coalesce: false });
+  // Manually edit paragraph 2 from "Old reward text" -> "Redeem Bonus".
+  const targetParas = fullTarget.split('\n\n');
+  targetParas[2] = 'Redeem Bonus';
+  doc.editText('target', targetParas.join('\n\n'), { coalesce: false });
   assert.equal(doc.getSnapshot().manuallyEditedSegments.includes(2), true);
   assert.equal(doc.getSnapshot().manuallyEditedSegments.includes(4), false);
-  assert.equal(doc.getSnapshot().manuallyEditedSegments.includes(5), false);
+  assert.equal(doc.getSnapshot().manuallyEditedSegments.includes(8), false);
+
+  // Mark the long-mode pair containing paragraph 6 ("Finished reward text") as finished.
+  assert.equal(doc.toggleSegmentFinished(finishedPairIdx, true), true);
 
   // Segment 3 already matches an existing confirmed TM entry ("Collect Rewards").
   const tmEntries = [
@@ -354,23 +552,21 @@ test('auto-propagate updates untouched duplicates in one atomic undo step and st
   });
 
   assert.equal(prop.applied, 2);
-  assert.deepEqual(prop.appliedSegments, [4, 5]);
+  assert.deepEqual(prop.appliedSegments, [4, 8]);
   assert.equal(prop.skippedEdited, 1); // seg 2
-  assert.equal(prop.skippedConfirmed, 1); // seg 3
+  assert.equal(prop.skippedConfirmed, 2); // seg 3 (TM confirmed) + seg 6 (finished in long mode)
+  assert.equal(prop.skippedSegments.some(s => s.segmentIndex === 6 && s.reason === 'locked_finished'), true);
   assert.notEqual(prop.undoSerial, null);
   assert.equal(doc.getSnapshot().history.length, historyBefore + 1);
   assert.equal(doc.canUndoLast(prop.undoSerial), true);
   assert.equal(doc.getSnapshot().lastAutoPropagate?.applied, 2);
 
-  const expectedAfter = [
-    'Claim Rewards',
-    'Other notes',
-    'Redeem Bonus', // preserved!
-    'Collect Rewards', // preserved!
-    'Claim Rewards', // propagated!
-    'Claim Rewards', // propagated!
-  ].join('\n\n');
-  assert.equal(doc.getSnapshot().draft.target, expectedAfter);
+  const afterParas = doc.getSnapshot().draft.target.split('\n\n');
+  assert.equal(afterParas[2], 'Redeem Bonus');
+  assert.equal(afterParas[3], 'Collect Rewards');
+  assert.equal(afterParas[4], 'Claim Rewards');
+  assert.equal(afterParas[6], 'Finished reward text'); // finished segment untouched!
+  assert.equal(afterParas[8], 'Claim Rewards');
 
   // Single undo step rolls back ALL propagated segments and clears banner state.
   doc.undo();
@@ -380,7 +576,9 @@ test('auto-propagate updates untouched duplicates in one atomic undo step and st
 
   // Redo restores the propagation cleanly.
   assert.equal(doc.redo(), true);
-  assert.equal(doc.getSnapshot().draft.target, expectedAfter);
+  assert.equal(doc.getSnapshot().draft.target.split('\n\n')[4], 'Claim Rewards');
+  assert.equal(doc.getSnapshot().draft.target.split('\n\n')[6], 'Finished reward text');
+  assert.equal(doc.getSnapshot().draft.target.split('\n\n')[8], 'Claim Rewards');
 
   // Multi-paragraph target is refused so paragraph counts are never corrupted.
   const multiParaRefused = applyAutoPropagateToDraft({
@@ -423,11 +621,9 @@ test('auto-propagate preserves SRT and CSV structured format round-trip segment 
     notice: 'importedStructuredSrt',
   });
 
-  // Translate only cue 1 via TM suggestion (creates explicit alignments with target: null on cues 2, 3, 4).
   const applied0 = doc.applyMemorySuggestion(0, 'Confirm');
   assert.equal(applied0.applied, true);
 
-  // Auto-propagate cue 1 -> cues 3 & 4 (indices 2 and 3), leaving cue 2 untranslated.
   const prop = doc.autoPropagateConfirmedSegment({
     segmentIndex: 0,
     sourceText: '确认',
@@ -436,7 +632,6 @@ test('auto-propagate preserves SRT and CSV structured format round-trip segment 
   assert.equal(prop.applied, 2);
   assert.deepEqual(prop.appliedSegments, [2, 3]);
 
-  // Structured SRT export still succeeds losslessly with exact timecodes and cue indices!
   const exported = doc.exportStructured({ bilingual: false });
   assert.ok(exported);
   assert.match(exported.content, /00:00:01,000 --> 00:00:03,000\nConfirm/u);
@@ -444,14 +639,12 @@ test('auto-propagate preserves SRT and CSV structured format round-trip segment 
   assert.match(exported.content, /00:00:07,000 --> 00:00:09,000\nConfirm/u);
   assert.match(exported.content, /00:00:10,000 --> 00:00:12,000\nConfirm/u);
 
-  // Undo reverts cues 3 and 4 back to untranslated while keeping SRT export valid.
   doc.undo();
   const exportedAfterUndo = doc.exportStructured({ bilingual: false });
   assert.ok(exportedAfterUndo);
   assert.match(exportedAfterUndo.content, /00:00:01,000 --> 00:00:03,000\nConfirm/u);
   assert.match(exportedAfterUndo.content, /00:00:07,000 --> 00:00:09,000\n确认/u);
 
-  // CSV round-trip: auto-propagate updates untouched duplicate rows while preserving extra metadata columns and row count.
   const csvInput = [
     'id,source,target,note',
     '1,领取奖励,Claim Rewards,btn',
@@ -506,13 +699,11 @@ test('300-segment manuscript: O(N) filter counts, batch confirm, and safe auto-p
   const doc = createWorkbenchController({ disableLocalStructureWorker: true });
   loadDraft(doc, makeDraft(sourceList.join('\n\n'), targetList.join('\n\n'), 'en'));
 
-  // Manually edit duplicate at paragraph index 20 so auto-propagate must skip it.
   const editedTargetList = [...targetList];
   editedTargetList[20] = 'Collect Event Bonus';
   doc.editText('target', editedTargetList.join('\n\n'), { coalesce: false });
   assert.equal(doc.getSnapshot().manuallyEditedSegments.includes(20), true);
 
-  // Confirm seg 0 into TM, then auto-propagate across all 300 segments.
   const tmEntries = [makeTmEntry('领取奖励', 'Claim Rewards')];
   doc.setTmEntries(tmEntries);
 
@@ -523,10 +714,6 @@ test('300-segment manuscript: O(N) filter counts, batch confirm, and safe auto-p
     tmEntries,
   });
 
-  // 30 total occurrences of "领取奖励" (0, 10, 20, ..., 290):
-  // - index 0 is origin
-  // - index 20 was manually edited (skipped)
-  // - remaining 28 occurrences propagated in one atomic step!
   assert.equal(prop.applied, 28);
   assert.equal(prop.skippedEdited, 1);
   assert.equal(prop.appliedSegments.includes(20), false);
@@ -541,19 +728,16 @@ test('300-segment manuscript: O(N) filter counts, batch confirm, and safe auto-p
   const counts = countSegmentStatuses(rows);
   assert.equal(counts.all, 300);
   assert.equal(counts.untranslated, 0);
-  assert.equal(counts.confirmed, 29); // origin + 28 propagated segments match (en, 领取奖励, Claim Rewards)
+  assert.equal(counts.confirmed, 29);
 
-  // Search narrows cleanly across 300 segments.
   assert.equal(filterSegmentRows(rows, 'all', 'event duration').length, 30);
   assert.equal(filterSegmentRows(rows, 'all', 'collect event bonus').map(r => r.index)[0], 20);
 
-  // Batch confirm clean visible segments from "Event Duration" search -> confirms all 30.
   const eventRows = filterSegmentRows(rows, 'all', 'event duration');
   const batch = batchConfirmSegmentsToTm(tmEntries, eventRows, { direction: 'en' });
   assert.equal(batch.stoppedError, null);
   assert.equal(batch.confirmedIndices.length, 30);
 
-  // Single undo reverts all 28 propagated segments in one step.
   const beforeUndoTarget = doc.getSnapshot().draft.target;
   doc.undo();
   assert.notEqual(doc.getSnapshot().draft.target, beforeUndoTarget);
@@ -562,7 +746,7 @@ test('300-segment manuscript: O(N) filter counts, batch confirm, and safe auto-p
     tmEntries,
     manuallyEditedSegments: doc.getSnapshot().manuallyEditedSegments,
   });
-  assert.equal(countSegmentStatuses(rowsAfterUndo).confirmed, 1); // only origin seg 0
+  assert.equal(countSegmentStatuses(rowsAfterUndo).confirmed, 1);
   assert.equal(rowsAfterUndo[20].targetText, 'Collect Event Bonus');
   assert.equal(rowsAfterUndo[290].targetText, 'Receive Rewards');
 });

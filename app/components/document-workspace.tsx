@@ -28,7 +28,7 @@ import { resolveTmAutoReuseBasisFromRuntime, tmDisplayMatchBasis } from '../../l
 import { semanticSegmentViews } from '../../lib/semantic-state.js';
 import { semanticMsg } from '../../lib/semantic-messages';
 import { createWorkbenchController, isRunActive, snapshotMatchesDocument, workPresent } from '../../lib/workbench-controller';
-import { buildSegmentStatusRows, type SegmentStatusRow } from '../../lib/workbench-segment-filter';
+import { buildSegmentStatusRows, isSegmentRowSnapshotCurrent, type SegmentRowSnapshotStamp, type SegmentStatusRow } from '../../lib/workbench-segment-filter';
 import { scalarOffset, type Finding, type PairView, type PendingStructuredImport, type PendingWorkfile, type Resolution, type ScalarOffset, type Span } from '../../lib/workbench-model';
 import {
   INITIAL_CONCORDANCE_PERSISTED,
@@ -266,7 +266,10 @@ export function DocumentWorkspace() {
     activeSemanticId,
     segmentPromptReferences: snapshot.segmentPromptReferences,
     manuallyEditedSegments: snapshot.manuallyEditedSegments,
-  }), [draft, snapshot.structure, semantic, basis, reviewFeatures, current, judged, latest, longDocument, activeSemanticId, snapshot.segmentPromptReferences, snapshot.manuallyEditedSegments]);
+    documentEpoch: snapshot.documentEpoch,
+    sourceRevision: snapshot.sourceRevision,
+    targetRevision: snapshot.targetRevision,
+  }), [draft, snapshot.structure, semantic, basis, reviewFeatures, current, judged, latest, longDocument, activeSemanticId, snapshot.segmentPromptReferences, snapshot.manuallyEditedSegments, snapshot.documentEpoch, snapshot.sourceRevision, snapshot.targetRevision]);
   const deferred = useDeferredValue(deferredInput);
   const layer1 = useMemo(
     () => (quick ? EMPTY_LAYER1 : structureViews(deferred.draft, deferred.structure)),
@@ -319,6 +322,16 @@ export function DocumentWorkspace() {
         })),
     [quick, deferred.draft, layer1, consistencyScan, deferred.latest, deferred.semantic, deferredPairViews, tm.tmEntries, deferred.manuallyEditedSegments],
   );
+  const segmentRowStamp = useMemo<SegmentRowSnapshotStamp>(
+    () => ({
+      documentEpoch: deferred.documentEpoch,
+      sourceRevision: deferred.sourceRevision,
+      targetRevision: deferred.targetRevision,
+      direction: deferred.draft.direction,
+    }),
+    [deferred.documentEpoch, deferred.sourceRevision, deferred.targetRevision, deferred.draft.direction],
+  );
+  const segmentRowsStale = !isSegmentRowSnapshotCurrent(snapshot, segmentRowStamp);
 
   const { saveView, guard, setPendingLeaveUrl, leaveDialog, stayLeaveButton, leaveAnyway } = useCanonicalAndLeaveGuard({
     holdsWork, draft, choices, reports, semantic, basis, importedCanonical, downloadedCanonical,
@@ -655,7 +668,8 @@ export function DocumentWorkspace() {
           layer1Summary={layer1Summary} consistencyScan={consistencyScan} layer2={layer2} termTotal={termTotal} ambiguousTotal={ambiguousTotal}
           styleOn={styleOn} onStyleChange={setStyleOn} onJumpTo={jumpTo} termTrack={termTrack}
           onPromoteToTermbase={termbase.promoteToTermbase} onActiveSemanticChange={setActiveSemanticId}
-          segmentStatusRows={segmentStatusRows} tmBatchBusy={tm.tmBatchBusy}
+          segmentStatusRows={segmentStatusRows} segmentRowStamp={segmentRowStamp} segmentRowsStale={segmentRowsStale}
+          tmBatchBusy={tm.tmBatchBusy}
           onConfirmSegment={tm.confirmSegment} onBatchConfirmSegments={tm.batchConfirmSegments}
           tools={sharedTools}
         />}

@@ -121,6 +121,7 @@ import {
   type WorkbenchSnapshot,
   type WorkspaceMode,
 } from './workbench-store.ts';
+import { remapManualTargetParagraphs } from './workbench-segment-filter.ts';
 import {
   hasResumableTranslate as tmHasResumableTranslate,
   sendTranslate,
@@ -602,10 +603,24 @@ export class WorkbenchController {
       nextSemantic = update(nextSemantic);
     }
     const extra = extraPatch ? extraPatch(nextSemantic, serial) : {};
+    const autoRemappedManual = next && next !== before.draft && next.target !== before.draft.target && extra.manuallyEditedSegments === undefined
+      ? {
+          manuallyEditedSegments: remapManualTargetParagraphs(
+            before.draft.target,
+            next.target,
+            before.manuallyEditedSegments,
+            {
+              splice: splices?.target ?? null,
+              markTouchedAsManual: false,
+            },
+          ),
+        }
+      : {};
     this.setState({
       history,
       draft: nextDraft,
       semantic: nextSemantic,
+      ...autoRemappedManual,
       ...(invalidated && invalidated.length ? { alignmentInvalidations: appendInvalidations(before.alignmentInvalidations, invalidated) } : {}),
       sourceDirtyForTranslation,
       phase,

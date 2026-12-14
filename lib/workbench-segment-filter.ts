@@ -6,19 +6,23 @@ import { scalarLength } from './editor-coords.ts';
 import { isAmbiguousMention, segmentInputs } from './long-review.ts';
 import { validAlignments, type InvalidatedAlignment } from './manuscript.js';
 import { core } from './segmentation.ts';
+import { diffSplice } from './semantic-run.js';
 import { judgedReport, type StructureView } from './structure-layer.ts';
 import { applySegmentSuggestionResult, segmentParagraphs, type TmSegment } from './tm-segment.ts';
 import {
+  MAX_TM_BYTES,
   MAX_TM_ENTRIES,
+  MAX_USE_COUNT,
   TM_FORMAT,
   TM_LIMITS,
   TM_ORIGIN_HUMAN,
   TM_SCHEMA_VERSION,
   TranslationMemoryError,
   confirmTranslationMemoryEntry,
-  mergeTranslationMemoryEntries,
   serializeTranslationMemory,
+  sourceHash,
   tmNow,
+  validateTranslationMemory,
   type TmConfirmCandidate,
   type TmDirection,
   type TmEntry,
@@ -26,6 +30,7 @@ import {
 import {
   scalarOffset,
   type Alignment,
+  type Direction,
   type Draft,
   type PairView,
   type ScalarOffset,
@@ -39,6 +44,13 @@ export const SEGMENT_FILTER_KINDS = ['all', 'untranslated', 'issues', 'dirty', '
 export type SegmentFilterKind = (typeof SEGMENT_FILTER_KINDS)[number];
 
 export type SegmentFilterCounts = Record<SegmentFilterKind, number>;
+
+export type SegmentRowSnapshotStamp = {
+  documentEpoch: number;
+  sourceRevision: number;
+  targetRevision: number;
+  direction: Direction;
+};
 
 export type SegmentStatusRow = {
   index: number;
@@ -72,6 +84,7 @@ export type SegmentFilterBuildInput = {
   semantic?: Pick<SemanticState, 'results' | 'placed' | 'decisions' | 'long'> | null;
   pairViews?: readonly PairView[] | null;
   tmEntries?: readonly TmEntry[] | null;
+  /** 0-based target paragraph indices known to be manually edited. */
   manuallyEditedSegments?: readonly number[] | ReadonlySet<number> | null;
 };
 
@@ -103,6 +116,7 @@ export type AutoPropagateDraftResult = {
   skippedConfirmed: number;
   skippedUnaligned: number;
   skippedSegments: AutoPropagateSkippedSegment[];
+  nextManuallyEditedSegments: number[];
 };
 
 export type BatchConfirmTmResult = {
@@ -127,8 +141,17 @@ type AlignedParagraphSlot = {
   targetCoreEnd: ScalarOffset | null;
 };
 
+const UTF8_ENCODER = new TextEncoder();
+const TM_ENVELOPE_OVERHEAD_BYTES = 140;
+
 function tmExactKey(direction: TmDirection, sourceText: string, targetText: string): string {
   return `${direction}\u0000${sourceText.trim()}\u0000${targetText.trim()}`;
+}
+
+function tmEntryIdentityKey(
+  entry: Pick<TmEntry, 'direction' | 'source_text' | 'prev_source_hash' | 'next_source_hash' | 'target_text'>,
+): string {
+  return `${entry.direction}\u0000${sourceHash(entry.source_text)}\u0000${entry.prev_source_hash ?? ''}\u0000${entry.next_source_hash ?? ''}\u0000${entry.target_text}`;
 }
 
 function buildTmConfirmedSet(entries: readonly TmEntry[] | null | undefined): Set<string> {
@@ -144,6 +167,19 @@ function toIndexSet(input: readonly number[] | ReadonlySet<number> | null | unde
   if (!input) return new Set<number>();
   if (input instanceof Set) return input;
   return new Set<number>(input);
+}
+
+/** Verifies whether a deferred segment filter snapshot still matches the live controller state. */
+export function isSegmentRowSnapshotCurrent(
+  live: { documentEpoch: number; sourceRevision: number; targetRevision: number; draft: Pick<Draft, 'direction'> },
+  stamp: SegmentRowSnapshotStamp,
+): boolean {
+  return (
+    live.documentEpoch === stamp.documentEpoch
+    && live.sourceRevision === stamp.sourceRevision
+    && live.targetRevision === stamp.targetRevision
+    && live.draft.direction === stamp.direction
+  );
 }
 
 function locateExactAlignment(
@@ -306,6 +342,30 @@ function extractAlignedParagraphSlots(draft: Draft): AlignedParagraphSlot[] {
   });
 }
 
+function overlappingParagraphIndices(paragraphs: readonly TmSegment[], start: number, end: number): number[] {
+  const n = paragraphs.length;
+  if (n === 0 || end <= start) return [];
+  let lo = 0;
+  let hi = n - 1;
+  let first = n;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (paragraphs[mid]!.coreEnd > start) {
+      first = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  const matched: number[] = [];
+  for (let i = first; i < n; i += 1) {
+    const para = paragraphs[i]!;
+    if (para.coreStart >= end) break;
+    if (para.coreEnd > start) matched.push(i);
+  }
+  return matched;
+}
+
 /**
  * Finds all slot indices whose `[sourceSpan.start, sourceSpan.end)` overlaps `[start, end)` via binary search.
  * Slots are strictly ordered by non-overlapping `sourceSpan.start`.
@@ -375,6 +435,25 @@ function buildSortedTargetSlotIndex(slots: readonly AlignedParagraphSlot[]): { i
 }
 
 /**
+ * Checks whether a slot's target text is manually edited using target-paragraph provenance.
+ * Fail-closed: if a non-empty aligned target span cannot be mapped to at least one target paragraph,
+ * conservatively treats it as manually edited so human text is never overwritten.
+ */
+function isSlotManuallyEdited(
+  slot: AlignedParagraphSlot,
+  targetParagraphs: readonly TmSegment[],
+  manualTargetParaSet: ReadonlySet<number>,
+): boolean {
+  if (!slot.targetSpan) return false;
+  const hitTargetParas = overlappingParagraphIndices(targetParagraphs, slot.targetSpan.start, slot.targetSpan.end);
+  if (hitTargetParas.length === 0) return true;
+  for (const tpIdx of hitTargetParas) {
+    if (manualTargetParaSet.has(tpIdx)) return true;
+  }
+  return false;
+}
+
+/**
  * Classifies every paragraph segment in `draft` across all CAT statuses in O(N + M + F):
  * untranslated, Layer 1 / Term / Consistency LQA alerts, dirty/stale review state,
  * TM confirmation status, manual edit state, and batch-confirm eligibility.
@@ -385,9 +464,10 @@ export function buildSegmentStatusRows(input: SegmentFilterBuildInput): SegmentS
   const count = slots.length;
   if (count === 0) return [];
 
+  const targetParagraphs = segmentParagraphs(draft.target);
   const targetIndex = buildSortedTargetSlotIndex(slots);
   const tmConfirmedSet = buildTmConfirmedSet(input.tmEntries);
-  const manuallyEditedSet = toIndexSet(input.manuallyEditedSegments);
+  const manualTargetParaSet = toIndexSet(input.manuallyEditedSegments);
 
   const l1Counts = new Array<number>(count).fill(0);
   const termCounts = new Array<number>(count).fill(0);
@@ -426,23 +506,51 @@ export function buildSegmentStatusRows(input: SegmentFilterBuildInput): SegmentS
   const latest = input.latestReport;
   if (latest?.trusted && latest.direction === draft.direction) {
     const exactMatch = latest.source === draft.source && latest.target === draft.target;
+    const clean = judgedReport(latest.report);
     if (exactMatch) {
-      const clean = judgedReport(latest.report);
       for (const finding of clean.report.findings) {
         if (finding.verdict === 'verified_constraint') continue;
         const hits = overlappingSourceSlots(slots, finding.source_span.start, finding.source_span.end);
         for (const idx of hits) termCounts[idx] += 1;
       }
     } else {
-      // Short-mode report existed, then draft was edited -> mark changed segments as dirty.
+      // Short-mode report drifted after edits:
+      // - When paragraph counts match, preserve actionable term alerts on unchanged paragraphs
+      //   and mark modified paragraphs as dirty.
+      // - When paragraph structure drifted so findings cannot be reliably mapped, mark every
+      //   segment dirty (excluding them from batch confirm until re-checked).
       const prevSourceParas = segmentParagraphs(latest.source);
       const prevTargetParas = segmentParagraphs(latest.target);
-      for (let i = 0; i < count; i += 1) {
-        const slot = slots[i]!;
-        const oldS = prevSourceParas[i]?.text;
-        const oldT = prevTargetParas[i]?.text;
-        if (oldS !== slot.sourceText || (slot.aligned && oldT !== slot.targetText)) {
-          dirtyFlags[i] = true;
+      const canMapByParagraph = prevSourceParas.length === count && prevTargetParas.length === count;
+      if (!canMapByParagraph) {
+        for (let i = 0; i < count; i += 1) dirtyFlags[i] = true;
+      } else {
+        const unchanged = new Array<boolean>(count).fill(false);
+        for (let i = 0; i < count; i += 1) {
+          const slot = slots[i]!;
+          const sameSegment =
+            prevSourceParas[i]!.text === slot.sourceText
+            && slot.aligned
+            && prevTargetParas[i]!.text === slot.targetText;
+          unchanged[i] = sameSegment;
+          if (!sameSegment) {
+            dirtyFlags[i] = true;
+          }
+        }
+        for (const finding of clean.report.findings) {
+          if (finding.verdict === 'verified_constraint') continue;
+          const prevHits = overlappingParagraphIndices(
+            prevSourceParas,
+            finding.source_span.start,
+            finding.source_span.end,
+          );
+          for (const idx of prevHits) {
+            if (unchanged[idx]) {
+              termCounts[idx] += 1;
+            } else if (idx >= 0 && idx < count) {
+              dirtyFlags[idx] = true;
+            }
+          }
         }
       }
     }
@@ -567,6 +675,7 @@ export function buildSegmentStatusRows(input: SegmentFilterBuildInput): SegmentS
       && hasTargetText
       && !untranslated
       && !hasIssue
+      && !dirty
       && !tmConfirmed
       && withinTmLimits;
 
@@ -589,7 +698,7 @@ export function buildSegmentStatusRows(input: SegmentFilterBuildInput): SegmentS
       consistencyCount,
       dirty,
       tmConfirmed,
-      manuallyEdited: manuallyEditedSet.has(slot.index),
+      manuallyEdited: isSlotManuallyEdited(slot, targetParagraphs, manualTargetParaSet),
       finished: finishedFlags[i]!,
       eligibleForBatchConfirm,
     };
@@ -639,15 +748,38 @@ export function filterSegmentRows(
   return out;
 }
 
-/** Picks segments from the visible list that are translated, aligned, alert-free, and not yet confirmed in TM. */
+/** Picks segments from the visible list that are translated, aligned, alert-free, non-dirty, and not yet confirmed in TM. */
 export function selectBatchConfirmEligible(visibleRows: readonly SegmentStatusRow[]): SegmentStatusRow[] {
   return visibleRows.filter(row => row.eligibleForBatchConfirm);
 }
 
+/** Estimates the formatted UTF-8 byte contribution of one entry inside a canonical `wuwaterm-tm-v1` JSON document. */
+function formattedEntryByteLength(entry: TmEntry): number {
+  const json = JSON.stringify({
+    direction: entry.direction,
+    source_text: entry.source_text,
+    target_text: entry.target_text,
+    prev_source_hash: entry.prev_source_hash,
+    next_source_hash: entry.next_source_hash,
+    origin: entry.origin,
+    terms_db_revision: entry.terms_db_revision,
+    game_version: entry.game_version,
+    note: entry.note,
+    use_count: entry.use_count,
+    created_at: entry.created_at,
+    updated_at: entry.updated_at,
+  }, null, 2);
+  // Each line inside `"entries": [...]` gets 4 spaces of indentation plus trailing `,\n`.
+  const lineCount = json.split('\n').length;
+  return UTF8_ENCODER.encode(json).byteLength + lineCount * 4 + 2;
+}
+
 /**
- * Batch-confirms eligible segments into the TM library while strictly reusing `confirmTranslationMemoryEntry`
- * for single-entry validation and `mergeTranslationMemoryEntries` / `serializeTranslationMemory` for the
- * 10,000-entry and 8 MiB caps. Never bypasses validation or overflows caps.
+ * Batch-confirms eligible segments into the TM library in O(N + M):
+ * - Validates every candidate through `confirmTranslationMemoryEntry([], candidate, now)` (O(1) per item).
+ * - Deduplicates identical TM identity keys in place (never emits duplicate candidates for `/api/tm`).
+ * - Enforces `MAX_TM_ENTRIES` (10,000) and `MAX_TM_BYTES` (8 MiB) incrementally, then validates the final
+ *   merged list and deduplicated `batchEntries` once through `validateTranslationMemory` + `serializeTranslationMemory`.
  */
 export function batchConfirmSegmentsToTm(
   existingEntries: readonly TmEntry[],
@@ -660,6 +792,7 @@ export function batchConfirmSegmentsToTm(
   },
 ): BatchConfirmTmResult {
   const now = options.now ?? new Date();
+  const stamp = tmNow(now);
   const eligible = selectBatchConfirmEligible(segments);
   if (eligible.length === 0) {
     return {
@@ -673,9 +806,26 @@ export function batchConfirmSegmentsToTm(
     };
   }
 
-  const existingCount = existingEntries.length;
-  let batchEntries: TmEntry[] = [];
-  const confirmedIndices: number[] = [];
+  const mergedByKey = new Map<string, { entry: TmEntry; bytes: number }>();
+  let totalBytes = TM_ENVELOPE_OVERHEAD_BYTES;
+
+  for (const item of existingEntries) {
+    const id = tmEntryIdentityKey(item);
+    const bytes = formattedEntryByteLength(item);
+    mergedByKey.set(id, { entry: item, bytes });
+    totalBytes += bytes;
+  }
+
+  type BatchCommitStep = {
+    segIndex: number;
+    key: string;
+    wasAdd: boolean;
+    prevMerged: { entry: TmEntry; bytes: number } | undefined;
+    prevBatch: TmEntry | undefined;
+  };
+
+  const batchByKey = new Map<string, TmEntry>();
+  const steps: BatchCommitStep[] = [];
   const skippedInvalid: { index: number; error: string }[] = [];
   let added = 0;
   let updated = 0;
@@ -692,8 +842,9 @@ export function batchConfirmSegmentsToTm(
       termsDbRevision: options.termsDbRevision ?? null,
       gameVersion: options.gameVersion ?? null,
     };
-    // Validate each candidate through the single authoritative TM confirmation gate.
-    const single = confirmTranslationMemoryEntry(batchEntries, candidate, now);
+
+    // Single-entry authoritative validation (O(1)).
+    const single = confirmTranslationMemoryEntry([], candidate, now);
     if (single.status === 'invalid') {
       if (single.error === 'list_full' || single.error === 'list_too_large') {
         stoppedError = single.error;
@@ -702,181 +853,224 @@ export function batchConfirmSegmentsToTm(
       skippedInvalid.push({ index: seg.index, error: single.error });
       continue;
     }
-    if (single.status === 'added' && existingCount + single.entries.length > MAX_TM_ENTRIES) {
-      // Check against existing entries accurately when near MAX_TM_ENTRIES.
-      const probe = confirmTranslationMemoryEntry(existingEntries, candidate, now);
-      if (probe.status === 'invalid') {
-        if (probe.error === 'list_full' || probe.error === 'list_too_large') {
-          stoppedError = probe.error;
-          break;
-        }
-        skippedInvalid.push({ index: seg.index, error: probe.error });
+
+    const validated = single.entry;
+    const key = tmEntryIdentityKey(validated);
+    const existingRecord = mergedByKey.get(key);
+
+    if (existingRecord) {
+      const cur = existingRecord.entry;
+      const nextRevision = candidate.termsDbRevision !== undefined
+        ? (candidate.termsDbRevision ?? null)
+        : cur.terms_db_revision;
+      const revisionChanged = nextRevision !== cur.terms_db_revision;
+      const nextGameVersion = candidate.gameVersion !== undefined
+        ? (candidate.gameVersion ?? null)
+        : (revisionChanged ? null : cur.game_version);
+      const nextEntry: TmEntry = {
+        ...cur,
+        origin: TM_ORIGIN_HUMAN,
+        terms_db_revision: nextRevision,
+        game_version: nextGameVersion,
+        use_count: Math.min(MAX_USE_COUNT, cur.use_count + 1),
+        updated_at: stamp,
+      };
+      const nextBytes = formattedEntryByteLength(nextEntry);
+      const nextTotalBytes = totalBytes - existingRecord.bytes + nextBytes;
+      if (nextTotalBytes > MAX_TM_BYTES) {
+        stoppedError = 'list_too_large';
+        break;
+      }
+      steps.push({
+        segIndex: seg.index,
+        key,
+        wasAdd: false,
+        prevMerged: existingRecord,
+        prevBatch: batchByKey.get(key),
+      });
+      mergedByKey.set(key, { entry: nextEntry, bytes: nextBytes });
+      batchByKey.set(key, nextEntry);
+      totalBytes = nextTotalBytes;
+      updated += 1;
+    } else {
+      if (mergedByKey.size >= MAX_TM_ENTRIES) {
+        stoppedError = 'list_full';
+        break;
+      }
+      const nextBytes = formattedEntryByteLength(validated);
+      const nextTotalBytes = totalBytes + nextBytes;
+      if (nextTotalBytes > MAX_TM_BYTES) {
+        stoppedError = 'list_too_large';
+        break;
+      }
+      steps.push({
+        segIndex: seg.index,
+        key,
+        wasAdd: true,
+        prevMerged: undefined,
+        prevBatch: undefined,
+      });
+      mergedByKey.set(key, { entry: validated, bytes: nextBytes });
+      batchByKey.set(key, validated);
+      totalBytes = nextTotalBytes;
+      added += 1;
+    }
+  }
+
+  // Authoritative final validation + serialization check (O(N + M), once).
+  // If exact formatting exceeds MAX_TM_BYTES by a few bytes at the boundary, roll back tail steps cleanly.
+  while (steps.length > 0) {
+    const mergedEntries = Array.from(mergedByKey.values(), v => v.entry);
+    const batchEntries = Array.from(batchByKey.values());
+    try {
+      const validatedMerged = validateTranslationMemory({
+        format: TM_FORMAT,
+        schema_version: TM_SCHEMA_VERSION,
+        exported_at: stamp,
+        entries: mergedEntries,
+      });
+      serializeTranslationMemory(validatedMerged);
+      const validatedBatch = validateTranslationMemory({
+        format: TM_FORMAT,
+        schema_version: TM_SCHEMA_VERSION,
+        exported_at: stamp,
+        entries: batchEntries,
+      });
+      serializeTranslationMemory(validatedBatch);
+      return {
+        entries: validatedMerged.entries,
+        batchEntries: validatedBatch.entries,
+        added,
+        updated,
+        confirmedIndices: steps.map(s => s.segIndex),
+        skippedInvalid,
+        stoppedError,
+      };
+    } catch (cause) {
+      if (cause instanceof TranslationMemoryError && cause.code === 'tm_too_large') {
+        const last = steps.pop()!;
+        if (last.prevMerged) mergedByKey.set(last.key, last.prevMerged);
+        else mergedByKey.delete(last.key);
+        if (last.prevBatch) batchByKey.set(last.key, last.prevBatch);
+        else batchByKey.delete(last.key);
+        if (last.wasAdd) added -= 1;
+        else updated -= 1;
+        stoppedError = 'list_too_large';
         continue;
       }
+      throw cause;
     }
-    batchEntries = single.entries;
-    if (single.status === 'added') added += 1;
-    else updated += 1;
-    confirmedIndices.push(seg.index);
   }
 
-  if (batchEntries.length === 0) {
-    return {
-      entries: [...existingEntries],
-      batchEntries: [],
-      added: 0,
-      updated: 0,
-      confirmedIndices: [],
-      skippedInvalid,
-      stoppedError,
-    };
-  }
-
-  try {
-    const merged = mergeTranslationMemoryEntries(existingEntries, batchEntries);
-    return {
-      entries: merged,
-      batchEntries,
-      added,
-      updated,
-      confirmedIndices,
-      skippedInvalid,
-      stoppedError,
-    };
-  } catch (cause) {
-    // Fallback to exact sequential confirmation when approaching entry count or byte cap so valid
-    // prefix entries are still kept cleanly and the exact cap error is reported.
-    if (
-      cause instanceof TranslationMemoryError
-      && (cause.code === 'tm_too_many_entries' || cause.code === 'tm_too_large')
-    ) {
-      let currentEntries = [...existingEntries];
-      const acceptedBatch: TmEntry[] = [];
-      const acceptedIndices: number[] = [];
-      let seqAdded = 0;
-      let seqUpdated = 0;
-      let capError: 'list_full' | 'list_too_large' = cause.code === 'tm_too_large' ? 'list_too_large' : 'list_full';
-
-      for (const seg of eligible) {
-        const candidate: TmConfirmCandidate = {
-          sourceText: seg.sourceText,
-          targetText: seg.targetText,
-          direction: options.direction,
-          prevSource: seg.prevSource,
-          nextSource: seg.nextSource,
-          origin: TM_ORIGIN_HUMAN,
-          termsDbRevision: options.termsDbRevision ?? null,
-          gameVersion: options.gameVersion ?? null,
-        };
-        const res = confirmTranslationMemoryEntry(currentEntries, candidate, now);
-        if (res.status === 'invalid') {
-          if (res.error === 'list_full' || res.error === 'list_too_large') {
-            capError = res.error;
-            break;
-          }
-          continue;
-        }
-        currentEntries = res.entries;
-        acceptedBatch.push(res.entry);
-        acceptedIndices.push(seg.index);
-        if (res.status === 'added') seqAdded += 1;
-        else seqUpdated += 1;
-      }
-
-      // Ensure final serialization stays strictly valid.
-      if (acceptedBatch.length > 0) {
-        serializeTranslationMemory({
-          format: TM_FORMAT,
-          schema_version: TM_SCHEMA_VERSION,
-          exported_at: tmNow(now),
-          entries: currentEntries,
-        });
-      }
-
-      return {
-        entries: currentEntries,
-        batchEntries: acceptedBatch,
-        added: seqAdded,
-        updated: seqUpdated,
-        confirmedIndices: acceptedIndices,
-        skippedInvalid,
-        stoppedError: capError,
-      };
-    }
-    throw cause;
-  }
+  return {
+    entries: [...existingEntries],
+    batchEntries: [],
+    added: 0,
+    updated: 0,
+    confirmedIndices: [],
+    skippedInvalid,
+    stoppedError,
+  };
 }
 
-// ---- Manual edit tracking for Safe Auto-Propagate ----
-
-/** Appends unique sorted segment indices to `priorEdited`. */
-export function markSegmentIndicesEdited(
-  priorEdited: readonly number[],
-  indices: readonly number[],
-): number[] {
-  if (indices.length === 0) return priorEdited.length === 0 ? [] : [...priorEdited];
-  const next = new Set<number>(priorEdited);
-  for (const idx of indices) {
-    if (Number.isInteger(idx) && idx >= 0) next.add(idx);
-  }
-  return [...next].sort((a, b) => a - b);
-}
+// ---- Conservative Target-Paragraph Manual Edit Provenance ----
 
 /**
- * Determines which target paragraph segment indices were manually edited by a user target edit.
- * Bulk pasting a full multi-paragraph draft into an empty target box is treated as initial draft
- * loading rather than individual manual edits so translators can still auto-propagate after loading
- * an external draft.
+ * Remaps manual-edit provenance directly across target paragraphs (`segmentParagraphs(target)`),
+ * independent of whether `source` and `target` paragraph counts currently agree.
+ *
+ * Fail-closed guarantee:
+ * - Target paragraphs strictly before/after the splice inherit their exact prior manual flag ONLY
+ *   when their mapped core coordinates and text match a paragraph in `beforeTarget` 1-to-1.
+ * - Any target paragraph touched by a manual edit (`markTouchedAsManual: true`) or whose prior
+ *   provenance cannot be verified 1-to-1 is conservatively marked manually edited so auto-propagate
+ *   can never overwrite human work.
  */
-export function detectManuallyEditedTargetSegments(
-  beforeDraft: Draft,
-  afterDraft: Draft,
-  splice: Splice | null,
-  priorEdited: readonly number[],
+export function remapManualTargetParagraphs(
+  beforeTarget: string,
+  afterTarget: string,
+  priorManualTargetIndices: readonly number[],
+  options: {
+    splice?: Splice | null;
+    markTouchedAsManual: boolean;
+  },
 ): number[] {
-  if (beforeDraft.target === afterDraft.target) return [...priorEdited];
-  const afterSlots = extractAlignedParagraphSlots(afterDraft);
-  if (afterSlots.length === 0) return [];
+  const afterParas = segmentParagraphs(afterTarget);
+  if (afterParas.length === 0) return [];
 
-  if (!beforeDraft.target.trim()) {
-    const afterTargetParas = segmentParagraphs(afterDraft.target);
-    if (afterTargetParas.length > 1) {
-      return [];
+  if (beforeTarget === afterTarget) {
+    const kept: number[] = [];
+    const seen = new Set<number>();
+    for (const idx of priorManualTargetIndices) {
+      if (Number.isInteger(idx) && idx >= 0 && idx < afterParas.length && !seen.has(idx)) {
+        seen.add(idx);
+        kept.push(idx);
+      }
+    }
+    return kept.sort((a, b) => a - b);
+  }
+
+  const priorSet = new Set<number>(priorManualTargetIndices);
+  const beforeParas = segmentParagraphs(beforeTarget);
+  const splice = options.splice !== undefined && options.splice !== null
+    ? options.splice
+    : diffSplice(beforeTarget, afterTarget);
+
+  if (!splice) {
+    // No localized splice: keep exact matches, conservatively mark any changed/unmappable paragraph.
+    const next: number[] = [];
+    for (let i = 0; i < afterParas.length; i += 1) {
+      const bp = beforeParas[i];
+      if (bp && bp.text === afterParas[i]!.text) {
+        if (priorSet.has(i)) next.push(i);
+      } else if (options.markTouchedAsManual) {
+        next.push(i);
+      }
+    }
+    return next;
+  }
+
+  const beforeByCore = new Map<string, { index: number; text: string }>();
+  for (let i = 0; i < beforeParas.length; i += 1) {
+    const bp = beforeParas[i]!;
+    beforeByCore.set(`${bp.coreStart}:${bp.coreEnd}`, { index: i, text: bp.text });
+  }
+
+  const delta = splice.newEnd - splice.oldEnd;
+  const pureInsert = splice.oldEnd === splice.start;
+  const nextManual: number[] = [];
+
+  for (let i = 0; i < afterParas.length; i += 1) {
+    const ap = afterParas[i]!;
+    const strictlyBefore = pureInsert
+      ? ap.coreEnd <= splice.start && ap.coreStart < splice.start
+      : ap.coreEnd < splice.start;
+    const strictlyAfter = pureInsert
+      ? ap.coreStart >= splice.newEnd && ap.coreEnd > splice.newEnd
+      : ap.coreStart > splice.newEnd;
+
+    if (strictlyBefore) {
+      const matched = beforeByCore.get(`${ap.coreStart}:${ap.coreEnd}`);
+      if (matched && matched.text === ap.text) {
+        if (priorSet.has(matched.index)) nextManual.push(i);
+      } else {
+        nextManual.push(i);
+      }
+    } else if (strictlyAfter) {
+      const oldStart = ap.coreStart - delta;
+      const oldEnd = ap.coreEnd - delta;
+      const matched = beforeByCore.get(`${oldStart}:${oldEnd}`);
+      if (matched && matched.text === ap.text) {
+        if (priorSet.has(matched.index)) nextManual.push(i);
+      } else {
+        nextManual.push(i);
+      }
+    } else if (options.markTouchedAsManual) {
+      nextManual.push(i);
     }
   }
 
-  const next = new Set<number>(priorEdited.filter(idx => idx >= 0 && idx < afterSlots.length));
-  if (splice !== null) {
-    const editStart = splice.start;
-    const editEnd = splice.newEnd;
-    let matchedAny = false;
-    for (const slot of afterSlots) {
-      if (!slot.targetSpan) continue;
-      // Inclusive boundary check so appending/deleting at the end of a paragraph marks that paragraph.
-      if (editStart <= slot.targetSpan.end && editEnd >= slot.targetSpan.start) {
-        next.add(slot.index);
-        matchedAny = true;
-      }
-    }
-    if (!matchedAny) {
-      // Fallback: mark any segment whose target text actually changed relative to beforeDraft.
-      const beforeSlots = extractAlignedParagraphSlots(beforeDraft);
-      for (let i = 0; i < afterSlots.length; i += 1) {
-        if (beforeSlots[i]?.targetText !== afterSlots[i]!.targetText) {
-          next.add(afterSlots[i]!.index);
-        }
-      }
-    }
-  } else {
-    const beforeSlots = extractAlignedParagraphSlots(beforeDraft);
-    for (let i = 0; i < afterSlots.length; i += 1) {
-      if (beforeSlots[i]?.targetText !== afterSlots[i]!.targetText) {
-        next.add(afterSlots[i]!.index);
-      }
-    }
-  }
-
-  return [...next].sort((a, b) => a - b);
+  return nextManual;
 }
 
 // ---- Safe Auto-Propagate ----
@@ -920,10 +1114,56 @@ function collectLockedSemanticSegments(
 }
 
 /**
+ * Remaps `priorManualTargetIndices` across an auto-propagation update so untouched manual target
+ * paragraphs keep their exact shifted target-paragraph indices while newly propagated paragraphs
+ * stay non-manual.
+ */
+function remapManualAcrossAutoPropagate(
+  beforeSlots: readonly AlignedParagraphSlot[],
+  beforeTargetParagraphs: readonly TmSegment[],
+  afterDraft: Draft,
+  appliedSegmentSet: ReadonlySet<number>,
+  priorManualTargetSet: ReadonlySet<number>,
+): number[] {
+  const afterSlots = extractAlignedParagraphSlots(afterDraft);
+  const afterTargetParagraphs = segmentParagraphs(afterDraft.target);
+  if (afterTargetParagraphs.length === 0) return [];
+
+  const nextManual = new Set<number>();
+  const coveredAfterTargetParas = new Set<number>();
+
+  for (let sIdx = 0; sIdx < afterSlots.length; sIdx += 1) {
+    const afterSlot = afterSlots[sIdx]!;
+    if (!afterSlot.targetSpan) continue;
+    const hitAfterParas = overlappingParagraphIndices(
+      afterTargetParagraphs,
+      afterSlot.targetSpan.start,
+      afterSlot.targetSpan.end,
+    );
+    for (const tpIdx of hitAfterParas) coveredAfterTargetParas.add(tpIdx);
+    if (appliedSegmentSet.has(sIdx)) continue;
+    const beforeSlot = beforeSlots[sIdx];
+    const wasManual = beforeSlot
+      ? isSlotManuallyEdited(beforeSlot, beforeTargetParagraphs, priorManualTargetSet)
+      : true;
+    if (wasManual) {
+      for (const tpIdx of hitAfterParas) nextManual.add(tpIdx);
+    }
+  }
+
+  // Conservatively protect any target paragraph not accounted for by an aligned slot.
+  for (let i = 0; i < afterTargetParagraphs.length; i += 1) {
+    if (!coveredAfterTargetParas.has(i)) nextManual.add(i);
+  }
+
+  return [...nextManual].sort((a, b) => a - b);
+}
+
+/**
  * Safely propagates a confirmed segment translation to other identical-source segments in `draft`
  * that have NEVER been manually edited, confirmed in TM, marked finished, or locked by a human
  * semantic decision. Preserves paragraph/slot counts for SRT/CSV/JSON round-trip integrity and
- * returns a single atomic next `Draft`.
+ * returns a single atomic next `Draft` with remapped manual-edit provenance.
  */
 export function applyAutoPropagateToDraft(options: {
   draft: Draft;
@@ -935,6 +1175,8 @@ export function applyAutoPropagateToDraft(options: {
   semantic?: Pick<SemanticState, 'decisions' | 'long'> | null;
 }): AutoPropagateDraftResult {
   const { draft, sourceSegmentIndex, sourceText, targetText } = options;
+  const manualTargetParaSet = toIndexSet(options.manuallyEditedSegments);
+  const preservedManual = [...manualTargetParaSet].sort((a, b) => a - b);
   const emptyResult: AutoPropagateDraftResult = {
     draft,
     invalidated: [],
@@ -945,6 +1187,7 @@ export function applyAutoPropagateToDraft(options: {
     skippedConfirmed: 0,
     skippedUnaligned: 0,
     skippedSegments: [],
+    nextManuallyEditedSegments: preservedManual,
   };
 
   if (!sourceText.trim() || !targetText.trim()) return emptyResult;
@@ -966,7 +1209,7 @@ export function applyAutoPropagateToDraft(options: {
     return { ...emptyResult, skippedUnaligned: skippedSegments.length, skippedSegments };
   }
 
-  const manuallyEditedSet = toIndexSet(options.manuallyEditedSegments);
+  const beforeTargetParagraphs = segmentParagraphs(draft.target);
   const tmConfirmedSet = buildTmConfirmedSet(options.tmEntries);
   const { finished: finishedSet, semanticDecided: semanticDecidedSet } = collectLockedSemanticSegments(
     draft,
@@ -993,7 +1236,7 @@ export function applyAutoPropagateToDraft(options: {
       skippedSegments.push({ segmentIndex: slot.index, reason: 'already_matches' });
       continue;
     }
-    if (manuallyEditedSet.has(slot.index)) {
+    if (isSlotManuallyEdited(slot, beforeTargetParagraphs, manualTargetParaSet)) {
       skippedEdited += 1;
       skippedSegments.push({ segmentIndex: slot.index, reason: 'manually_edited' });
       continue;
@@ -1031,8 +1274,7 @@ export function applyAutoPropagateToDraft(options: {
   // Fast O(N + L) path for plain multi-paragraph drafts (and cleared-alignment drafts with exact paragraph parity):
   // replaces all eligible target paragraph cores in a single forward pass preserving all separators and slot count.
   if (!hasExplicitAlignments) {
-    const tParas = segmentParagraphs(draft.target);
-    if (tParas.length !== slots.length) {
+    if (beforeTargetParagraphs.length !== slots.length) {
       for (const slot of eligibleSlots) {
         skippedUnaligned += 1;
         skippedSegments.push({ segmentIndex: slot.index, reason: 'unaligned' });
@@ -1054,7 +1296,7 @@ export function applyAutoPropagateToDraft(options: {
     const repLen = scalarLength(targetText);
 
     for (const slot of eligibleSlots) {
-      const tSeg = tParas[slot.index]!;
+      const tSeg = beforeTargetParagraphs[slot.index]!;
       if (tSeg.coreStart < cursor) continue;
       parts.push(tChars.slice(cursor, tSeg.coreStart).join(''), targetText);
       cursor = tSeg.coreEnd;
@@ -1081,8 +1323,9 @@ export function applyAutoPropagateToDraft(options: {
       };
     }
 
+    const nextDraft: Draft = { ...draft, target: parts.join('') };
     return {
-      draft: { ...draft, target: parts.join('') },
+      draft: nextDraft,
       invalidated: [],
       singleSplice,
       applied: appliedSegments.length,
@@ -1091,6 +1334,13 @@ export function applyAutoPropagateToDraft(options: {
       skippedConfirmed,
       skippedUnaligned,
       skippedSegments,
+      nextManuallyEditedSegments: remapManualAcrossAutoPropagate(
+        slots,
+        beforeTargetParagraphs,
+        nextDraft,
+        new Set(appliedSegments),
+        manualTargetParaSet,
+      ),
     };
   }
 
@@ -1153,8 +1403,9 @@ export function applyAutoPropagateToDraft(options: {
   }
 
   appliedSegments.sort((a, b) => a - b);
+  const nextDraft: Draft = { ...draft, target: currentTarget, alignments: currentAlignments };
   return {
-    draft: { ...draft, target: currentTarget, alignments: currentAlignments },
+    draft: nextDraft,
     invalidated: allInvalidated,
     singleSplice,
     applied: appliedSegments.length,
@@ -1163,5 +1414,12 @@ export function applyAutoPropagateToDraft(options: {
     skippedConfirmed,
     skippedUnaligned,
     skippedSegments,
+    nextManuallyEditedSegments: remapManualAcrossAutoPropagate(
+      slots,
+      beforeTargetParagraphs,
+      nextDraft,
+      new Set(appliedSegments),
+      manualTargetParaSet,
+    ),
   };
 }

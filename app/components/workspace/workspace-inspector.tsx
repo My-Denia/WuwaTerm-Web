@@ -13,7 +13,7 @@ import type { TmDirection, TmEntry } from '../../../lib/translation-memory';
 import type { UiLanguage } from '../../../lib/ui-language';
 import type { WorkbenchController, WorkbenchSnapshot } from '../../../lib/workbench-controller';
 import type { Span } from '../../../lib/workbench-model';
-import type { SegmentStatusRow } from '../../../lib/workbench-segment-filter';
+import type { SegmentRowSnapshotStamp, SegmentStatusRow } from '../../../lib/workbench-segment-filter';
 import {
   ConcordancePanel,
   type ConcordancePersisted,
@@ -224,11 +224,19 @@ type InspectorProps = {
   onPromoteToTermbase: (item: { source: string; target: string; direction?: TermbaseDirection }) => void;
   onActiveSemanticChange: (id: string | null) => void;
   segmentStatusRows: readonly SegmentStatusRow[];
+  segmentRowStamp: SegmentRowSnapshotStamp;
+  segmentRowsStale: boolean;
   tmBatchBusy: boolean;
-  onConfirmSegment: (row: SegmentStatusRow) => Promise<{ ok: true; status: 'added' | 'updated' } | { ok: false; error: string }>;
-  onBatchConfirmSegments: (rows: readonly SegmentStatusRow[]) => Promise<{
+  onConfirmSegment: (
+    row: SegmentStatusRow,
+    stamp: SegmentRowSnapshotStamp,
+  ) => Promise<{ ok: true; status: 'added' | 'updated' } | { ok: false; error: string }>;
+  onBatchConfirmSegments: (
+    rows: readonly SegmentStatusRow[],
+    stamp: SegmentRowSnapshotStamp,
+  ) => Promise<{
     confirmedCount: number;
-    stoppedError: 'list_full' | 'list_too_large' | 'storage_error' | null;
+    stoppedError: 'list_full' | 'list_too_large' | 'storage_error' | 'stale_snapshot' | null;
   }>;
   tools: SharedToolsProps;
 };
@@ -257,6 +265,8 @@ export function WorkspaceInspector({
   onPromoteToTermbase,
   onActiveSemanticChange,
   segmentStatusRows,
+  segmentRowStamp,
+  segmentRowsStale,
   tmBatchBusy,
   onConfirmSegment,
   onBatchConfirmSegments,
@@ -321,6 +331,8 @@ export function WorkspaceInspector({
         <SegmentFilterBar
           lang={lang}
           rows={segmentStatusRows}
+          snapshotStamp={segmentRowStamp}
+          stale={segmentRowsStale}
           activeSegmentIndex={tools.activeTmSegment.index}
           resetSignal={snapshot.resetSignal}
           autoPropagateOnConfirm={tools.autoPropagateOnConfirm}

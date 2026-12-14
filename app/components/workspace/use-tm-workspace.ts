@@ -28,6 +28,8 @@ import {
 } from '../../../lib/translation-memory';
 import {
   batchConfirmSegmentsToTm,
+  isSegmentRowSnapshotCurrent,
+  type SegmentRowSnapshotStamp,
   type SegmentStatusRow,
 } from '../../../lib/workbench-segment-filter';
 import { workbenchPath } from '../../../lib/ui-runtime';
@@ -404,7 +406,10 @@ export function useTmWorkspace(options: {
     });
   }, [doc]);
 
-  const confirmSegment = useCallback(async (segment: Pick<SegmentStatusRow, 'index' | 'sourceText' | 'targetText' | 'prevSource' | 'nextSource'>): Promise<
+  const confirmSegment = useCallback(async (
+    segment: Pick<SegmentStatusRow, 'index' | 'sourceText' | 'targetText' | 'prevSource' | 'nextSource'>,
+    expectedStamp: SegmentRowSnapshotStamp,
+  ): Promise<
     | { ok: true; status: 'added' | 'updated' }
     | { ok: false; error: string }
   > => {
@@ -415,6 +420,9 @@ export function useTmWorkspace(options: {
       return { ok: false, error: 'busy' };
     }
     const snap = doc.getSnapshot();
+    if (!isSegmentRowSnapshotCurrent(snap, expectedStamp)) {
+      return { ok: false, error: 'stale_snapshot' };
+    }
     const startEpoch = snap.documentEpoch;
     const direction = snap.draft.direction;
     const confirmBasis = getConfirmTmBasis();
@@ -433,45 +441,51 @@ export function useTmWorkspace(options: {
       setTmBatchBusy(true);
       try {
         const outcome = await tmPersistence.confirm(candidate);
-        if (outcome.status === 'added' || outcome.status === 'updated') {
-          tmEntriesRef.current = outcome.entries;
-          setTmEntries(outcome.entries);
-          recordConfirmedTmBaseline(direction, segment.sourceText, segment.targetText, startEpoch);
-          handleConfirmedSegment({
-            segmentIndex: segment.index,
-            sourceText: segment.sourceText,
-            targetText: segment.targetText,
-            entries: outcome.entries,
-            expectedEpoch: startEpoch,
-          });
-          return { ok: true, status: outcome.status };
+        if (outcome.status === 'invalid') {
+          return { ok: false, error: outcome.error };
         }
-        return { ok: false, error: outcome.status === 'invalid' ? outcome.error : 'storage_error' };
+        if (outcome.status === 'error') {
+          return { ok: false, error: 'storage_error' };
+        }
+        tmEntriesRef.current = outcome.entries;
+        setTmEntries(outcome.entries);
+        recordConfirmedTmBaseline(direction, segment.sourceText, segment.targetText, startEpoch);
+        handleConfirmedSegment({
+          segmentIndex: segment.index,
+          sourceText: segment.sourceText,
+          targetText: segment.targetText,
+          entries: outcome.entries,
+          expectedEpoch: startEpoch,
+        });
+        return { ok: true, status: outcome.status };
       } finally {
         setTmBatchBusy(false);
       }
     }
 
     const outcome = confirmTranslationMemoryEntry(tmEntriesRef.current, candidate);
-    if (outcome.status === 'added' || outcome.status === 'updated') {
-      tmEntriesRef.current = outcome.entries;
-      setTmEntries(outcome.entries);
-      recordConfirmedTmBaseline(direction, segment.sourceText, segment.targetText, startEpoch);
-      handleConfirmedSegment({
-        segmentIndex: segment.index,
-        sourceText: segment.sourceText,
-        targetText: segment.targetText,
-        entries: outcome.entries,
-        expectedEpoch: startEpoch,
-      });
-      return { ok: true, status: outcome.status };
+    if (outcome.status === 'invalid') {
+      return { ok: false, error: outcome.error };
     }
-    return { ok: false, error: outcome.error };
+    tmEntriesRef.current = outcome.entries;
+    setTmEntries(outcome.entries);
+    recordConfirmedTmBaseline(direction, segment.sourceText, segment.targetText, startEpoch);
+    handleConfirmedSegment({
+      segmentIndex: segment.index,
+      sourceText: segment.sourceText,
+      targetText: segment.targetText,
+      entries: outcome.entries,
+      expectedEpoch: startEpoch,
+    });
+    return { ok: true, status: outcome.status };
   }, [doc, selfHosted, tmStorageState, tmBatchBusy, getConfirmTmBasis, tmPersistence, recordConfirmedTmBaseline, handleConfirmedSegment]);
 
-  const batchConfirmSegments = useCallback(async (segments: readonly SegmentStatusRow[]): Promise<{
+  const batchConfirmSegments = useCallback(async (
+    segments: readonly SegmentStatusRow[],
+    expectedStamp: SegmentRowSnapshotStamp,
+  ): Promise<{
     confirmedCount: number;
-    stoppedError: 'list_full' | 'list_too_large' | 'storage_error' | null;
+    stoppedError: 'list_full' | 'list_too_large' | 'storage_error' | 'stale_snapshot' | null;
   }> => {
     if (selfHosted && tmStorageState !== 'ready') {
       return { confirmedCount: 0, stoppedError: 'storage_error' };
@@ -480,6 +494,9 @@ export function useTmWorkspace(options: {
       return { confirmedCount: 0, stoppedError: null };
     }
     const snap = doc.getSnapshot();
+    if (!isSegmentRowSnapshotCurrent(snap, expectedStamp)) {
+      return { confirmedCount: 0, stoppedError: 'stale_snapshot' };
+    }
     const startEpoch = snap.documentEpoch;
     const direction = snap.draft.direction;
     const confirmBasis = getConfirmTmBasis();

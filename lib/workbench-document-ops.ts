@@ -23,10 +23,7 @@ import { reconfigureCsvColumns } from './structured-formats.ts';
 import { spliceOccurrence } from './target-revision.js';
 import { inferDirection } from './termbase.ts';
 import { applySegmentSuggestionResult, segmentParagraphs, type TmApplySegmentResult } from './tm-segment.ts';
-import {
-  detectManuallyEditedTargetSegments,
-  markSegmentIndicesEdited,
-} from './workbench-segment-filter.ts';
+import { remapManualTargetParagraphs } from './workbench-segment-filter.ts';
 import { buildUserMemoryContext } from './workbench-tm-translate.ts';
 import { scalarOffset } from './workbench-model.ts';
 import type {
@@ -66,6 +63,11 @@ export function editDraft(host: WorkbenchHost, next: Draft, message: NoticeState
   host.rt.docAbort = null;
   host.rt.docGeneration += 1;
   const nextSemantic = mapSemanticEdit(state.semantic, before, next) as SemanticState;
+  const nextManuallyEdited = next.target !== before.target
+    ? remapManualTargetParagraphs(before.target, next.target, state.manuallyEditedSegments, {
+        markTouchedAsManual: true,
+      })
+    : state.manuallyEditedSegments;
   host.setState({
     history,
     phase: 'idle',
@@ -75,6 +77,7 @@ export function editDraft(host: WorkbenchHost, next: Draft, message: NoticeState
     inFlight: false,
     draft: next,
     semantic: nextSemantic,
+    manuallyEditedSegments: nextManuallyEdited,
     alignmentInvalidations: [],
     notice: message,
     tmReceipt: null,
@@ -153,7 +156,10 @@ export function editText(
     ? (open ? { ...open, mapped: nextSemantic } : { side, base: before, invalidations: baseInvalidations, semantic: state.semantic, mapped: nextSemantic })
     : null;
   const nextManuallyEdited = side === 'target'
-    ? detectManuallyEditedTargetSegments(before, next, splice, state.manuallyEditedSegments)
+    ? remapManualTargetParagraphs(before.target, next.target, state.manuallyEditedSegments, {
+        splice,
+        markTouchedAsManual: true,
+      })
     : state.manuallyEditedSegments;
   host.setState({
     history,
@@ -237,7 +243,10 @@ export function applyMemorySuggestion(host: WorkbenchHost, activeIndex: number, 
     targetText: suggestionText,
     promptReferences: null,
   });
-  const nextManuallyEdited = markSegmentIndicesEdited(state.manuallyEditedSegments, [activeIndex]);
+  const nextManuallyEdited = remapManualTargetParagraphs(draft.target, nextDraft.target, state.manuallyEditedSegments, {
+    splice: outcome.splice,
+    markTouchedAsManual: true,
+  });
   host.commit({
     draft: nextDraft,
     ...(outcome.splice ? { splices: { target: outcome.splice } } : {}),
@@ -402,7 +411,10 @@ function commitTargetSplice(host: WorkbenchHost, nextTarget: string, spliceStart
   const nextSemantic = mapSemanticEdit(state.semantic, draft, next, {
     target: targetSplice,
   }) as SemanticState;
-  const nextManuallyEdited = detectManuallyEditedTargetSegments(draft, next, targetSplice, state.manuallyEditedSegments);
+  const nextManuallyEdited = remapManualTargetParagraphs(draft.target, next.target, state.manuallyEditedSegments, {
+    splice: targetSplice,
+    markTouchedAsManual: true,
+  });
   host.setState({
     history,
     phase: 'idle',
@@ -891,6 +903,7 @@ export async function translateInReviewDocument(host: WorkbenchHost, options: { 
       history,
       draft: translatedDraft,
       semantic: nextSemantic,
+      manuallyEditedSegments: [],
       translating: false,
       inFlight: false,
       sourceDirtyForTranslation: false,

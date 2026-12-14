@@ -10,6 +10,7 @@ import {
   filterSegmentRows,
   selectBatchConfirmEligible,
   type SegmentFilterKind,
+  type SegmentRowSnapshotStamp,
   type SegmentStatusRow,
 } from '../../../lib/workbench-segment-filter';
 
@@ -20,6 +21,8 @@ type FeedbackState = { kind: 'notice' | 'error'; text: string; resetSignal: numb
 type Props = {
   lang: UiLanguage;
   rows: readonly SegmentStatusRow[];
+  snapshotStamp: SegmentRowSnapshotStamp;
+  stale: boolean;
   activeSegmentIndex: number;
   resetSignal: number;
   autoPropagateOnConfirm: boolean;
@@ -28,10 +31,16 @@ type Props = {
   tmStorageUnavailable: boolean;
   onJumpTo: (side: 'source' | 'target', span: Span) => void;
   onSelectSegment: (index: number) => void;
-  onConfirmSegment: (row: SegmentStatusRow) => Promise<{ ok: true; status: 'added' | 'updated' } | { ok: false; error: string }>;
-  onBatchConfirm: (rows: readonly SegmentStatusRow[]) => Promise<{
+  onConfirmSegment: (
+    row: SegmentStatusRow,
+    stamp: SegmentRowSnapshotStamp,
+  ) => Promise<{ ok: true; status: 'added' | 'updated' } | { ok: false; error: string }>;
+  onBatchConfirm: (
+    rows: readonly SegmentStatusRow[],
+    stamp: SegmentRowSnapshotStamp,
+  ) => Promise<{
     confirmedCount: number;
-    stoppedError: 'list_full' | 'list_too_large' | 'storage_error' | null;
+    stoppedError: 'list_full' | 'list_too_large' | 'storage_error' | 'stale_snapshot' | null;
   }>;
 };
 
@@ -42,6 +51,8 @@ function previewLine(text: string): string {
 export function SegmentFilterBar({
   lang,
   rows,
+  snapshotStamp,
+  stale,
   activeSegmentIndex,
   resetSignal,
   autoPropagateOnConfirm,
@@ -78,11 +89,15 @@ export function SegmentFilterBar({
   const shownRows = expanded ? filteredRows : filteredRows.slice(0, VISIBLE_ROW_CAP);
   const hasMore = filteredRows.length > VISIBLE_ROW_CAP;
   const visibleFeedback = feedback && feedback.resetSignal === resetSignal ? feedback : null;
-  const actionsDisabled = tmBusy || tmStorageUnavailable;
+  const actionsDisabled = tmBusy || tmStorageUnavailable || stale;
 
   async function handleBatchConfirm() {
     if (eligibleRows.length === 0 || actionsDisabled) return;
-    const result = await onBatchConfirm(eligibleRows);
+    const result = await onBatchConfirm(eligibleRows, snapshotStamp);
+    if (result.stoppedError === 'stale_snapshot') {
+      setFeedback({ kind: 'error', text: f.staleSnapshot, resetSignal });
+      return;
+    }
     if (result.stoppedError === 'storage_error') {
       setFeedback({ kind: 'error', text: f.batchConfirmFailed, resetSignal });
       return;
@@ -110,9 +125,11 @@ export function SegmentFilterBar({
 
   async function handleConfirmOne(row: SegmentStatusRow) {
     if (actionsDisabled) return;
-    const outcome = await onConfirmSegment(row);
+    const outcome = await onConfirmSegment(row, snapshotStamp);
     if (!outcome.ok) {
-      if (outcome.error === 'storage_unavailable' || outcome.error === 'storage_error') {
+      if (outcome.error === 'stale_snapshot') {
+        setFeedback({ kind: 'error', text: f.staleSnapshot, resetSignal });
+      } else if (outcome.error === 'storage_unavailable' || outcome.error === 'storage_error') {
         setFeedback({ kind: 'error', text: f.batchConfirmFailed, resetSignal });
       } else if (outcome.error === 'list_full' || outcome.error === 'list_too_large') {
         setFeedback({ kind: 'error', text: f.batchConfirmLimit, resetSignal });
