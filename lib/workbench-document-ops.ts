@@ -509,14 +509,14 @@ export function undoStep(host: WorkbenchHost): void {
     && state.lastAutoPropagate.undoSerial === last.serial;
   const cp = state.documentCheckpoint;
   const clearCheckpoint = !!(last.replacedDocument && cp && cp.entry.serial !== undefined && cp.entry.serial === last.serial);
-  const { draft, choices, imported, reports, semantic, alignmentInvalidations, structuredFormat, formatEnvelope, paragraphProtection, entityProfiles, untouchedMachineTargetSegments, sourceDirtyForTranslation } = state;
+  const { draft, choices, imported, reports, semantic, alignmentInvalidations, structuredFormat, formatEnvelope, paragraphProtection, entityProfiles, untouchedMachineTargetSegments, sourceDirtyForTranslation, importedCanonical, downloadedCanonical } = state;
   const redoEntry: UndoEntry = {
     draft, choices, imported, semantic, serial: last.serial, invalidations: alignmentInvalidations,
     formatEnvelope: formatEnvelope ?? null, paragraphProtection: paragraphProtection ? [...paragraphProtection] : [],
     entityProfiles: entityProfiles.map(profile => ({ ...profile })),
     untouchedMachineTargetSegments: [...untouchedMachineTargetSegments],
     sourceDirtyForTranslation,
-    ...(last.replacedDocument ? { reports, replacedDocument: true, structuredFormat } : {}),
+    ...(last.replacedDocument ? { reports, replacedDocument: true, structuredFormat, importedCanonical, downloadedCanonical } : {}),
     ...(clearCheckpoint && cp ? { checkpoint: cp } : {}),
   };
   host.rt.future = [...host.rt.future.slice(-(MAX_UNDO - 1)), redoEntry];
@@ -535,7 +535,11 @@ export function undoStep(host: WorkbenchHost): void {
     sourceDirtyForTranslation: restoredSourceDirty,
     ...(clearCheckpoint ? { documentCheckpoint: null } : {}),
     ...(last.reports ? { reports: last.reports } : {}),
-    ...(last.replacedDocument ? { structuredFormat: last.structuredFormat ?? null } : {}),
+    ...(last.replacedDocument ? {
+      structuredFormat: last.structuredFormat ?? null,
+      importedCanonical: last.importedCanonical ?? null,
+      downloadedCanonical: last.downloadedCanonical ?? null,
+    } : {}),
     ...(clearLastSemantic ? { lastSemanticAction: null } : {}),
     ...(clearLastAutoPropagate ? { lastAutoPropagate: null } : {}),
     notice,
@@ -549,14 +553,14 @@ export function redoStep(host: WorkbenchHost): boolean {
   const step = host.rt.future.at(-1);
   if (!step) return false;
   host.rt.future = host.rt.future.slice(0, -1);
-  const { draft, choices, imported, reports, semantic, history, alignmentInvalidations, structuredFormat, formatEnvelope, paragraphProtection, entityProfiles, untouchedMachineTargetSegments, sourceDirtyForTranslation } = host.getState();
+  const { draft, choices, imported, reports, semantic, history, alignmentInvalidations, structuredFormat, formatEnvelope, paragraphProtection, entityProfiles, untouchedMachineTargetSegments, sourceDirtyForTranslation, importedCanonical, downloadedCanonical } = host.getState();
   const back: UndoEntry = {
     draft, choices, imported, semantic, serial: step.serial, invalidations: alignmentInvalidations,
     formatEnvelope: formatEnvelope ?? null, paragraphProtection: paragraphProtection ? [...paragraphProtection] : [],
     entityProfiles: entityProfiles.map(profile => ({ ...profile })),
     untouchedMachineTargetSegments: [...untouchedMachineTargetSegments],
     sourceDirtyForTranslation,
-    ...(step.replacedDocument ? { reports, replacedDocument: true, structuredFormat } : {}),
+    ...(step.replacedDocument ? { reports, replacedDocument: true, structuredFormat, importedCanonical, downloadedCanonical } : {}),
   };
   const restoredSourceDirty = step.sourceDirtyForTranslation
     ?? (step.draft.source === draft.source && step.draft.target === draft.target ? sourceDirtyForTranslation : false);
@@ -572,7 +576,11 @@ export function redoStep(host: WorkbenchHost): boolean {
     untouchedMachineTargetSegments: step.untouchedMachineTargetSegments ? [...step.untouchedMachineTargetSegments] : [],
     sourceDirtyForTranslation: restoredSourceDirty,
     ...(step.reports ? { reports: step.reports } : {}),
-    ...(step.replacedDocument ? { structuredFormat: step.structuredFormat ?? null } : {}),
+    ...(step.replacedDocument ? {
+      structuredFormat: step.structuredFormat ?? null,
+      importedCanonical: step.importedCanonical ?? null,
+      downloadedCanonical: step.downloadedCanonical ?? null,
+    } : {}),
     ...(step.checkpoint ? { documentCheckpoint: { ...step.checkpoint, entry: back } } : {}),
     notice: 'redoLocal',
   }, step);
@@ -597,7 +605,8 @@ export function restoreDocumentCheckpoint(host: WorkbenchHost): boolean {
     untouchedMachineTargetSegments: restored.untouchedMachineTargetSegments ? [...restored.untouchedMachineTargetSegments] : [],
     history,
     documentCheckpoint: null,
-    importedCanonical: null,
+    importedCanonical: restored.importedCanonical ?? null,
+    downloadedCanonical: restored.downloadedCanonical ?? null,
     sourceDirtyForTranslation: false,
     notice: 'restoredCheckpoint',
   }, restored.semantic);

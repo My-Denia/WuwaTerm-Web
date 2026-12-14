@@ -334,10 +334,39 @@ test('clearing the last profile on an imported or saved profile-only v7 manuscri
   assert.equal(saveViewOf(opened), 'matches-import');
   assert.equal(opened.replacementNeedsConfirm(), false);
 
-  // Explicit clearDraft resets the page to an empty blank state without a stale baseline.
+  // Path 1: undo import -> redo import preserves importedCanonical so deleting the last profile still diverges.
+  opened.undo();
+  assert.equal(saveViewOf(opened), 'empty');
+  assert.equal(opened.replacementNeedsConfirm(), false);
+  assert.equal(opened.redo(), true);
+  assert.equal(saveViewOf(opened), 'matches-import');
+  assert.equal(opened.removeEntityProfile(0), true);
+  assert.equal(saveViewOf(opened), 'diverged');
+  assert.equal(opened.replacementNeedsConfirm(), true);
+  opened.undo();
+  assert.equal(saveViewOf(opened), 'matches-import');
+
+  // Path 2: explicit clearDraft -> undo clear restores importedCanonical so deleting the last profile still diverges.
   assert.equal(opened.clearDraft(), true);
   assert.equal(saveViewOf(opened), 'empty');
   assert.equal(opened.replacementNeedsConfirm(), false);
+  opened.undo();
+  assert.equal(saveViewOf(opened), 'matches-import');
+  assert.equal(opened.removeEntityProfile(0), true);
+  assert.equal(saveViewOf(opened), 'diverged');
+  assert.equal(opened.replacementNeedsConfirm(), true);
+  opened.undo();
+  assert.equal(saveViewOf(opened), 'matches-import');
+
+  // Path 3: explicit clearDraft -> restoreDocumentCheckpoint restores importedCanonical so deleting the last profile still diverges.
+  assert.equal(opened.clearDraft(), true);
+  assert.equal(saveViewOf(opened), 'empty');
+  assert.equal(opened.replacementNeedsConfirm(), false);
+  assert.equal(opened.restoreDocumentCheckpoint(), true);
+  assert.equal(saveViewOf(opened), 'matches-import');
+  assert.equal(opened.removeEntityProfile(0), true);
+  assert.equal(saveViewOf(opened), 'diverged');
+  assert.equal(opened.replacementNeedsConfirm(), true);
 
   blank.dispose();
   maker.dispose();

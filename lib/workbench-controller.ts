@@ -559,7 +559,7 @@ export class WorkbenchController {
     this.rt.composition = null;
     this.rt.future = [];
     const serial = ++this.rt.historySerial;
-    const { draft, choices, imported, reports, semantic, history, documentCheckpoint, alignmentInvalidations: invalidations, structuredFormat, formatEnvelope, paragraphProtection, entityProfiles, untouchedMachineTargetSegments, sourceDirtyForTranslation } = this.state;
+    const { draft, choices, imported, reports, semantic, history, documentCheckpoint, alignmentInvalidations: invalidations, structuredFormat, formatEnvelope, paragraphProtection, entityProfiles, untouchedMachineTargetSegments, sourceDirtyForTranslation, importedCanonical, downloadedCanonical } = this.state;
     const saved: UndoEntry = {
       draft,
       choices,
@@ -575,6 +575,8 @@ export class WorkbenchController {
       entityProfiles: entityProfiles.map(profile => ({ ...profile })),
       untouchedMachineTargetSegments: [...untouchedMachineTargetSegments],
       sourceDirtyForTranslation,
+      importedCanonical,
+      downloadedCanonical,
     };
     const nextHistory = [...history.slice(-(MAX_UNDO - 1)), saved];
     const checkpoint = kind && workPresent(draft, choices, reports, semantic, paragraphProtection, formatEnvelope, entityProfiles)
