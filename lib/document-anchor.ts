@@ -1251,6 +1251,13 @@ export function createEstablishedRenderingAccumulator(
           set.add(baseTarget);
         }
       }
+      const hasExactSurfaceInBaseline = (needle: string): boolean => {
+        if (!baselineText || !needle) return false;
+        for (const hit of baselineText.matchAll(buildSurfaceRegExp(needle, true))) {
+          if (hit[0] === needle) return true;
+        }
+        return false;
+      };
       const candidates = extractSegmentRenderingCandidates(segment, options.direction, seenSources, {
         includeKnownHits: segmentAuthority === 'human',
       });
@@ -1259,7 +1266,14 @@ export function createEstablishedRenderingAccumulator(
         if (baselineTargetsBySource !== null) {
           const itemKey = trimUnicode(cleanControlText(item.source)).toLowerCase();
           const itemTarget = trimUnicode(cleanControlText(item.target));
-          if (baselineTargetsBySource.get(itemKey)?.has(itemTarget)) {
+          const baselineTargets = baselineTargetsBySource.get(itemKey);
+          if (baselineTargets !== undefined) {
+            if (baselineTargets.has(itemTarget)) {
+              itemAuthority = 'auto';
+            }
+          } else if (hasExactSurfaceInBaseline(itemTarget)) {
+            // Baseline could not pair this source (e.g. line-count mismatch before a newline-only fix),
+            // and the candidate target already appeared verbatim in the baseline: keep it `auto`.
             itemAuthority = 'auto';
           }
         }

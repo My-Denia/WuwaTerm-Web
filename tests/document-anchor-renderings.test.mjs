@@ -1128,6 +1128,32 @@ test('PR #135 regressions: pair-level edit authority (including partial_tail), c
       { source: '瑝珑纪事', target: 'Huanglong Chronicles', authority: 'auto' },
     ]);
 
+    // Newline-only alignment fix on a line-count-mismatched machine baseline must keep untouched
+    // renderings `auto`, while actually renaming one rendering in the same edit upgrades only that pair.
+    const newlineOnlyAcc = createEstablishedRenderingAccumulator({ direction: 'en' });
+    newlineOnlyAcc.addSegment({
+      source: '心：你好。\n秧秧：你好。',
+      target: 'Hsin: Hello.\nYangyang: Hello.',
+      authority: 'human',
+      baselineTarget: 'Hsin: Hello. Yangyang: Hello.',
+    });
+    assert.deepEqual(newlineOnlyAcc.project({ longDocLedger: true }), [
+      { source: '心', target: 'Hsin', authority: 'auto' },
+      { source: '秧秧', target: 'Yangyang', authority: 'auto' },
+    ]);
+
+    const newlinePlusRenameAcc = createEstablishedRenderingAccumulator({ direction: 'en' });
+    newlinePlusRenameAcc.addSegment({
+      source: '心：你好。\n秧秧：你好。',
+      target: 'Xin: Hello.\nYangyang: Hello.',
+      authority: 'human',
+      baselineTarget: 'Hsin: Hello. Yangyang: Hello.',
+    });
+    assert.deepEqual(newlinePlusRenameAcc.project({ longDocLedger: true }), [
+      { source: '心', target: 'Xin', authority: 'human' },
+      { source: '秧秧', target: 'Yangyang', authority: 'auto' },
+    ]);
+
     // partial_tail: edited MT prefix promotes only the edited pair (`心 -> Xin`), while untouched
     // `黑海岸 -> Black Shores` remains `auto`; explicitly confirming seg0 in TM promotes all pairs to `human`.
     const pad = '甲'.repeat(1_050);
