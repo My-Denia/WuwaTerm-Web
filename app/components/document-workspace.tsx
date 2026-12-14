@@ -5,7 +5,10 @@ import {
   collectSessionOfficialTerms,
   scanConsistencyLqa,
   type ConsistencyScanResult,
+  type OfficialTermIndex,
 } from '../../lib/consistency-lqa';
+import { warmupTextKernel } from '../../lib/structure-worker-client';
+import type { TermbaseEntry } from '../../lib/termbase';
 import {
   FILTERS, filterFindings, findingVerdictCounts, reconcileActiveId,
 } from '../../lib/review-navigation.js';
@@ -34,7 +37,7 @@ import { semanticSegmentViews } from '../../lib/semantic-state.js';
 import { semanticMsg } from '../../lib/semantic-messages';
 import { createWorkbenchController, isRunActive, snapshotMatchesDocument, workPresent } from '../../lib/workbench-controller';
 import { buildSegmentStatusRows, isSegmentRowSnapshotCurrent, type SegmentRowSnapshotStamp, type SegmentStatusRow } from '../../lib/workbench-segment-filter';
-import { scalarOffset, type Finding, type PairView, type PendingStructuredImport, type PendingWorkfile, type Resolution, type ScalarOffset, type Span } from '../../lib/workbench-model';
+import { scalarOffset, type Draft, type Finding, type PairView, type PendingStructuredImport, type PendingWorkfile, type Resolution, type ScalarOffset, type Span } from '../../lib/workbench-model';
 import {
   INITIAL_CONCORDANCE_PERSISTED,
   type ConcordancePersisted,
@@ -281,16 +284,84 @@ export function DocumentWorkspace() {
     [quick, deferred.draft, deferred.structure],
   );
   const layer1Summary = useMemo(() => structureSummary(layer1), [layer1]);
-  const consistencyScan = useMemo(
-    () => (quick
-      ? EMPTY_CONSISTENCY
-      : scanConsistencyLqa(deferred.draft, {
-          termbaseEntries: termbase.termbaseEntries,
-          officialTerms: knownOfficialTerms,
-          segmentPromptReferences: deferred.segmentPromptReferences,
-        })),
-    [quick, deferred.draft, deferred.segmentPromptReferences, termbase.termbaseEntries, knownOfficialTerms],
-  );
+  const [consistencyState, setConsistencyState] = useState<
+    | {
+        status: 'ready';
+        documentEpoch: number;
+        sourceRevision: number;
+        targetRevision: number;
+        draft: Draft;
+        termbaseEntries: readonly TermbaseEntry[];
+        officialTerms: OfficialTermIndex;
+        result: ConsistencyScanResult;
+      }
+    | {
+        status: 'error';
+        documentEpoch: number;
+        sourceRevision: number;
+        targetRevision: number;
+        draft: Draft;
+        termbaseEntries: readonly TermbaseEntry[];
+        officialTerms: OfficialTermIndex;
+      }
+    | null
+  >(null);
+  const consistencySeqRef = useRef(0);
+  const canRunConsistency = !quick && Boolean(deferred.draft.source.trim() && deferred.draft.target.trim());
+
+  useEffect(() => {
+    if (!quick && (snapshot.structuredFormat !== null || deferred.longDocument)) {
+      warmupTextKernel();
+    }
+  }, [quick, snapshot.structuredFormat, deferred.longDocument]);
+
+  useEffect(() => {
+    if (!canRunConsistency) return;
+    const seq = ++consistencySeqRef.current;
+    const abort = new AbortController();
+    const scanKey = {
+      documentEpoch: deferred.documentEpoch,
+      sourceRevision: deferred.sourceRevision,
+      targetRevision: deferred.targetRevision,
+      draft: deferred.draft,
+      termbaseEntries: termbase.termbaseEntries,
+      officialTerms: knownOfficialTerms,
+    };
+    void scanConsistencyLqa(scanKey.draft, {
+      termbaseEntries: scanKey.termbaseEntries,
+      officialTerms: scanKey.officialTerms,
+      signal: abort.signal,
+    }).then(result => {
+      if (abort.signal.aborted || consistencySeqRef.current !== seq) return;
+      setConsistencyState({ status: 'ready', ...scanKey, result });
+    }).catch(() => {
+      if (abort.signal.aborted || consistencySeqRef.current !== seq) return;
+      setConsistencyState({ status: 'error', ...scanKey });
+    });
+    return () => {
+      abort.abort();
+    };
+  }, [
+    canRunConsistency,
+    deferred.documentEpoch,
+    deferred.sourceRevision,
+    deferred.targetRevision,
+    deferred.draft,
+    termbase.termbaseEntries,
+    knownOfficialTerms,
+  ]);
+
+  const consistencyMatches = consistencyState !== null
+    && consistencyState.documentEpoch === deferred.documentEpoch
+    && consistencyState.sourceRevision === deferred.sourceRevision
+    && consistencyState.targetRevision === deferred.targetRevision
+    && consistencyState.draft === deferred.draft
+    && consistencyState.termbaseEntries === termbase.termbaseEntries
+    && consistencyState.officialTerms === knownOfficialTerms;
+  const consistencyScan = canRunConsistency && consistencyMatches && consistencyState.status === 'ready'
+    ? consistencyState.result
+    : EMPTY_CONSISTENCY;
+  const consistencyScanError = canRunConsistency && consistencyMatches && consistencyState.status === 'error';
   const deferredPairViews = useMemo(() => {
     if (quick) return EMPTY_PAIR_VIEWS;
     if (
@@ -660,12 +731,17 @@ export function DocumentWorkspace() {
           onClearDraft={() => { if (doc.clearDraft()) sourceEditor.current?.focus(); }}
           onSave={save} onSaveCompatible={() => { const out = doc.saveCompatibleCopy(); if (out) downloadFile(out.filename, out.content, out.mimeType); }} onResolveConflictsAndSave={resolveConflictsAndSave} onExportProseTxt={exportProseTxt}
           onExportTxt={() => { const out = doc.exportTxt(); downloadFile(out.filename, out.content, out.mimeType); }}
-          onExportStructured={bilingual => { const out = doc.exportStructured({ bilingual }); if (out) downloadFile(out.filename, out.content, out.mimeType); }}
+          onExportStructured={bilingual => {
+            void doc.exportStructured({ bilingual }).then(out => {
+              if (out) downloadFile(out.filename, out.content, out.mimeType);
+            });
+          }}
           onChangeStructuredColumns={(sourceCol, targetCol) => {
-            const outcome = doc.setStructuredCsvColumns(sourceCol, targetCol);
-            if (outcome.status === 'needs_confirm') {
-              setPendingImport({ kind: 'structured_columns', structured: outcome.pendingStructured });
-            }
+            void doc.setStructuredCsvColumns(sourceCol, targetCol).then(outcome => {
+              if (outcome.status === 'needs_confirm') {
+                setPendingImport({ kind: 'structured_columns', structured: outcome.pendingStructured });
+              }
+            });
           }}
           onExportResult={() => { const out = doc.exportResult(); downloadFile(out.filename, out.content, out.mimeType); }}
           onExportMarkdown={() => { const out = doc.exportMarkdown(lang); downloadFile(out.filename, out.content, out.mimeType); }}
@@ -674,7 +750,7 @@ export function DocumentWorkspace() {
           lang={lang} doc={doc} snapshot={snapshot} pool={pool} inspectorTab={inspectorTab}
           onSelectTab={selectInspectorTab} reviewBadgeCount={reviewBadgeCount} reconciled={reconciled}
           readyCount={ready.length} structureOn={structureOn} semanticOn={semanticOn} longDocLedgerOn={longDocLedgerOn}
-          layer1Summary={layer1Summary} consistencyScan={consistencyScan} layer2={layer2} termTotal={termTotal} ambiguousTotal={ambiguousTotal}
+          layer1Summary={layer1Summary} consistencyScan={consistencyScan} consistencyScanError={consistencyScanError} layer2={layer2} termTotal={termTotal} ambiguousTotal={ambiguousTotal}
           styleOn={styleOn} onStyleChange={setStyleOn} onJumpTo={jumpTo} termTrack={termTrack}
           onPromoteToTermbase={termbase.promoteToTermbase} onActiveSemanticChange={setActiveSemanticId}
           segmentStatusRows={segmentStatusRows} segmentRowStamp={segmentRowStamp} segmentRowsStale={segmentRowsStale}

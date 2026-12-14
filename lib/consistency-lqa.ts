@@ -1,24 +1,28 @@
-// Pure, zero-LLM client-side cross-segment consistency LQA scanner, safe deterministic
-// one-click propagator, and session official-term collision helper.
-// Zero third-party libraries, zero React imports; compiles under tsconfig ES2017 target.
-import {
-  extractSegmentRenderingCandidates,
-  type EstablishedRenderingPromptRef,
-  type ExtractedRenderingCandidate,
-} from './document-anchor.ts';
+// Thin async WASM adapter for zero-LLM cross-segment consistency LQA scanning
+// and safe deterministic one-click propagation backed by the shared Core Rust
+// text kernel (`consistency-lqa-v1`, 0.3.0), plus synchronous session
+// official-term collision helpers shared by MyTerms UI and termbase CSV import.
+// Zero third-party libraries, zero React imports.
 import { segmentInputs, spliceTargetSpan, type RuntimeRecord } from './long-review.ts';
 import { remapForSplice, validAlignments, type InvalidatedAlignment } from './manuscript.js';
 import { alignmentsLeaveGaps } from './segmentation.ts';
+import {
+  wasmLqaPlan,
+  wasmLqaScan,
+} from './structure-worker-client.ts';
 import type { TermbaseDirection, TermbaseEntry } from './termbase.ts';
 import {
   HAS_HAN_RE,
-  buildSurfaceRegExp,
   cleanControlText,
-  findScalarSpans,
   scalarCount,
-  surfaceMatchInText,
 } from './text-surface-helpers.ts';
 import { segmentParagraphs } from './tm-segment.ts';
+import type {
+  AnchorHarvest,
+  LqaSkipReason,
+  LqaSnapshot,
+  RenderingPair,
+} from './wasm/index.mjs';
 import {
   scalarOffset,
   type Draft,
@@ -60,21 +64,25 @@ const EMPTY_OFFICIAL_INDEX: OfficialTermIndex = {
   terms: [],
 };
 
-// ES2017-safe punctuation/symbol ranges: strictly excludes letters, digits, superscripts/subscripts,
-// Roman numerals/fractions (U+2150–U+218F), enclosed alphanumerics (U+2460–U+24FF), Dingbat circled
-// digits (U+2776–U+2793), and CJK numerals/iteration marks.
-const PUNCT_OR_SYMBOL_RUN_RE = /[\u0021-\u002F\u003A-\u0040\u005B-\u0060\u007B-\u007E\u00A1-\u00A9\u00AB-\u00B1\u00B4\u00B6-\u00B8\u00BB\u00BF\u00D7\u00F7\u2000-\u206F\u20A0-\u20CF\u2190-\u21FF\u2500-\u26FF\u2700-\u2775\u2794-\u27BF\u3000-\u3004\u3008-\u3020\u3030\u303D-\u303F\uFE10-\uFE19\uFE30-\uFE6B\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65\uFFE0-\uFFEE]+/gu;
 const WHITESPACE_RUN_RE = /\s+/gu;
+const MAX_LQA_OFFICIAL_PAIRS = 2000;
+const MAX_LQA_TERMS = 2000;
 
+/** Normalizes a source surface for cross-segment grouping (trimmed, collapsed spaces, casefolded). */
+export function normalizeSourceKey(text: string): string {
+  return cleanControlText(text).trim().replace(WHITESPACE_RUN_RE, ' ').toLowerCase();
+}
+
+/** NFKC-normalized lookup key matching Core's `consistency-lqa-v1` official collision gate. */
 function collisionKey(surface: string): string {
-  return cleanControlText(surface).trim().toLowerCase();
+  return normalizeSourceKey(surface.normalize('NFKC'));
 }
 
 function isOfficialTermIndex(value: OfficialTermIndex | readonly KnownOfficialTerm[]): value is OfficialTermIndex {
   return !Array.isArray(value) && typeof value === 'object' && value !== null && 'byDirection' in value;
 }
 
-/** Builds a fast O(1) lookup index of known official terms keyed by direction and casefolded surface. */
+/** Builds a fast O(1) lookup index of known official terms keyed by direction and NFKC casefolded surface. */
 export function buildOfficialTermIndex(terms: readonly KnownOfficialTerm[] | null | undefined): OfficialTermIndex {
   if (!terms || terms.length === 0) return EMPTY_OFFICIAL_INDEX;
   const enMap = new Map<string, KnownOfficialTerm>();
@@ -99,18 +107,18 @@ export function buildOfficialTermIndex(terms: readonly KnownOfficialTerm[] | nul
       deduped.push(term);
     }
     if (zh) {
-      const k = zh.toLowerCase();
+      const k = collisionKey(zh);
       const prev = enMap.get(k);
       if (!prev || (!prev.en && en)) enMap.set(k, term);
     }
     if (en) {
-      const k = en.toLowerCase();
+      const k = collisionKey(en);
       const prev = zhMap.get(k);
       if (!prev || (!prev.zh && zh)) zhMap.set(k, term);
     }
     if (source && raw.direction) {
       const targetMap = raw.direction === 'en' ? enMap : zhMap;
-      const k = source.toLowerCase();
+      const k = collisionKey(source);
       if (!targetMap.has(k)) targetMap.set(k, term);
     }
   }
@@ -214,8 +222,7 @@ export function collectSessionOfficialTerms(sources: SessionOfficialTermSources)
 
 /**
  * Checks whether a personal termbase entry collides with a known official dictionary term
- * for the same direction (case-insensitive, surrounding whitespace trimmed — mirroring Core's
- * official-precedence collision gate).
+ * for the same direction (NFKC + case-insensitive, matching Core's `consistency-lqa-v1` gate).
  */
 export function findOfficialTermCollision(
   entry: Pick<TermbaseEntry, 'source' | 'direction'>,
@@ -233,28 +240,6 @@ export function officialTargetForDirection(term: KnownOfficialTerm, direction: T
   return (direction === 'en' ? term.en : term.zh).trim();
 }
 
-// ---- Normalization helpers ----
-
-/** Normalizes a source surface for cross-segment grouping (trimmed, collapsed spaces, casefolded). */
-export function normalizeSourceKey(text: string): string {
-  return cleanControlText(text).trim().replace(WHITESPACE_RUN_RE, ' ').toLowerCase();
-}
-
-/**
- * Normalizes a target rendering for substantive inequality checks: ignores case,
- * punctuation/symbol-only differences, and leading/trailing/repeated whitespace.
- */
-export function normalizeTargetKey(text: string): string {
-  const cleaned = cleanControlText(text).trim();
-  if (!cleaned) return '';
-  const stripped = cleaned
-    .replace(PUNCT_OR_SYMBOL_RUN_RE, ' ')
-    .replace(WHITESPACE_RUN_RE, ' ')
-    .trim()
-    .toLowerCase();
-  return stripped || cleaned.replace(WHITESPACE_RUN_RE, ' ').toLowerCase();
-}
-
 // ---- Consistency LQA types ----
 
 export type ConsistencySegment = {
@@ -265,7 +250,6 @@ export type ConsistencySegment = {
   sourceEnd: ScalarOffset;
   targetStart: ScalarOffset;
   targetEnd: ScalarOffset;
-  promptReferences?: readonly EstablishedRenderingPromptRef[] | null;
 };
 
 export type RenderingVariantOccurrence = {
@@ -298,7 +282,6 @@ export type TermbaseDriftSegment = {
   segmentIndex: number;
   sourceSpan: Span | null;
   targetSpan: Span | null;
-  /** Structurally extracted rendering(s) for this source surface in this segment, if any. */
   observedRenderings: string[];
 };
 
@@ -319,7 +302,8 @@ export type ConsistencyIssue = SourceInconsistencyIssue | TermbaseDriftIssue;
 export type ConsistencyScanOptions = {
   termbaseEntries?: readonly TermbaseEntry[];
   officialTerms?: OfficialTermIndex | readonly KnownOfficialTerm[] | null;
-  segmentPromptReferences?: Readonly<Record<number, Pick<PromptReferenceRecord, 'sourceText' | 'references'>>> | null;
+  protectedSegments?: ReadonlySet<number> | null;
+  signal?: AbortSignal;
 };
 
 export type ConsistencyScanResult = {
@@ -327,6 +311,7 @@ export type ConsistencyScanResult = {
   inconsistencies: SourceInconsistencyIssue[];
   termbaseDrifts: TermbaseDriftIssue[];
   scannedSegments: number;
+  truncated?: boolean;
 };
 
 export type ConsistencyPropagationRequest =
@@ -348,10 +333,7 @@ export type ConsistencyPropagationRequest =
 
 export type ConsistencySkippedReason =
   | 'missing_segment'
-  | 'already_matches'
-  | 'not_found'
-  | 'ambiguous'
-  | 'overlap';
+  | LqaSkipReason;
 
 export type ConsistencySkippedSegment = {
   segmentIndex: number;
@@ -369,6 +351,7 @@ export type ConsistencyPropagationPlan = {
   patches: ConsistencySegmentPatch[];
   appliedSegments: number[];
   skippedSegments: ConsistencySkippedSegment[];
+  truncated?: boolean;
 };
 
 export type ConsistencyPropagationResult = {
@@ -380,53 +363,13 @@ export type ConsistencyPropagationResult = {
 
 // ---- Segment extraction ----
 
-type PromptRefLookup = {
-  byIndex: Readonly<Record<number, Pick<PromptReferenceRecord, 'sourceText' | 'references'>>>;
-  bySourceText: Map<string, readonly EstablishedRenderingPromptRef[]>;
-};
-
-function buildPromptRefLookup(
-  records: Readonly<Record<number, Pick<PromptReferenceRecord, 'sourceText' | 'references'>>> | null | undefined,
-): PromptRefLookup | null {
-  if (!records) return null;
-  const bySourceText = new Map<string, readonly EstablishedRenderingPromptRef[]>();
-  const numericKeys = Object.keys(records)
-    .map(key => Number(key))
-    .filter(num => Number.isFinite(num))
-    .sort((a, b) => a - b);
-  for (const key of numericKeys) {
-    const rec = records[key];
-    if (rec && rec.references?.items?.length && !bySourceText.has(rec.sourceText)) {
-      bySourceText.set(rec.sourceText, rec.references.items);
-    }
-  }
-  return { byIndex: records, bySourceText };
-}
-
-function resolvePromptRefsForSegment(
-  sourceText: string,
-  index: number,
-  lookup: PromptRefLookup | null,
-): readonly EstablishedRenderingPromptRef[] | null {
-  if (!lookup) return null;
-  const direct = lookup.byIndex[index];
-  if (direct && direct.sourceText === sourceText && direct.references?.items?.length) {
-    return direct.references.items;
-  }
-  return lookup.bySourceText.get(sourceText) ?? null;
-}
-
 /**
  * Extracts translated `(source, target)` segments with exact document-level Unicode scalar spans.
  * Preserves 1-to-1 paragraph granularity when paragraphs align (even under the 2,000-char API
  * chunk ceiling) and honors explicit alignments when present.
  */
-export function extractConsistencySegments(
-  draft: Draft,
-  options: Pick<ConsistencyScanOptions, 'segmentPromptReferences'> = {},
-): ConsistencySegment[] {
+export function extractConsistencySegments(draft: Draft): ConsistencySegment[] {
   if (!draft.source.trim() || !draft.target.trim()) return [];
-  const refLookup = buildPromptRefLookup(options.segmentPromptReferences);
 
   if (!draft.alignments || draft.alignments.length === 0) {
     const sParas = segmentParagraphs(draft.source);
@@ -445,7 +388,6 @@ export function extractConsistencySegments(
           sourceEnd: sp.coreEnd,
           targetStart: tp.coreStart,
           targetEnd: tp.coreEnd,
-          promptReferences: resolvePromptRefsForSegment(sp.text, i, refLookup),
         });
       }
       return out;
@@ -467,7 +409,6 @@ export function extractConsistencySegments(
         sourceEnd: align.source.end,
         targetStart: align.target.start,
         targetEnd: align.target.end,
-        promptReferences: resolvePromptRefsForSegment(align.source.text, i, refLookup),
       });
     }
     return out;
@@ -486,300 +427,281 @@ export function extractConsistencySegments(
       sourceEnd: item.range.source_end,
       targetStart: item.range.target_start,
       targetEnd: item.range.target_end,
-      promptReferences: resolvePromptRefsForSegment(item.sourceCore, item.pair.index, refLookup),
     });
   }
   return out;
 }
 
-// ---- Core 0-LLM Consistency Scanner ----
+// ---- Snapshot adapter & jump span helpers ----
 
-function makeDocSpan(segStart: ScalarOffset, localText: string, needle: string): Span | null {
-  const hits = findScalarSpans(localText, needle);
-  if (hits.length > 0) {
-    const first = hits[0]!;
-    return {
-      start: scalarOffset(segStart + first.start),
-      end: scalarOffset(segStart + first.end),
-      text: first.text,
-    };
-  }
+function segmentSpan(segStart: ScalarOffset, localText: string): Span | null {
   const len = scalarCount(localText);
   if (len <= 0) return null;
-  return {
-    start: segStart,
-    end: scalarOffset(segStart + len),
-    text: localText,
-  };
+  return { start: segStart, end: scalarOffset(segStart + len), text: localText };
 }
 
-function segmentFallbackSpan(segStart: ScalarOffset, localText: string): Span | null {
-  const len = scalarCount(localText);
-  if (len <= 0) return null;
-  return {
-    start: segStart,
-    end: scalarOffset(segStart + len),
-    text: localText,
-  };
-}
-
-type VariantBucket = {
-  key: string;
-  surfaceCounts: Map<string, { count: number; firstSeq: number }>;
-  totalCount: number;
-  earliestSeg: number;
-  bySegment: Map<number, { surfaces: string[]; surfaceSet: Set<string>; count: number }>;
-};
-
-type SourceBucket = {
-  sourceKey: string;
-  sourceCounts: Map<string, { count: number; firstSeq: number }>;
-  variants: Map<string, VariantBucket>;
-  earliestSeg: number;
-};
-
-function bestDisplayForm(counts: ReadonlyMap<string, { count: number; firstSeq: number }>): string {
-  let best = '';
-  let bestCount = -1;
-  let bestSeq = Number.MAX_SAFE_INTEGER;
-  for (const [surface, meta] of counts.entries()) {
-    if (meta.count > bestCount || (meta.count === bestCount && meta.firstSeq < bestSeq)) {
-      best = surface;
-      bestCount = meta.count;
-      bestSeq = meta.firstSeq;
+/** Lightweight editor-jump locator (for highlighting when clicking a segment button). */
+function locateJumpSpan(segStart: ScalarOffset, localText: string, needle: string): Span | null {
+  const trimmed = needle.trim();
+  if (trimmed) {
+    const idx = localText.toLowerCase().indexOf(trimmed.toLowerCase());
+    if (idx >= 0) {
+      const prefixScalars = scalarCount(localText.slice(0, idx));
+      const matched = localText.slice(idx, idx + trimmed.length);
+      const matchScalars = scalarCount(matched);
+      if (matchScalars > 0) {
+        return {
+          start: scalarOffset(segStart + prefixScalars),
+          end: scalarOffset(segStart + prefixScalars + matchScalars),
+          text: matched,
+        };
+      }
     }
   }
-  return best;
+  return segmentSpan(segStart, localText);
 }
 
-type ExtractedCorpus = {
-  sourceBuckets: Map<string, SourceBucket>;
-  /** Per-segment structurally extracted target renderings keyed by `${segmentIndex}\u0000${sourceKey}`. */
-  segmentObservedRenderings: Map<string, string[]>;
-  /** Document-wide structurally extracted target renderings keyed by `sourceKey`. */
-  docObservedRenderings: Map<string, string[]>;
+type PreparedSnapshot = {
+  snapshot: LqaSnapshot;
+  sentEntries: Array<{
+    entry: TermbaseEntry;
+    source: string;
+    rawTarget: string;
+    expectedTarget: string;
+  }>;
 };
 
-function collectExtractedCorpus(
+function buildLqaSnapshot(
   segments: readonly ConsistencySegment[],
   direction: TermbaseDirection,
-): ExtractedCorpus {
-  const sourceBuckets = new Map<string, SourceBucket>();
-  const segmentObservedRenderings = new Map<string, string[]>();
-  const docObservedRenderings = new Map<string, string[]>();
-  const seenSources = new Map<string, string>();
-  let seq = 0;
-
-  for (const seg of segments) {
-    const rawCandidates: ExtractedRenderingCandidate[] = extractSegmentRenderingCandidates(
-      {
-        source: seg.source,
-        target: seg.target,
-        promptReferences: seg.promptReferences,
-      },
-      direction,
-      seenSources,
-      { includeKnownHits: true },
-    );
-
-    if (rawCandidates.length === 0) continue;
-
-    // Avoid double-counting when both a prompt_ref and a structural rule emit the same source in one segment.
-    const structuralSourcesInSeg = new Set<string>();
-    for (const c of rawCandidates) {
-      if (c.origin !== 'prompt_ref') {
-        const sKey = normalizeSourceKey(c.source);
-        if (sKey) structuralSourcesInSeg.add(sKey);
-      }
-    }
-
-    for (const cand of rawCandidates) {
-      const source = cleanControlText(cand.source).trim();
-      const target = cleanControlText(cand.target).trim();
-      const sourceKey = normalizeSourceKey(source);
-      const targetKey = normalizeTargetKey(target);
-      if (!sourceKey || !targetKey) continue;
-      if (cand.origin === 'prompt_ref' && structuralSourcesInSeg.has(sourceKey)) continue;
-
-      if (!seenSources.has(source.toLowerCase())) {
-        seenSources.set(source.toLowerCase(), target);
-      }
-
-      if (cand.origin !== 'prompt_ref') {
-        const segObsKey = `${seg.index}\u0000${sourceKey}`;
-        let segList = segmentObservedRenderings.get(segObsKey);
-        if (!segList) {
-          segList = [];
-          segmentObservedRenderings.set(segObsKey, segList);
-        }
-        if (!segList.some(existing => existing.toLowerCase() === target.toLowerCase())) {
-          segList.push(target);
-        }
-
-        let docList = docObservedRenderings.get(sourceKey);
-        if (!docList) {
-          docList = [];
-          docObservedRenderings.set(sourceKey, docList);
-        }
-        if (!docList.some(existing => existing.toLowerCase() === target.toLowerCase())) {
-          docList.push(target);
-        }
-      }
-
-      seq += 1;
-      let bucket = sourceBuckets.get(sourceKey);
-      if (!bucket) {
-        bucket = {
-          sourceKey,
-          sourceCounts: new Map(),
-          variants: new Map(),
-          earliestSeg: seg.index,
-        };
-        sourceBuckets.set(sourceKey, bucket);
-      }
-      if (seg.index < bucket.earliestSeg) bucket.earliestSeg = seg.index;
-
-      const sMeta = bucket.sourceCounts.get(source);
-      if (sMeta) sMeta.count += 1;
-      else bucket.sourceCounts.set(source, { count: 1, firstSeq: seq });
-
-      let variant = bucket.variants.get(targetKey);
-      if (!variant) {
-        variant = {
-          key: targetKey,
-          surfaceCounts: new Map(),
-          totalCount: 0,
-          earliestSeg: seg.index,
-          bySegment: new Map(),
-        };
-        bucket.variants.set(targetKey, variant);
-      }
-      variant.totalCount += 1;
-      if (seg.index < variant.earliestSeg) variant.earliestSeg = seg.index;
-
-      const tMeta = variant.surfaceCounts.get(target);
-      if (tMeta) tMeta.count += 1;
-      else variant.surfaceCounts.set(target, { count: 1, firstSeq: seq });
-
-      let segRec = variant.bySegment.get(seg.index);
-      if (!segRec) {
-        segRec = {
-          surfaces: [],
-          surfaceSet: new Set(),
-          count: 0,
-        };
-        variant.bySegment.set(seg.index, segRec);
-      }
-      segRec.count += 1;
-      if (!segRec.surfaceSet.has(target)) {
-        segRec.surfaceSet.add(target);
-        segRec.surfaces.push(target);
-      }
-    }
-  }
-
-  return { sourceBuckets, segmentObservedRenderings, docObservedRenderings };
-}
-
-/**
- * Pure 0-LLM scan over already-extracted translated segments.
- * Detects:
- *  (a) Same-source cross-segment rendering inconsistencies (reusing `lib/document-anchor.ts` rules);
- *  (b) Personal termbase drift on active non-colliding entries (word-boundary for Latin, substring for CJK).
- */
-export function scanConsistencySegments(
-  segments: readonly ConsistencySegment[],
-  direction: TermbaseDirection,
-  options: ConsistencyScanOptions = {},
-): ConsistencyScanResult {
-  if (segments.length === 0) {
-    return { issues: [], inconsistencies: [], termbaseDrifts: [], scannedSegments: 0 };
-  }
-
+  options: ConsistencyScanOptions,
+): PreparedSnapshot {
   const officialIndex = options.officialTerms
     ? (isOfficialTermIndex(options.officialTerms) ? options.officialTerms : buildOfficialTermIndex(options.officialTerms))
     : EMPTY_OFFICIAL_INDEX;
 
-  const corpus = collectExtractedCorpus(segments, direction);
-  const segByIndex = new Map<number, ConsistencySegment>(segments.map(s => [s.index, s]));
+  const officialPairs: RenderingPair[] = [];
+  const seenOfficial = new Set<string>();
+  let snapshotTruncated = false;
+  const pushOfficial = (src: string, tgt: string) => {
+    const s = src.trim();
+    const t = tgt.trim();
+    if (!s || !t) return;
+    const key = `${s.toLowerCase()}\u0000${t.toLowerCase()}`;
+    if (seenOfficial.has(key)) return;
+    seenOfficial.add(key);
+    if (officialPairs.length >= MAX_LQA_OFFICIAL_PAIRS) {
+      snapshotTruncated = true;
+      return;
+    }
+    officialPairs.push([s, t]);
+  };
+  for (const term of officialIndex.terms) {
+    const src = direction === 'en' ? term.zh : term.en;
+    const tgt = direction === 'en' ? term.en : term.zh;
+    if (src && tgt) pushOfficial(src, tgt);
+    if (term.source && term.direction === direction) {
+      pushOfficial(term.source, tgt || term.source);
+    }
+  }
+
+  // Deduplicate active personal termbase rules for `direction` (first-entry-wins,
+  // matching `lib/termbase-csv.ts`) so the kernel never errors with `duplicate_term`
+  // or `invalid_term`; official collision filtering is performed authoritatively by
+  // the kernel's NFKC collision gate. Never silently drop entries past the kernel
+  // cap: mark `snapshot.truncated = true` so inspection stays explicit and patches
+  // fail closed.
+  const terms: NonNullable<LqaSnapshot['terms']> = [];
+  const sentEntries: PreparedSnapshot['sentEntries'] = [];
+  const seenSources = new Set<string>();
+  for (const entry of options.termbaseEntries ?? []) {
+    if (entry.direction !== direction) continue;
+    const source = cleanControlText(entry.source).trim();
+    const rawTarget = cleanControlText(entry.target).trim();
+    const expectedTarget = entry.kind === 'do_not_translate' ? source : rawTarget;
+    if (!source || !expectedTarget) continue;
+    const sourceKey = normalizeSourceKey(source);
+    if (!sourceKey || seenSources.has(sourceKey)) continue;
+    seenSources.add(sourceKey);
+    if (terms.length >= MAX_LQA_TERMS) {
+      snapshotTruncated = true;
+      continue;
+    }
+    terms.push({
+      direction,
+      source,
+      target: rawTarget || source,
+      kind: entry.kind === 'do_not_translate' ? 'do_not_translate' : 'prefer',
+    });
+    sentEntries.push({ entry, source, rawTarget, expectedTarget });
+  }
+
+  return {
+    snapshot: {
+      direction,
+      segments: segments.map(seg => ({
+        source: seg.source,
+        target: seg.target,
+        ...(options.protectedSegments?.has(seg.index) ? { protected: true } : {}),
+      })),
+      ...(terms.length > 0 ? { terms } : {}),
+      ...(officialPairs.length > 0 ? { official_pairs: officialPairs } : {}),
+      ...(snapshotTruncated ? { truncated: true } : {}),
+    },
+    sentEntries,
+  };
+}
+
+/** Matches an anchor rendering surface back to the kernel's `variants[sourceKey]` bucket key. */
+function matchVariantKey(
+  rawTarget: string,
+  variantEntries: readonly [string, { target: string; count: number; first_segment: number }][],
+): string | null {
+  for (const [key, item] of variantEntries) {
+    if (item.target === rawTarget) return key;
+  }
+  const lower = normalizeSourceKey(rawTarget);
+  for (const [key, item] of variantEntries) {
+    if (normalizeSourceKey(item.target) === lower || key === lower) return key;
+  }
+  const stripped = lower.replace(/[^\w\u4e00-\u9fff\u2150-\u218f\u2460-\u24ff\u2776-\u2793]+/gu, ' ').replace(WHITESPACE_RUN_RE, ' ').trim();
+  if (stripped) {
+    for (const [key] of variantEntries) {
+      if (key === stripped) return key;
+    }
+  }
+  return null;
+}
+
+// ---- Core 0-LLM WASM Consistency Scanner ----
+
+/**
+ * Pure 0-LLM scan over already-extracted translated segments, delegated to the
+ * shared Core Rust WASM kernel (`consistency-lqa-v1`).
+ */
+export async function scanConsistencySegments(
+  segments: readonly ConsistencySegment[],
+  direction: TermbaseDirection,
+  options: ConsistencyScanOptions = {},
+): Promise<ConsistencyScanResult> {
+  if (segments.length === 0) {
+    return { issues: [], inconsistencies: [], termbaseDrifts: [], scannedSegments: 0, truncated: false };
+  }
+
+  const { snapshot, sentEntries } = buildLqaSnapshot(segments, direction, options);
+  const { scan, anchors } = await wasmLqaScan(snapshot, {
+    includeAnchorsOnConflict: true,
+    signal: options.signal,
+  });
+  if (!scan.ok) {
+    throw new Error(`consistency_lqa_scan_failed:${scan.error.code}`);
+  }
+  const report = scan.data;
+  const anchorList: AnchorHarvest[] | null = anchors && anchors.ok ? anchors.data : null;
 
   // (a) Same-source rendering inconsistencies (>= 2 substantively distinct variants).
   const inconsistencies: SourceInconsistencyIssue[] = [];
-  for (const bucket of corpus.sourceBuckets.values()) {
-    if (bucket.variants.size < 2) continue;
+  for (const [sourceKey, variantMap] of Object.entries(report.variants)) {
+    const variantEntries = Object.entries(variantMap);
+    if (variantEntries.length < 2) continue;
 
-    const sourceDisplay = bestDisplayForm(bucket.sourceCounts);
-    const variants: RenderingVariant[] = [];
+    let sourceDisplay: string | null = null;
+    const perVariantSegs = new Map<string, Map<number, { surfaces: string[]; count: number }>>();
+    for (const [vKey] of variantEntries) perVariantSegs.set(vKey, new Map());
+
+    if (anchorList) {
+      for (let snapIdx = 0; snapIdx < anchorList.length; snapIdx += 1) {
+        const seg = segments[snapIdx];
+        if (!seg) continue;
+        for (const [rawSrc, rawTgt] of anchorList[snapIdx]!.renderings) {
+          if (normalizeSourceKey(rawSrc) !== sourceKey) continue;
+          if (!sourceDisplay) sourceDisplay = rawSrc;
+          const vKey = matchVariantKey(rawTgt, variantEntries);
+          if (!vKey) continue;
+          const segMap = perVariantSegs.get(vKey)!;
+          const prev = segMap.get(snapIdx);
+          if (prev) {
+            prev.count += 1;
+            if (!prev.surfaces.includes(rawTgt)) prev.surfaces.push(rawTgt);
+          } else {
+            segMap.set(snapIdx, { surfaces: [rawTgt], count: 1 });
+          }
+        }
+      }
+    }
+
+    const displaySource = sourceDisplay ?? sourceKey;
     const allSegs = new Set<number>();
+    const variants: RenderingVariant[] = [];
 
-    for (const v of bucket.variants.values()) {
-      const segEntries = [...v.bySegment.entries()].sort((a, b) => a[0] - b[0]);
+    for (const [vKey, meta] of variantEntries) {
+      const segMap = perVariantSegs.get(vKey)!;
+      if (segMap.size === 0 && segments[meta.first_segment]) {
+        segMap.set(meta.first_segment, { surfaces: [meta.target], count: meta.count });
+      }
+      const sorted = [...segMap.entries()].sort((a, b) => a[0] - b[0]);
       const segmentIndices: number[] = [];
       const occurrences: RenderingVariantOccurrence[] = [];
-      for (const [segIdx, rec] of segEntries) {
-        segmentIndices.push(segIdx);
-        allSegs.add(segIdx);
-        const seg = segByIndex.get(segIdx);
-        const targetNeedle = rec.surfaces[0] ?? '';
+      for (const [snapIdx, rec] of sorted) {
+        const seg = segments[snapIdx]!;
+        segmentIndices.push(seg.index);
+        allSegs.add(seg.index);
         occurrences.push({
-          segmentIndex: segIdx,
+          segmentIndex: seg.index,
           surfaces: rec.surfaces,
           count: rec.count,
-          sourceSpan: seg ? makeDocSpan(seg.sourceStart, seg.source, sourceDisplay) : null,
-          targetSpan: seg ? makeDocSpan(seg.targetStart, seg.target, targetNeedle) : null,
+          sourceSpan: locateJumpSpan(seg.sourceStart, seg.source, displaySource),
+          targetSpan: locateJumpSpan(seg.targetStart, seg.target, rec.surfaces[0] ?? meta.target),
         });
       }
       variants.push({
-        key: v.key,
-        display: bestDisplayForm(v.surfaceCounts),
-        count: v.totalCount,
+        key: vKey,
+        display: meta.target,
+        count: meta.count,
         segmentIndices,
         occurrences,
       });
     }
 
-    variants.sort((a, b) => (b.count - a.count) || (a.segmentIndices[0]! - b.segmentIndices[0]!));
+    variants.sort((a, b) => (b.count - a.count) || ((a.segmentIndices[0] ?? 0) - (b.segmentIndices[0] ?? 0)));
     inconsistencies.push({
       kind: 'source_rendering_inconsistency',
-      id: `inconsistency:${bucket.sourceKey}`,
-      source: sourceDisplay,
-      sourceKey: bucket.sourceKey,
+      id: `inconsistency:${sourceKey}`,
+      source: displaySource,
+      sourceKey,
       variants,
       segmentIndices: [...allSegs].sort((a, b) => a - b),
     });
   }
-  inconsistencies.sort((a, b) => (a.segmentIndices[0]! - b.segmentIndices[0]!) || a.sourceKey.localeCompare(b.sourceKey));
+  inconsistencies.sort((a, b) => ((a.segmentIndices[0] ?? 0) - (b.segmentIndices[0] ?? 0)) || a.sourceKey.localeCompare(b.sourceKey));
 
-  // (b) Personal termbase drift on active, non-colliding entries for the current direction.
+  // (b) Personal termbase drift on active, non-colliding entries (strict DNT rule from kernel 0.3.0).
   const termbaseDrifts: TermbaseDriftIssue[] = [];
-  const activeRules = resolveActiveTermbaseRules(options.termbaseEntries, direction, officialIndex);
-  for (const rule of activeRules) {
+  for (const [idxStr, snapIndices] of Object.entries(report.drifts)) {
+    const sent = sentEntries[Number(idxStr)];
+    if (!sent || snapIndices.length === 0) continue;
     const drifted: TermbaseDriftSegment[] = [];
     const segmentIndices: number[] = [];
-
-    for (const seg of segments) {
-      if (evaluateTermbaseSegment(seg, rule) !== 'drifted') continue;
-      const observed = corpus.segmentObservedRenderings.get(`${seg.index}\u0000${rule.sourceKey}`) ?? [];
+    for (const snapIdx of snapIndices) {
+      const seg = segments[snapIdx];
+      if (!seg) continue;
       drifted.push({
         segmentIndex: seg.index,
-        sourceSpan: makeDocSpan(seg.sourceStart, seg.source, rule.source),
-        targetSpan: observed.length === 1
-          ? makeDocSpan(seg.targetStart, seg.target, observed[0]!)
-          : segmentFallbackSpan(seg.targetStart, seg.target),
-        observedRenderings: [...observed],
+        sourceSpan: locateJumpSpan(seg.sourceStart, seg.source, sent.source),
+        targetSpan: segmentSpan(seg.targetStart, seg.target),
+        observedRenderings: [],
       });
       segmentIndices.push(seg.index);
     }
-
     if (drifted.length > 0) {
       termbaseDrifts.push({
         kind: 'termbase_drift',
-        id: `termbase:${rule.entryId}`,
-        entryId: rule.entryId,
-        source: rule.source,
-        rawTarget: rule.rawTarget,
-        expectedTarget: rule.expectedTarget,
-        entryKind: rule.entryKind,
+        id: `termbase:${sent.entry.id}`,
+        entryId: sent.entry.id,
+        source: sent.source,
+        rawTarget: sent.rawTarget,
+        expectedTarget: sent.expectedTarget,
+        entryKind: sent.entry.kind,
         segmentIndices,
         segments: drifted,
       });
@@ -791,356 +713,155 @@ export function scanConsistencySegments(
     inconsistencies,
     termbaseDrifts,
     scannedSegments: segments.length,
+    truncated: report.truncated,
   };
-}
-
-type ActiveTermbaseRule = {
-  entryId: string;
-  source: string;
-  sourceKey: string;
-  rawTarget: string;
-  expectedTarget: string;
-  expectedKey: string;
-  entryKind: TermbaseEntry['kind'];
-  sourceRe: RegExp;
-  expectedRe: RegExp;
-  rawTargetRe: RegExp | null;
-};
-
-/**
- * Single source of truth for personal termbase entry eligibility used by both scanning
- * and propagation: filters by direction, official-term precedence, and first-wins source
- * deduplication, and resolves `do_not_translate` expected target to `source`.
- */
-function resolveActiveTermbaseRules(
-  entries: readonly TermbaseEntry[] | undefined,
-  direction: TermbaseDirection,
-  officialIndex: OfficialTermIndex,
-): ActiveTermbaseRule[] {
-  if (!entries || entries.length === 0) return [];
-  const rules: ActiveTermbaseRule[] = [];
-  const seenSources = new Set<string>();
-  for (const entry of entries) {
-    if (entry.direction !== direction) continue;
-    const source = cleanControlText(entry.source).trim();
-    const rawTarget = cleanControlText(entry.target).trim();
-    if (!source || !rawTarget) continue;
-    // Skip entries colliding with known official dictionary terms (Core strips them before prompt).
-    if (findOfficialTermCollision({ source, direction: entry.direction }, officialIndex)) continue;
-    const sourceKey = normalizeSourceKey(source);
-    if (!sourceKey || seenSources.has(sourceKey)) continue;
-    seenSources.add(sourceKey);
-
-    // For `do_not_translate`, the expected surface in target is `source` itself (never a descriptive
-    // note placed in `entry.target`), preventing false positives when the source term is kept verbatim.
-    const expectedTarget = entry.kind === 'do_not_translate' ? source : rawTarget;
-    const expectedKey = normalizeTargetKey(expectedTarget);
-    if (!expectedKey) continue;
-
-    rules.push({
-      entryId: entry.id,
-      source,
-      sourceKey,
-      rawTarget,
-      expectedTarget,
-      expectedKey,
-      entryKind: entry.kind,
-      sourceRe: buildSurfaceRegExp(source, false),
-      expectedRe: buildSurfaceRegExp(expectedTarget, false),
-      rawTargetRe: entry.kind === 'do_not_translate' && rawTarget !== source
-        ? buildSurfaceRegExp(rawTarget, false)
-        : null,
-    });
-  }
-  return rules;
-}
-
-/**
- * Single source of truth for whether a translated segment drifts from an active termbase rule.
- */
-function evaluateTermbaseSegment(
-  seg: Pick<ConsistencySegment, 'source' | 'target'>,
-  rule: ActiveTermbaseRule,
-): 'not_applicable' | 'satisfied' | 'drifted' {
-  if (!rule.sourceRe.test(seg.source)) return 'not_applicable';
-  if (rule.expectedRe.test(seg.target)) return 'satisfied';
-  if (rule.rawTargetRe && rule.rawTargetRe.test(seg.target)) return 'satisfied';
-  return 'drifted';
 }
 
 /** Runs the full 0-LLM cross-segment consistency LQA scan directly on a workbench `Draft`. */
 export function scanConsistencyLqa(
   draft: Draft,
   options: ConsistencyScanOptions = {},
-): ConsistencyScanResult {
-  const segments = extractConsistencySegments(draft, options);
+): Promise<ConsistencyScanResult> {
+  const segments = extractConsistencySegments(draft);
   return scanConsistencySegments(segments, draft.direction, options);
 }
 
 // ---- Safe Deterministic One-Click Propagation ----
 
-function spansOverlap(a: { start: number; end: number }, b: { start: number; end: number }): boolean {
-  return a.start < b.end && b.start < a.end;
-}
-
 /**
- * Enumerates all boundary-aware matches of `needle` in `text`, including overlapping
- * occurrences (e.g. `秧秧` inside `秧秧秧来了。`), by advancing one Unicode scalar after each hit.
+ * Computes an exact, deterministic propagation plan on the LIVE draft via the
+ * shared Core Rust WASM kernel (`lqa_plan_v1`). Every segment whose old
+ * rendering cannot be uniquely and safely located is skipped explicitly.
  */
-function findOverlappingScalarSpans(text: string, needle: string): Array<{ start: number; end: number; text: string }> {
-  if (!text || !needle) return [];
-  const re = buildSurfaceRegExp(needle, true);
-  const out: Array<{ start: number; end: number; text: string }> = [];
-  const isBmp = scalarCount(text) === text.length;
-  let utf16ToScalar: Map<number, number> | null = null;
-  const toScalar = (utf16Index: number): number => {
-    if (isBmp) return utf16Index;
-    if (!utf16ToScalar) {
-      utf16ToScalar = new Map<number, number>();
-      let scalar = 0;
-      for (let u = 0; u < text.length; scalar += 1) {
-        utf16ToScalar.set(u, scalar);
-        u += text.codePointAt(u)! > 0xffff ? 2 : 1;
-      }
-      utf16ToScalar.set(text.length, scalar);
-    }
-    return utf16ToScalar.get(utf16Index) ?? scalarCount(text);
-  };
-
-  let searchFromUtf16 = 0;
-  while (searchFromUtf16 <= text.length) {
-    re.lastIndex = searchFromUtf16;
-    const hit = re.exec(text);
-    if (!hit) break;
-    const matchText = hit[0]!;
-    if (matchText.length === 0) break;
-    const startUtf16 = hit.index;
-    const startScalar = toScalar(startUtf16);
-    out.push({
-      start: startScalar,
-      end: startScalar + scalarCount(matchText),
-      text: matchText,
-    });
-    const step = text.codePointAt(startUtf16)! > 0xffff ? 2 : 1;
-    searchFromUtf16 = startUtf16 + step;
-  }
-
-  return out;
-}
-
-function locateUniqueSafeSpan(
-  seg: ConsistencySegment,
-  oldSurface: string,
-  replacement: string,
-): { ok: true; docSpan: Span } | { ok: false; reason: ConsistencySkippedReason } {
-  const candidateSpans = findOverlappingScalarSpans(seg.target, oldSurface);
-  if (candidateSpans.length === 0) return { ok: false, reason: 'not_found' };
-
-  const existingReplacementSpans = findOverlappingScalarSpans(seg.target, replacement);
-  if (candidateSpans.length > 1) {
-    // Filter out matches already nested inside `replacement` (e.g. "Echo" inside "Tacet Echo").
-    const nonOverlapping = candidateSpans.filter(
-      span => !existingReplacementSpans.some(rep => spansOverlap(span, rep)),
-    );
-    if (nonOverlapping.length === 0) return { ok: false, reason: 'overlap' };
-    if (nonOverlapping.length > 1) return { ok: false, reason: 'ambiguous' };
-    const unique = nonOverlapping[0]!;
-    if (unique.text === replacement) return { ok: false, reason: 'already_matches' };
-    return {
-      ok: true,
-      docSpan: {
-        start: scalarOffset(seg.targetStart + unique.start),
-        end: scalarOffset(seg.targetStart + unique.end),
-        text: unique.text,
-      },
-    };
-  }
-
-  const only = candidateSpans[0]!;
-  if (existingReplacementSpans.some(rep => spansOverlap(only, rep))) {
-    return { ok: false, reason: 'overlap' };
-  }
-  if (only.text === replacement) return { ok: false, reason: 'already_matches' };
-
-  return {
-    ok: true,
-    docSpan: {
-      start: scalarOffset(seg.targetStart + only.start),
-      end: scalarOffset(seg.targetStart + only.end),
-      text: only.text,
-    },
-  };
-}
-
-/**
- * Computes an exact, deterministic propagation plan on the LIVE draft.
- * Every segment whose old rendering cannot be uniquely and safely located is skipped and
- * counted explicitly — never silently guessing or corrupting target text.
- */
-export function planConsistencyPropagation(
+export async function planConsistencyPropagation(
   draft: Draft,
   request: ConsistencyPropagationRequest,
   options: ConsistencyScanOptions = {},
-): ConsistencyPropagationPlan {
-  const segments = extractConsistencySegments(draft, options);
+): Promise<ConsistencyPropagationPlan> {
+  const segments = extractConsistencySegments(draft);
   if (segments.length === 0) {
     return { patches: [], appliedSegments: [], skippedSegments: [] };
   }
-  const segByIndex = new Map<number, ConsistencySegment>(segments.map(s => [s.index, s]));
-  const corpus = collectExtractedCorpus(segments, draft.direction);
-  const allowedSegs = request.segmentIndices ? new Set(request.segmentIndices) : null;
+
+  const { snapshot, sentEntries } = buildLqaSnapshot(segments, draft.direction, options);
+  let source = '';
+  let replacement = '';
+
+  if (request.kind === 'source_rendering_inconsistency') {
+    source = cleanControlText(request.source).trim();
+    replacement = cleanControlText(request.chosenTarget).trim();
+    if (!source || !replacement) {
+      return { patches: [], appliedSegments: [], skippedSegments: [] };
+    }
+  } else {
+    const live = sentEntries.find(item => item.entry.id === request.entryId);
+    if (!live) {
+      return { patches: [], appliedSegments: [], skippedSegments: [] };
+    }
+    const requestedSource = cleanControlText(request.source).trim();
+    const requestedRawTarget = cleanControlText(request.rawTarget).trim();
+    const requestedExpected = cleanControlText(request.expectedTarget).trim();
+    if (
+      live.source !== requestedSource
+      || live.rawTarget !== requestedRawTarget
+      || live.expectedTarget !== requestedExpected
+      || live.entry.kind !== request.entryKind
+    ) {
+      return { patches: [], appliedSegments: [], skippedSegments: [] };
+    }
+    source = live.source;
+    replacement = live.expectedTarget;
+  }
+
+  const snapIdxBySegIndex = new Map<number, number>(segments.map((seg, idx) => [seg.index, idx]));
+  const missingSkipped: ConsistencySkippedSegment[] = [];
+  const selectedSnapIndices: number[] = [];
+  const explicitSelection = Array.isArray(request.segmentIndices);
+
+  if (explicitSelection) {
+    for (const segIdx of request.segmentIndices!) {
+      const snapIdx = snapIdxBySegIndex.get(segIdx);
+      if (snapIdx === undefined) {
+        missingSkipped.push({ segmentIndex: segIdx, reason: 'missing_segment' });
+      } else {
+        selectedSnapIndices.push(snapIdx);
+      }
+    }
+  } else if (request.kind === 'source_rendering_inconsistency') {
+    const sourceNeedle = normalizeSourceKey(source);
+    for (let i = 0; i < segments.length; i += 1) {
+      if (normalizeSourceKey(segments[i]!.source).includes(sourceNeedle)) {
+        selectedSnapIndices.push(i);
+      }
+    }
+  } else {
+    for (let i = 0; i < segments.length; i += 1) {
+      selectedSnapIndices.push(i);
+    }
+  }
+
+  if (selectedSnapIndices.length === 0) {
+    return { patches: [], appliedSegments: [], skippedSegments: missingSkipped };
+  }
+
+  const res = await wasmLqaPlan(
+    {
+      snapshot,
+      source,
+      replacement,
+      segment_indices: selectedSnapIndices,
+    },
+    options.signal,
+  );
+  if (!res.ok) {
+    return { patches: [], appliedSegments: [], skippedSegments: [] };
+  }
+
+  const data = res.data;
+  if (
+    !explicitSelection
+    && data.patches.length === 0
+    && data.skipped.length > 0
+    && data.skipped.every(
+      item =>
+        item.reason === 'stale_selection'
+        || item.reason === 'official_collision'
+        || item.reason === 'empty_replacement',
+    )
+  ) {
+    return { patches: [], appliedSegments: [], skippedSegments: [], truncated: data.truncated };
+  }
 
   const patches: ConsistencySegmentPatch[] = [];
   const appliedSegments: number[] = [];
-  const skippedSegments: ConsistencySkippedSegment[] = [];
-
-  if (request.kind === 'source_rendering_inconsistency') {
-    const replacement = cleanControlText(request.chosenTarget).trim();
-    if (!replacement) {
-      return { patches: [], appliedSegments: [], skippedSegments: [] };
-    }
-    const sourceKey = normalizeSourceKey(request.source);
-    const chosenKey = normalizeTargetKey(replacement);
-    const bucket = corpus.sourceBuckets.get(sourceKey);
-    // Require a live conflict (>= 2 variants) AND that `chosenKey` is still a live variant,
-    // rejecting stale buttons rendered before edits changed or resolved the conflict.
-    if (!bucket || bucket.variants.size < 2 || !bucket.variants.has(chosenKey)) {
-      return { patches: [], appliedSegments: [], skippedSegments: [] };
-    }
-
-    // Collect conflicting old surfaces per segment across all variants differing from `chosenKey`.
-    const oldSurfacesBySeg = new Map<number, string[]>();
-    for (const [variantKey, variant] of bucket.variants.entries()) {
-      if (variantKey === chosenKey) continue;
-      for (const [segIdx, rec] of variant.bySegment.entries()) {
-        if (allowedSegs && !allowedSegs.has(segIdx)) continue;
-        let list = oldSurfacesBySeg.get(segIdx);
-        if (!list) {
-          list = [];
-          oldSurfacesBySeg.set(segIdx, list);
-        }
-        for (const s of rec.surfaces) {
-          if (!list.some(existing => existing.toLowerCase() === s.toLowerCase())) {
-            list.push(s);
-          }
-        }
-      }
-    }
-
-    const targetSegIndices = [...oldSurfacesBySeg.keys()].sort((a, b) => a - b);
-    for (const segIdx of targetSegIndices) {
-      const seg = segByIndex.get(segIdx);
-      if (!seg) {
-        skippedSegments.push({ segmentIndex: segIdx, reason: 'missing_segment' });
-        continue;
-      }
-      const oldSurfaces = oldSurfacesBySeg.get(segIdx) ?? [];
-      if (oldSurfaces.length !== 1) {
-        skippedSegments.push({ segmentIndex: segIdx, reason: 'ambiguous' });
-        continue;
-      }
-      const oldSurface = oldSurfaces[0]!;
-      const located = locateUniqueSafeSpan(seg, oldSurface, replacement);
-      if (!located.ok) {
-        skippedSegments.push({ segmentIndex: segIdx, reason: located.reason });
-        continue;
-      }
-      patches.push({
-        segmentIndex: segIdx,
-        docSpan: located.docSpan,
-        replacement,
-        oldSurface,
-      });
-      appliedSegments.push(segIdx);
-    }
-
-    return { patches, appliedSegments, skippedSegments };
-  }
-
-  // `termbase_drift` propagation: re-validate the live termbase entry through the exact same
-  // eligibility and single-segment drift predicate used by `scanConsistencySegments`.
-  const officialIndex = options.officialTerms
-    ? (isOfficialTermIndex(options.officialTerms) ? options.officialTerms : buildOfficialTermIndex(options.officialTerms))
-    : EMPTY_OFFICIAL_INDEX;
-  const activeRules = resolveActiveTermbaseRules(options.termbaseEntries, draft.direction, officialIndex);
-  const liveRule = activeRules.find(rule => rule.entryId === request.entryId);
-  if (!liveRule) {
-    return { patches: [], appliedSegments: [], skippedSegments: [] };
-  }
-
-  const requestedSource = cleanControlText(request.source).trim();
-  const requestedRawTarget = cleanControlText(request.rawTarget).trim();
-  const requestedExpected = cleanControlText(request.expectedTarget).trim();
-  if (
-    liveRule.source !== requestedSource
-    || liveRule.rawTarget !== requestedRawTarget
-    || liveRule.expectedTarget !== requestedExpected
-    || liveRule.entryKind !== request.entryKind
-  ) {
-    return { patches: [], appliedSegments: [], skippedSegments: [] };
-  }
-
-  const replacement = liveRule.expectedTarget;
-  const docObserved = (corpus.docObservedRenderings.get(liveRule.sourceKey) ?? []).filter(
-    candidate => normalizeTargetKey(candidate) !== liveRule.expectedKey,
-  );
-
-  for (const seg of segments) {
-    if (allowedSegs && !allowedSegs.has(seg.index)) continue;
-    const verdict = evaluateTermbaseSegment(seg, liveRule);
-    if (verdict === 'not_applicable') continue;
-    if (verdict === 'satisfied') {
-      if (allowedSegs) skippedSegments.push({ segmentIndex: seg.index, reason: 'already_matches' });
-      continue;
-    }
-
-    // Tier 1: structurally extracted rendering for this source term in this exact segment.
-    const segObserved = (corpus.segmentObservedRenderings.get(`${seg.index}\u0000${liveRule.sourceKey}`) ?? []).filter(
-      candidate => normalizeTargetKey(candidate) !== liveRule.expectedKey,
-    );
-    let oldSurface: string | null = null;
-    if (segObserved.length > 1) {
-      skippedSegments.push({ segmentIndex: seg.index, reason: 'ambiguous' });
-      continue;
-    }
-    if (segObserved.length === 1) {
-      oldSurface = segObserved[0]!;
-    } else if (liveRule.sourceKey !== liveRule.expectedKey && surfaceMatchInText(seg.target, liveRule.source)) {
-      // Tier 2: untranslated source surface left verbatim in the target segment.
-      oldSurface = liveRule.source;
-    } else if (docObserved.length > 0) {
-      // Tier 3: unambiguous document-wide structurally extracted alternate rendering present in this segment.
-      const matchingDocRenderings = docObserved.filter(candidate => surfaceMatchInText(seg.target, candidate) !== null);
-      if (matchingDocRenderings.length > 1) {
-        skippedSegments.push({ segmentIndex: seg.index, reason: 'ambiguous' });
-        continue;
-      }
-      if (matchingDocRenderings.length === 1) {
-        oldSurface = matchingDocRenderings[0]!;
-      }
-    }
-
-    if (!oldSurface) {
-      skippedSegments.push({ segmentIndex: seg.index, reason: 'not_found' });
-      continue;
-    }
-
-    const located = locateUniqueSafeSpan(seg, oldSurface, replacement);
-    if (!located.ok) {
-      skippedSegments.push({ segmentIndex: seg.index, reason: located.reason });
-      continue;
-    }
-
+  for (const patch of data.patches) {
+    const seg = segments[patch.segment_index];
+    if (!seg) continue;
     patches.push({
       segmentIndex: seg.index,
-      docSpan: located.docSpan,
-      replacement,
-      oldSurface,
+      docSpan: {
+        start: scalarOffset(seg.targetStart + patch.start),
+        end: scalarOffset(seg.targetStart + patch.end),
+        text: patch.expected_slice,
+      },
+      replacement: patch.replacement,
+      oldSurface: patch.expected_slice,
     });
     appliedSegments.push(seg.index);
   }
 
-  return { patches, appliedSegments, skippedSegments };
+  const skippedSegments: ConsistencySkippedSegment[] = [...missingSkipped];
+  for (const item of data.skipped) {
+    if (!explicitSelection && (item.reason === 'already_matches' || item.reason === 'not_applicable')) {
+      continue;
+    }
+    const seg = segments[item.segment_index];
+    if (!seg) continue;
+    skippedSegments.push({ segmentIndex: seg.index, reason: item.reason });
+  }
+  skippedSegments.sort((a, b) => a.segmentIndex - b.segmentIndex);
+
+  return { patches, appliedSegments, skippedSegments, truncated: data.truncated };
 }
 
 /**

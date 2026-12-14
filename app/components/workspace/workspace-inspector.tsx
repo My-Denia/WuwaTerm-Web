@@ -218,6 +218,7 @@ type InspectorProps = {
   longDocLedgerOn: boolean;
   layer1Summary: ReturnType<typeof structureSummary>;
   consistencyScan: ConsistencyScanResult;
+  consistencyScanError?: boolean;
   layer2: { listed: number; pending: number; high: number; medium: number; low: number; covered: number };
   termTotal: number;
   ambiguousTotal: number;
@@ -260,6 +261,7 @@ export function WorkspaceInspector({
   longDocLedgerOn,
   layer1Summary,
   consistencyScan,
+  consistencyScanError = false,
   layer2,
   termTotal,
   ambiguousTotal,
@@ -378,6 +380,7 @@ export function WorkspaceInspector({
         lang={lang}
         locate={onJumpTo}
         scan={consistencyScan}
+        scanError={consistencyScanError}
         officialTerms={tools.knownOfficialTerms}
         active={reviewActive}
       />

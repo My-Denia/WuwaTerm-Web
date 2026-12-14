@@ -228,6 +228,7 @@ export class WorkbenchController {
       docAbort: null,
       docGeneration: 0,
       importAttempt: 0,
+      columnChangeAttempt: 0,
       historySerial: 0,
       activeTypingTx: null,
       future: [],
@@ -483,6 +484,7 @@ export class WorkbenchController {
     this.rt.docAbort?.abort();
     this.rt.docAbort = null;
     this.rt.docGeneration += 1;
+    this.rt.columnChangeAttempt += 1;
     this.abortRunInternal();
     this.rt.documentEpoch += 1;
     this.setState({
@@ -920,7 +922,7 @@ export class WorkbenchController {
   restoreDocumentCheckpoint(): boolean { return docRestoreDocumentCheckpoint(this.host); }
   replaceWithText(text: string, notice: NoticeState = 'importedSourceText'): void { docReplaceWithText(this.host, text, notice); }
   replaceWithStructured(pending: PendingStructuredImport): void { docReplaceWithStructured(this.host, pending); }
-  setStructuredCsvColumns(sourceColIndex: number, targetColIndex: number, options?: { force?: boolean }): StructuredColumnChangeOutcome {
+  setStructuredCsvColumns(sourceColIndex: number, targetColIndex: number, options?: { force?: boolean }): Promise<StructuredColumnChangeOutcome> {
     return docSetStructuredCsvColumns(this.host, sourceColIndex, targetColIndex, options);
   }
   replaceWithWorkfile(pending: PendingWorkfile): void { docReplaceWithWorkfile(this.host, pending); }
@@ -938,7 +940,7 @@ export class WorkbenchController {
   propagateConsistencyFix(
     request: ConsistencyPropagationRequest,
     options?: { officialTerms?: OfficialTermIndex | readonly KnownOfficialTerm[] | null },
-  ): ConsistencyPropagationResult {
+  ): Promise<ConsistencyPropagationResult> {
     return longPropagateConsistencyFix(this.host, request, options);
   }
   autoPropagateConfirmedSegment(input: {
@@ -970,7 +972,7 @@ export class WorkbenchController {
   resolveConflictingChoicesAndSave(): ExportArtifact | null { return ioResolveConflictsAndSave(this.host); }
   exportProseTxt(): ExportArtifact { return ioExportProseTxt(this.host); }
   exportTxt(): ExportArtifact { return ioExportTxt(this.host); }
-  exportStructured(options?: { bilingual?: boolean }): ExportArtifact | null { return ioExportStructured(this.host, options); }
+  exportStructured(options?: { bilingual?: boolean }): Promise<ExportArtifact | null> { return ioExportStructured(this.host, options); }
   exportResult(): ExportArtifact { return ioExportResult(this.host); }
   exportMarkdown(lang: UiLanguage = this.state.lang): ExportArtifact { return ioExportMarkdown(this.host, lang); }
 

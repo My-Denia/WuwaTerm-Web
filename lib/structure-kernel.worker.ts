@@ -1,24 +1,70 @@
-// Dedicated Web Worker for off-main-thread Layer 1 structure checks via the
-// shared Core Rust WASM text kernel (`structure-check-v1`).
+// Dedicated Web Worker for off-main-thread deterministic text operations via the
+// shared Core Rust WASM text kernel (`0.3.0`: `structure-check-v1`,
+// `structured-formats-v1`, `consistency-lqa-v1`, `document-anchor-extract-v1`).
 // Lazily loads, verifies, and caches a single WuwaTermTextKernel instance.
 // Zero React imports.
 import {
+  CONSISTENCY_LQA_VERSION,
+  DOCUMENT_ANCHOR_EXTRACT_VERSION,
   SEGMENT_LIMIT,
+  STRUCTURED_FORMATS_VERSION,
   STRUCTURE_CHECK_VERSION,
   loadKernel,
+  type AnchorHarvest,
+  type AnchorSegment,
+  type FormatsExportData,
+  type FormatsExportRequest,
+  type FormatsParseData,
+  type FormatsParseRequest,
+  type FormatsResult,
+  type FormatsValidateSlotsData,
+  type FormatsValidateSlotsRequest,
+  type LqaPlan,
+  type LqaPlanRequest,
+  type LqaReport,
+  type LqaSnapshot,
+  type ReviewResult,
+  type Rfc4180FormatRowsData,
+  type Rfc4180FormatRowsRequest,
+  type Rfc4180ParseRowsData,
+  type Rfc4180ParseRowsRequest,
   type StructureBatchResult,
   type StructureBatchSegmentInput,
   type WuwaTermTextKernel,
 } from './wasm/index.mjs';
 
-export type StructureKernelWorkerRequest = {
+export type TextKernelWorkerBaseRequest = {
   id: number;
   wasmUrl: string;
   expectedSha256: string;
   expectedKernelVersion: string;
+};
+
+export type StructureCheckWorkerRequest = TextKernelWorkerBaseRequest & {
+  op?: 'structure_check';
   segments: StructureBatchSegmentInput[];
   maxFindings: number;
 };
+
+export type TextKernelLqaScanResult = {
+  scan: ReviewResult<LqaReport>;
+  anchors: ReviewResult<AnchorHarvest[]> | null;
+};
+
+export type TextKernelWorkerRequest =
+  | StructureCheckWorkerRequest
+  | (TextKernelWorkerBaseRequest & { op: 'warmup' })
+  | (TextKernelWorkerBaseRequest & { op: 'formats_parse'; request: FormatsParseRequest })
+  | (TextKernelWorkerBaseRequest & { op: 'formats_export'; request: FormatsExportRequest })
+  | (TextKernelWorkerBaseRequest & { op: 'formats_validate_slots'; request: FormatsValidateSlotsRequest })
+  | (TextKernelWorkerBaseRequest & { op: 'rfc4180_parse_rows'; request: Rfc4180ParseRowsRequest })
+  | (TextKernelWorkerBaseRequest & { op: 'rfc4180_format_rows'; request: Rfc4180FormatRowsRequest })
+  | (TextKernelWorkerBaseRequest & { op: 'lqa_scan'; request: LqaSnapshot; includeAnchorsOnConflict?: boolean })
+  | (TextKernelWorkerBaseRequest & { op: 'lqa_plan'; request: LqaPlanRequest })
+  | (TextKernelWorkerBaseRequest & { op: 'anchor_extract'; request: { segments: AnchorSegment[] } });
+
+/** Legacy alias preserved for callers importing the structure-check request type. */
+export type StructureKernelWorkerRequest = StructureCheckWorkerRequest;
 
 export type StructureKernelWorkerFailureReason =
   | 'wasm_load_failed'
@@ -26,9 +72,31 @@ export type StructureKernelWorkerFailureReason =
   | 'version_mismatch'
   | 'execution_failed';
 
-export type StructureKernelWorkerResponse =
-  | { id: number; ok: true; result: StructureBatchResult }
+export type TextKernelWorkerResult =
+  | { version: string }
+  | StructureBatchResult
+  | FormatsResult<FormatsParseData>
+  | FormatsResult<FormatsExportData>
+  | FormatsResult<FormatsValidateSlotsData>
+  | FormatsResult<Rfc4180ParseRowsData>
+  | FormatsResult<Rfc4180FormatRowsData>
+  | TextKernelLqaScanResult
+  | ReviewResult<LqaPlan>
+  | ReviewResult<AnchorHarvest[]>;
+
+export type TextKernelWorkerResponse<T = TextKernelWorkerResult> =
+  | { id: number; ok: true; result: T }
   | { id: number; ok: false; reason: StructureKernelWorkerFailureReason; message: string };
+
+/** Legacy alias preserved for structure-check Worker callers. */
+export type StructureKernelWorkerResponse = TextKernelWorkerResponse<StructureBatchResult>;
+
+const REQUIRED_CAPABILITIES = [
+  STRUCTURE_CHECK_VERSION,
+  STRUCTURED_FORMATS_VERSION,
+  CONSISTENCY_LQA_VERSION,
+  DOCUMENT_ANCHOR_EXTRACT_VERSION,
+] as const;
 
 class KernelFailure extends Error {
   readonly reason: StructureKernelWorkerFailureReason;
@@ -51,6 +119,26 @@ async function sha256Hex(bytes: ArrayBuffer): Promise<string> {
   } catch (error) {
     throw new KernelFailure('integrity_mismatch', error instanceof Error ? error.message : 'WASM SHA-256 digest failed');
   }
+}
+
+function assertValidKernelVersion(kernel: WuwaTermTextKernel, expectedKernelVersion: string): string {
+  let info: ReturnType<WuwaTermTextKernel['version']> | null = null;
+  try {
+    info = kernel.version();
+  } catch (error) {
+    throw new KernelFailure('version_mismatch', error instanceof Error ? error.message : 'Kernel version probe failed');
+  }
+  const caps = Array.isArray(info?.capabilities) ? info.capabilities : [];
+  const hasAllCaps = REQUIRED_CAPABILITIES.every(cap => caps.includes(cap));
+  if (
+    !info
+    || info.version !== expectedKernelVersion
+    || info.segment_limit !== SEGMENT_LIMIT
+    || !hasAllCaps
+  ) {
+    throw new KernelFailure('version_mismatch', `Unexpected kernel version: ${JSON.stringify(info)}`);
+  }
+  return info.version;
 }
 
 async function ensureKernel(
@@ -89,19 +177,7 @@ async function ensureKernel(
     } catch (error) {
       throw new KernelFailure('wasm_load_failed', error instanceof Error ? error.message : 'WASM instantiation failed');
     }
-    let info: { version?: unknown; segment_limit?: unknown } | null = null;
-    try {
-      info = kernel.version();
-    } catch (error) {
-      throw new KernelFailure('version_mismatch', error instanceof Error ? error.message : 'Kernel version probe failed');
-    }
-    if (
-      !info
-      || info.version !== expectedKernelVersion
-      || info.segment_limit !== SEGMENT_LIMIT
-    ) {
-      throw new KernelFailure('version_mismatch', `Unexpected kernel version: ${JSON.stringify(info)}`);
-    }
+    assertValidKernelVersion(kernel, expectedKernelVersion);
     return kernel;
   })();
 
@@ -117,33 +193,81 @@ async function ensureKernel(
   }
 }
 
-self.addEventListener('message', (event: MessageEvent<StructureKernelWorkerRequest>) => {
-  void (async () => {
-    const { id, wasmUrl, expectedSha256, expectedKernelVersion, segments, maxFindings } = event.data;
-    try {
-      const kernel = await ensureKernel(wasmUrl, expectedSha256, expectedKernelVersion);
-      const result = kernel.checkStructureBatch(segments, {
-        maxFindings,
-        includeUtf16: false,
+function hasInconsistencyConflict(report: LqaReport): boolean {
+  for (const variantMap of Object.values(report.variants)) {
+    if (Object.keys(variantMap).length >= 2) return true;
+  }
+  return false;
+}
+
+function dispatchKernelRequest(kernel: WuwaTermTextKernel, req: TextKernelWorkerRequest): TextKernelWorkerResult {
+  const op = req.op ?? 'structure_check';
+  if (op === 'warmup') {
+    return { version: kernel.version().version };
+  }
+  if (op === 'structure_check') {
+    const checkReq = req as StructureCheckWorkerRequest;
+    const result = kernel.checkStructureBatch(checkReq.segments, {
+      maxFindings: checkReq.maxFindings,
+      includeUtf16: false,
+    });
+    if (!result || result.check_version !== STRUCTURE_CHECK_VERSION) {
+      throw new KernelFailure('version_mismatch', `Unexpected check_version: ${String(result?.check_version)}`);
+    }
+    return result;
+  }
+  if (op === 'formats_parse') {
+    return kernel.formatsParse((req as Extract<TextKernelWorkerRequest, { op: 'formats_parse' }>).request);
+  }
+  if (op === 'formats_export') {
+    return kernel.formatsExport((req as Extract<TextKernelWorkerRequest, { op: 'formats_export' }>).request);
+  }
+  if (op === 'formats_validate_slots') {
+    return kernel.formatsValidateSlots((req as Extract<TextKernelWorkerRequest, { op: 'formats_validate_slots' }>).request);
+  }
+  if (op === 'rfc4180_parse_rows') {
+    return kernel.rfc4180ParseRows((req as Extract<TextKernelWorkerRequest, { op: 'rfc4180_parse_rows' }>).request);
+  }
+  if (op === 'rfc4180_format_rows') {
+    return kernel.rfc4180FormatRows((req as Extract<TextKernelWorkerRequest, { op: 'rfc4180_format_rows' }>).request);
+  }
+  if (op === 'lqa_scan') {
+    const scanReq = req as Extract<TextKernelWorkerRequest, { op: 'lqa_scan' }>;
+    const scan = kernel.lqaScan(scanReq.request);
+    let anchors: ReviewResult<AnchorHarvest[]> | null = null;
+    if (scanReq.includeAnchorsOnConflict && scan.ok && hasInconsistencyConflict(scan.data)) {
+      anchors = kernel.anchorExtract({
+        segments: scanReq.request.segments.map(seg => ({
+          source_text: seg.source,
+          target_text: seg.target,
+        })),
       });
-      if (!result || result.check_version !== STRUCTURE_CHECK_VERSION) {
-        const reply: StructureKernelWorkerResponse = {
-          id,
-          ok: false,
-          reason: 'version_mismatch',
-          message: `Unexpected check_version: ${String(result?.check_version)}`,
-        };
-        self.postMessage(reply);
-        return;
-      }
-      const reply: StructureKernelWorkerResponse = { id, ok: true, result };
+    }
+    return { scan, anchors };
+  }
+  if (op === 'lqa_plan') {
+    return kernel.lqaPlan((req as Extract<TextKernelWorkerRequest, { op: 'lqa_plan' }>).request);
+  }
+  if (op === 'anchor_extract') {
+    return kernel.anchorExtract((req as Extract<TextKernelWorkerRequest, { op: 'anchor_extract' }>).request);
+  }
+  throw new KernelFailure('execution_failed', `Unknown kernel operation: ${String(op)}`);
+}
+
+self.addEventListener('message', (event: MessageEvent<TextKernelWorkerRequest>) => {
+  void (async () => {
+    const req = event.data;
+    try {
+      const kernel = await ensureKernel(req.wasmUrl, req.expectedSha256, req.expectedKernelVersion);
+      const result = dispatchKernelRequest(kernel, req);
+      const reply: TextKernelWorkerResponse = { id: req.id, ok: true, result };
       self.postMessage(reply);
     } catch (error) {
       const reason: StructureKernelWorkerFailureReason = error instanceof KernelFailure
         ? error.reason
         : 'execution_failed';
-      const message = error instanceof Error ? error.message : 'WASM structure check failed';
-      const reply: StructureKernelWorkerResponse = { id, ok: false, reason, message };
+      const message = error instanceof Error ? error.message : 'WASM kernel operation failed';
+      const reply: TextKernelWorkerResponse = { id: req.id, ok: false, reason, message };
       self.postMessage(reply);
     }
   })();

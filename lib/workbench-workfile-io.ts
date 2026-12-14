@@ -26,6 +26,7 @@ import {
   parseStructuredJson,
   type StructuredFormatKind,
 } from './structured-formats.ts';
+import { warmupTextKernel } from './structure-worker-client.ts';
 import type { UiLanguage } from './ui-language.ts';
 import { replaceWithStructured, replaceWithText, replaceWithWorkfile } from './workbench-document-ops.ts';
 import { formatEnvelopeOf, restoreFormatEnvelope, restoreParagraphProtection } from './workbench-protection.ts';
@@ -74,6 +75,7 @@ function structuredImportNotice(kind: StructuredFormatKind): string {
 export async function importFile(host: WorkbenchHost, file?: ImportFileLike): Promise<ImportOutcome> {
   if (!file) return { status: 'ignored' };
   const attempt = ++host.rt.importAttempt;
+  host.rt.columnChangeAttempt += 1;
   const curr = host.getState().error;
   if (
     curr
@@ -119,7 +121,13 @@ export async function importFile(host: WorkbenchHost, file?: ImportFileLike): Pr
       return { status: 'imported' };
     }
     if (isStructuredText) {
-      const parsed = parseStructuredFile(file.name, rawTextWithBom);
+      const parsed = await parseStructuredFile(file.name, rawTextWithBom);
+      if (host.rt.disposed || host.rt.importAttempt !== attempt) return { status: 'ignored' };
+      if (host.rt.docGeneration !== mine) {
+        host.setState({ notice: 'importChangedDuringRead' });
+        return { status: 'ignored' };
+      }
+      warmupTextKernel();
       const pendingStructured: PendingStructuredImport = {
         envelope: parsed.envelope,
         formatEnvelope: formatEnvelopeOf(parsed.envelope, rawTextWithBom),
@@ -156,7 +164,13 @@ export async function importFile(host: WorkbenchHost, file?: ImportFileLike): Pr
           return { status: 'error' };
         }
       } else {
-        const parsed = parseStructuredJson(rawTextWithBom, file.name);
+        const parsed = await parseStructuredJson(rawTextWithBom, file.name);
+        if (host.rt.disposed || host.rt.importAttempt !== attempt) return { status: 'ignored' };
+        if (host.rt.docGeneration !== mine) {
+          host.setState({ notice: 'importChangedDuringRead' });
+          return { status: 'ignored' };
+        }
+        warmupTextKernel();
         const pendingStructured: PendingStructuredImport = {
           envelope: parsed.envelope,
           formatEnvelope: formatEnvelopeOf(parsed.envelope, rawTextWithBom),
@@ -204,10 +218,21 @@ export async function importFile(host: WorkbenchHost, file?: ImportFileLike): Pr
     let formatEnvelope: import('./workbench-model.ts').FormatEnvelopeV6 | null = null;
     let v6Notice: string | null = null;
     if (value.format === WORKFILE_FORMAT_V6) {
-      const restored = restoreFormatEnvelope(value.format_envelope ?? null);
+      const restored = await restoreFormatEnvelope(value.format_envelope ?? null);
+      if (host.rt.disposed || host.rt.importAttempt !== attempt) return { status: 'ignored' };
+      if (host.rt.docGeneration !== mine) {
+        host.setState({ notice: 'importChangedDuringRead' });
+        return { status: 'ignored' };
+      }
       if (restored.status === 'restored') {
         structuredFormat = restored.structured;
         formatEnvelope = restored.envelope;
+        warmupTextKernel();
+      } else if (restored.status === 'kernel_unavailable') {
+        // Keep the verified v6 envelope intact so saving never destroys it while the local kernel is unavailable.
+        structuredFormat = null;
+        formatEnvelope = restored.envelope;
+        v6Notice = 'manuscriptSkeletonKernelUnavailable';
       } else if (restored.status === 'rejected') {
         v6Notice = 'manuscriptSkeletonRejected';
       }
@@ -342,18 +367,30 @@ export function exportTxt(host: WorkbenchHost): ExportArtifact {
   return { filename: 'wuwaterm-translation.txt', content: host.getState().draft.target, mimeType: 'text/plain;charset=utf-8' };
 }
 
-export function exportStructured(
+export async function exportStructured(
   host: WorkbenchHost,
   options: { bilingual?: boolean } = {},
-): ExportArtifact | null {
+): Promise<ExportArtifact | null> {
   const { structuredFormat, draft } = host.getState();
   if (!structuredFormat) return null;
+  const mineGen = host.rt.docGeneration;
+  const mineEpoch = host.rt.documentEpoch;
   try {
-    const result = exportStructuredDocument(structuredFormat, draft.target, {
+    const result = await exportStructuredDocument(structuredFormat, draft.target, {
       sourceText: draft.source,
       alignments: draft.alignments,
       bilingual: options.bilingual === true,
     });
+    const live = host.getState();
+    if (
+      host.rt.disposed
+      || host.rt.docGeneration !== mineGen
+      || host.rt.documentEpoch !== mineEpoch
+      || live.draft !== draft
+      || live.structuredFormat !== structuredFormat
+    ) {
+      return null;
+    }
     host.setState({
       error: null,
       notice: options.bilingual === true ? 'exportStructuredBilingual' : 'exportStructured',
@@ -364,10 +401,18 @@ export function exportStructured(
       mimeType: result.mimeType,
     };
   } catch (cause) {
-    host.setState({
-      error: errorFrom(cause, 'structured_export_alignment_mismatch'),
-      notice: null,
-    });
+    const live = host.getState();
+    if (
+      !host.rt.disposed
+      && host.rt.docGeneration === mineGen
+      && host.rt.documentEpoch === mineEpoch
+      && live.structuredFormat === structuredFormat
+    ) {
+      host.setState({
+        error: errorFrom(cause, 'structured_export_alignment_mismatch'),
+        notice: null,
+      });
+    }
     return null;
   }
 }

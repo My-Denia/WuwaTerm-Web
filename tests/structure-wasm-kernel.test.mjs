@@ -17,11 +17,17 @@ import {
   STRUCTURE_KERNEL_VERSION,
   STRUCTURE_KERNEL_WASM_PATH,
   STRUCTURE_KERNEL_WASM_SHA256,
+  TEXT_KERNEL_REQUIRED_CAPABILITIES,
   createStructureKernelClient,
   resolveStructureKernelWasmUrl,
 } from '../lib/structure-worker-client.ts';
 import { confirmTranslationMemoryEntry } from '../lib/translation-memory.ts';
-import { loadKernel } from '../lib/wasm/index.mjs';
+import {
+  CONSISTENCY_LQA_VERSION,
+  DOCUMENT_ANCHOR_EXTRACT_VERSION,
+  STRUCTURED_FORMATS_VERSION,
+  loadKernel,
+} from '../lib/wasm/index.mjs';
 import { createWorkbenchController } from '../lib/workbench-controller.ts';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -86,9 +92,81 @@ test('WASM manifest, committed binary, wrapper files, and pinned client metadata
   assert.equal(byName.get('wuwaterm_text_kernel_wasm.wasm').sha256, STRUCTURE_KERNEL_WASM_SHA256);
 });
 
-test('real WASM kernel checkStructureBatch matches structure-check-v1 across rules, surrogate pairs, and maxFindings cap', async () => {
+test('real WASM kernel 0.3.0 advertises all capabilities and runs structure-check, structured-formats, rfc4180, consistency-lqa, and anchor-extract', async () => {
   const kernel = await loadLocalTestKernel();
-  assert.deepEqual(kernel.version(), { version: STRUCTURE_KERNEL_VERSION, segment_limit: 1800 });
+  const ver = kernel.version();
+  assert.equal(ver.version, STRUCTURE_KERNEL_VERSION);
+  assert.equal(ver.segment_limit, 1800);
+  assert.equal(ver.structured_formats_version, STRUCTURED_FORMATS_VERSION);
+  assert.equal(ver.consistency_lqa_version, CONSISTENCY_LQA_VERSION);
+  assert.equal(ver.document_anchor_extract_version, DOCUMENT_ANCHOR_EXTRACT_VERSION);
+  for (const cap of TEXT_KERNEL_REQUIRED_CAPABILITIES) {
+    assert.ok(ver.capabilities.includes(cap), `missing capability ${cap}`);
+  }
+
+  // structured-formats-v1 & RFC 4180
+  const srtRaw = '\uFEFF1\r\n00:00:01,000 --> 00:00:03,500\r\n今汐\r\n';
+  const parsedSrt = kernel.formatsParse({ raw: srtRaw, kind: 'srt', filename: 'ep01.srt', include_srt_metrics: true });
+  assert.equal(parsedSrt.ok, true);
+  assert.equal(parsedSrt.data.source, '今汐');
+  assert.equal(parsedSrt.data.srt_metrics?.[0]?.duration_ms, 2500);
+  const exportedSrt = kernel.formatsExport({ raw: srtRaw, kind: 'srt', filename: 'ep01.srt', target: 'Jinhsi' });
+  assert.equal(exportedSrt.ok, true);
+  assert.equal(exportedSrt.data.content, '\uFEFF1\r\n00:00:01,000 --> 00:00:03,500\r\nJinhsi\r\n');
+  const validated = kernel.formatsValidateSlots({
+    raw: srtRaw,
+    kind: 'srt',
+    target: 'Jinhsi',
+    expected_raw_sha256: parsedSrt.data.raw_sha256,
+    expected_source_slots_sha256: parsedSrt.data.source_slots_sha256,
+  });
+  assert.equal(validated.ok, true);
+  assert.equal(validated.data.valid, true);
+
+  const formattedCsv = kernel.rfc4180FormatRows({
+    rows: [['source', 'target'], ['主C', 'Main DPS, "Carry"']],
+    delimiter: ',',
+    eol: '\r\n',
+    include_bom: true,
+    trailing_newline: true,
+  });
+  assert.equal(formattedCsv.ok, true);
+  const parsedRows = kernel.rfc4180ParseRows({ raw: formattedCsv.data.content, delimiter: ',', strip_bom: true });
+  assert.equal(parsedRows.ok, true);
+  assert.equal(parsedRows.data.has_bom, true);
+  assert.deepEqual(parsedRows.data.rows[1].values, ['主C', 'Main DPS, "Carry"']);
+
+  // consistency-lqa-v1 & document-anchor-extract-v1
+  const lqa = kernel.lqaScan({
+    direction: 'zh',
+    terms: [{ direction: 'zh', source: 'Rose', target: '玫瑰', kind: 'do_not_translate' }],
+    segments: [
+      { source: 'Rose: Hi.', target: '玫瑰：你好。' },
+      { source: 'Rose: Bye.', target: 'Rose：再见。' },
+    ],
+  });
+  assert.equal(lqa.ok, true);
+  assert.deepEqual(lqa.data.drifts['0'], [0]);
+  const plan = kernel.lqaPlan({
+    snapshot: {
+      direction: 'zh',
+      terms: [{ direction: 'zh', source: 'Rose', target: '玫瑰', kind: 'do_not_translate' }],
+      segments: [{ source: 'Rose: Hi.', target: '玫瑰：你好。' }],
+    },
+    source: 'Rose',
+    replacement: 'Rose',
+    segment_indices: [0],
+  });
+  assert.equal(plan.ok, true);
+  assert.equal(plan.data.patches.length, 1);
+  assert.equal(plan.data.patches[0].expected_slice, '玫瑰');
+
+  const anchors = kernel.anchorExtract({
+    segments: [{ source_text: '## 乘霄山\n今汐：出发。', target_text: '## Mt. Firmament\nJinhsi: Move out.' }],
+  });
+  assert.equal(anchors.ok, true);
+  assert.deepEqual(anchors.data[0].headings, [[2, '乘霄山']]);
+  assert.deepEqual(anchors.data[0].renderings, [['今汐', 'Jinhsi'], ['乘霄山', 'Mt. Firmament']]);
 
   const segments = [
     {

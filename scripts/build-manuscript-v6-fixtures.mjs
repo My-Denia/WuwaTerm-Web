@@ -5,7 +5,6 @@ import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WORKFILE_FORMAT_V5, WORKFILE_FORMAT_V6 } from '../lib/manuscript.js';
-import { sourceSlotsSha256 } from '../lib/workbench-protection.ts';
 import { sha256Hex } from '../lib/sha256.js';
 import { parseCsv, parseSrt, parseStructuredJson, parseTsv } from '../lib/structured-formats.ts';
 import { segmentParagraphs } from '../lib/tm-segment.ts';
@@ -28,25 +27,25 @@ const JSON_RAW = '{"count":9007199254740993,"name":"今汐"}';
  * @param {string} raw
  * @param {{ source: number, target: number | null } | null} columns
  */
-function envelopeOf(kind, raw, columns) {
-  const parsed = kind === 'srt' ? parseSrt(raw)
-    : kind === 'csv' ? parseCsv(raw, 'table.csv', { sourceColIndex: columns.source, targetColIndex: columns.target ?? -1 })
-      : kind === 'tsv' ? parseTsv(raw, 'table.tsv', { sourceColIndex: columns.source, targetColIndex: columns.target ?? -1 })
-        : parseStructuredJson(raw);
+async function envelopeOf(kind, raw, columns) {
+  const parsed = kind === 'srt' ? await parseSrt(raw)
+    : kind === 'csv' ? await parseCsv(raw, 'table.csv', { sourceColIndex: columns.source, targetColIndex: columns.target ?? -1 })
+      : kind === 'tsv' ? await parseTsv(raw, 'table.tsv', { sourceColIndex: columns.source, targetColIndex: columns.target ?? -1 })
+        : await parseStructuredJson(raw);
   return {
     kind,
     raw,
     columns,
-    raw_sha256: sha256Hex(raw),
+    raw_sha256: parsed.envelope.rawSha256,
     slot_count: parsed.envelope.slotCount,
-    source_slots_sha256: sourceSlotsSha256(parsed.envelope.sourceSlots),
+    source_slots_sha256: parsed.envelope.sourceSlotsSha256,
   };
 }
 
 /** The language-pair string of a manuscript Direction (the app's direction is the target language). */
 const pairOf = direction => (direction === 'en' ? 'zh-en' : 'en-zh');
 
-export function buildFixtures() {
+export async function buildFixtures() {
   /** @type {Map<string, string>} */
   const files = new Map();
   const base = JSON.parse(readFileSync(BASE_FILE, 'utf8'));
@@ -70,9 +69,9 @@ export function buildFixtures() {
     direction: origin === 'confirmed' ? direction : null,
   });
 
-  const srtEnvelope = envelopeOf('srt', SRT_RAW, null);
-  const csvEnvelope = envelopeOf('csv', CSV_RAW, { source: 1, target: 2 });
-  const jsonEnvelope = envelopeOf('json', JSON_RAW, null);
+  const srtEnvelope = await envelopeOf('srt', SRT_RAW, null);
+  const csvEnvelope = await envelopeOf('csv', CSV_RAW, { source: 1, target: 2 });
+  const jsonEnvelope = await envelopeOf('json', JSON_RAW, null);
 
   files.set('valid-v6-srt-bom-crlf.json', v6File({ format_envelope: srtEnvelope }));
   files.set('valid-v6-csv-columns.json', v6File({ format_envelope: csvEnvelope }));
@@ -164,7 +163,7 @@ export function buildFixtures() {
 
 const invokedDirectly = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 if (invokedDirectly) {
-  const files = buildFixtures();
+  const files = await buildFixtures();
   const write = process.argv.includes('--write');
   let drift = 0;
   mkdirSync(OUT_DIR, { recursive: true });

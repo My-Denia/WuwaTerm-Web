@@ -635,37 +635,52 @@ export function replaceWithStructured(host: WorkbenchHost, pending: PendingStruc
   }, freshSemantic(nextDraft) as SemanticState);
 }
 
-export function setStructuredCsvColumns(
+export async function setStructuredCsvColumns(
   host: WorkbenchHost,
   sourceColIndex: number,
   targetColIndex: number,
   options: { force?: boolean } = {},
-): StructuredColumnChangeOutcome {
+): Promise<StructuredColumnChangeOutcome> {
+  const attempt = ++host.rt.columnChangeAttempt;
   const state = host.getState();
   const current = state.structuredFormat;
   if (!current || (current.kind !== 'csv' && current.kind !== 'tsv')) return { status: 'error' };
   if (current.sourceColIndex === sourceColIndex && current.targetColIndex === targetColIndex) {
     return { status: 'unchanged' };
   }
+  const mineGen = host.rt.docGeneration;
+  const mineEpoch = host.rt.documentEpoch;
+  const mineImport = host.rt.importAttempt;
   try {
-    const next = reconfigureCsvColumns(current, sourceColIndex, targetColIndex);
+    const next = await reconfigureCsvColumns(current, sourceColIndex, targetColIndex);
+    const live = host.getState();
+    if (
+      host.rt.disposed
+      || host.rt.columnChangeAttempt !== attempt
+      || host.rt.importAttempt !== mineImport
+      || host.rt.docGeneration !== mineGen
+      || host.rt.documentEpoch !== mineEpoch
+      || live.structuredFormat !== current
+    ) {
+      return { status: 'unchanged' };
+    }
     const pendingStructured: PendingStructuredImport = {
       envelope: next.envelope,
-      formatEnvelope: state.formatEnvelope ? formatEnvelopeOf(next.envelope, state.formatEnvelope.raw) : null,
+      formatEnvelope: live.formatEnvelope ? formatEnvelopeOf(next.envelope, live.formatEnvelope.raw) : null,
       source: next.source,
       target: next.target,
       alignments: next.alignments,
       notice: 'structuredColumnsUpdated',
     };
     const hasUnsavedColumnEdits = !options.force && (
-      state.draft.source !== current.initialSource
-      || state.draft.target !== current.initialTarget
-      || state.paragraphProtection.length > 0
-      || state.choices.length > 0
-      || state.reports.length > 0
-      || state.semantic.decisions.length > 0
-      || state.semantic.results.length > 0
-      || longHoldsWork(state.semantic.long)
+      live.draft.source !== current.initialSource
+      || live.draft.target !== current.initialTarget
+      || live.paragraphProtection.length > 0
+      || live.choices.length > 0
+      || live.reports.length > 0
+      || live.semantic.decisions.length > 0
+      || live.semantic.results.length > 0
+      || longHoldsWork(live.semantic.long)
     );
     if (hasUnsavedColumnEdits) {
       return { status: 'needs_confirm', pendingStructured };
@@ -674,7 +689,7 @@ export function setStructuredCsvColumns(
     const nextDraft: Draft = {
       source: pendingStructured.source,
       target: pendingStructured.target,
-      direction: state.draft.direction,
+      direction: live.draft.direction,
       alignments: pendingStructured.alignments,
     };
     host.replaceDocumentState({
@@ -694,7 +709,17 @@ export function setStructuredCsvColumns(
     }, freshSemantic(nextDraft) as SemanticState);
     return { status: 'updated' };
   } catch (cause) {
-    host.setState({ error: errorFrom(cause, 'structured_invalid_csv') });
+    const live = host.getState();
+    if (
+      !host.rt.disposed
+      && host.rt.columnChangeAttempt === attempt
+      && host.rt.importAttempt === mineImport
+      && host.rt.docGeneration === mineGen
+      && host.rt.documentEpoch === mineEpoch
+      && live.structuredFormat === current
+    ) {
+      host.setState({ error: errorFrom(cause, 'structured_invalid_csv') });
+    }
     return { status: 'error' };
   }
 }
