@@ -60,9 +60,10 @@ const EMPTY_OFFICIAL_INDEX: OfficialTermIndex = {
   terms: [],
 };
 
-// ES2017-safe punctuation/symbol ranges (ASCII, Latin-1 punct/symbols, General Punctuation,
-// Currency/Math/Misc Symbols, CJK punctuation excluding iteration marks, Compatibility/Small Forms, Fullwidth punct).
-const PUNCT_OR_SYMBOL_RUN_RE = /[\u0021-\u002F\u003A-\u0040\u005B-\u0060\u007B-\u007E\u00A1-\u00BF\u00D7\u00F7\u2000-\u206F\u20A0-\u27BF\u3000-\u3004\u3008-\u303F\uFE10-\uFE1F\uFE30-\uFE6F\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65\uFFE0-\uFFEE]+/gu;
+// ES2017-safe punctuation/symbol ranges: strictly excludes letters, digits, superscripts/subscripts,
+// Roman numerals/fractions (U+2150–U+218F), enclosed alphanumerics (U+2460–U+24FF), Dingbat circled
+// digits (U+2776–U+2793), and CJK numerals/iteration marks.
+const PUNCT_OR_SYMBOL_RUN_RE = /[\u0021-\u002F\u003A-\u0040\u005B-\u0060\u007B-\u007E\u00A1-\u00A9\u00AB-\u00B1\u00B4\u00B6-\u00B8\u00BB\u00BF\u00D7\u00F7\u2000-\u206F\u20A0-\u20CF\u2190-\u21FF\u2500-\u26FF\u2700-\u2775\u2794-\u27BF\u3000-\u3004\u3008-\u3020\u3030\u303D-\u303F\uFE10-\uFE19\uFE30-\uFE6B\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65\uFFE0-\uFFEE]+/gu;
 const WHITESPACE_RUN_RE = /\s+/gu;
 
 function collisionKey(surface: string): string {
@@ -306,6 +307,7 @@ export type TermbaseDriftIssue = {
   id: string;
   entryId: string;
   source: string;
+  rawTarget: string;
   expectedTarget: string;
   entryKind: TermbaseEntry['kind'];
   segmentIndices: number[];
@@ -338,6 +340,7 @@ export type ConsistencyPropagationRequest =
       kind: 'termbase_drift';
       entryId: string;
       source: string;
+      rawTarget: string;
       expectedTarget: string;
       entryKind: TermbaseEntry['kind'];
       segmentIndices?: readonly number[];
@@ -774,6 +777,7 @@ export function scanConsistencySegments(
         id: `termbase:${rule.entryId}`,
         entryId: rule.entryId,
         source: rule.source,
+        rawTarget: rule.rawTarget,
         expectedTarget: rule.expectedTarget,
         entryKind: rule.entryKind,
         segmentIndices,
@@ -1065,9 +1069,11 @@ export function planConsistencyPropagation(
   }
 
   const requestedSource = cleanControlText(request.source).trim();
+  const requestedRawTarget = cleanControlText(request.rawTarget).trim();
   const requestedExpected = cleanControlText(request.expectedTarget).trim();
   if (
     liveRule.source !== requestedSource
+    || liveRule.rawTarget !== requestedRawTarget
     || liveRule.expectedTarget !== requestedExpected
     || liveRule.entryKind !== request.entryKind
   ) {

@@ -571,6 +571,7 @@ export function ConsistencyLqaLayer({
                 kind: 'termbase_drift',
                 entryId: issue.entryId,
                 source: issue.source,
+                rawTarget: issue.rawTarget,
                 expectedTarget: issue.expectedTarget,
                 entryKind: issue.entryKind,
               },

@@ -8,6 +8,7 @@ import {
   collectSessionOfficialTerms,
   extractConsistencySegments,
   findOfficialTermCollision,
+  normalizeTargetKey,
   officialTargetForDirection,
   planConsistencyPropagation,
   scanConsistencyLqa,
@@ -289,6 +290,7 @@ test('termbase drift propagation replaces uniquely locatable segments, skips unl
     kind: 'termbase_drift',
     entryId: 'tb-pity',
     source: '大保底',
+    rawTarget: 'Hard Pity',
     expectedTarget: 'Hard Pity',
     entryKind: 'community_term',
   });
@@ -315,6 +317,7 @@ test('termbase drift propagation replaces uniquely locatable segments, skips unl
     kind: 'termbase_drift',
     entryId: 'tb-pity',
     source: '大保底',
+    rawTarget: 'Hard Pity',
     expectedTarget: 'Hard Pity',
     entryKind: 'community_term',
   });
@@ -461,6 +464,7 @@ test('DNT propagation matches scan eligibility strictly and refuses deleted or m
   // Scan skips segment 0 (matches rawTarget `保留不译`) and flags ONLY segment 1 with expectedTarget `WuWa`.
   const scan = scanConsistencyLqa(makeDraft(source, target, 'zh'), { termbaseEntries: liveEntries });
   assert.equal(scan.termbaseDrifts.length, 1);
+  assert.equal(scan.termbaseDrifts[0].rawTarget, '保留不译');
   assert.equal(scan.termbaseDrifts[0].expectedTarget, 'WuWa');
   assert.deepEqual(scan.termbaseDrifts[0].segmentIndices, [1]);
 
@@ -475,6 +479,7 @@ test('DNT propagation matches scan eligibility strictly and refuses deleted or m
     kind: 'termbase_drift',
     entryId: 'tb-dnt',
     source: 'WuWa',
+    rawTarget: '保留不译',
     expectedTarget: 'WuWa',
     entryKind: 'do_not_translate',
   });
@@ -494,6 +499,24 @@ test('DNT propagation matches scan eligibility strictly and refuses deleted or m
   assert.equal(doc.getSnapshot().draft.target, target);
   const historyBeforeStale = doc.getSnapshot().history.length;
 
+  // Modified DNT rawTarget (`保留不译` -> `照抄` while keeping `expectedTarget: 'WuWa'`):
+  // stale request carrying old rawTarget must be refused without mutating [0, 1] or pushing undo.
+  liveEntries = [
+    makeTermbaseEntry({ id: 'tb-dnt', source: 'WuWa', target: '照抄', direction: 'zh', kind: 'do_not_translate' }),
+  ];
+  const afterModifyDntRawTarget = doc.propagateConsistencyFix({
+    kind: 'termbase_drift',
+    entryId: 'tb-dnt',
+    source: 'WuWa',
+    rawTarget: '保留不译',
+    expectedTarget: 'WuWa',
+    entryKind: 'do_not_translate',
+  });
+  assert.equal(afterModifyDntRawTarget.applied, 0);
+  assert.equal(afterModifyDntRawTarget.skipped, 0);
+  assert.equal(doc.getSnapshot().draft.target, target);
+  assert.equal(doc.getSnapshot().history.length, historyBeforeStale);
+
   // Modified entry (target/kind changed): stale request must be refused without mutating draft or pushing undo.
   liveEntries = [
     makeTermbaseEntry({ id: 'tb-dnt', source: 'WuWa', target: '鸣潮', direction: 'zh', kind: 'preferred_term' }),
@@ -502,6 +525,7 @@ test('DNT propagation matches scan eligibility strictly and refuses deleted or m
     kind: 'termbase_drift',
     entryId: 'tb-dnt',
     source: 'WuWa',
+    rawTarget: '保留不译',
     expectedTarget: 'WuWa',
     entryKind: 'do_not_translate',
   });
@@ -516,6 +540,7 @@ test('DNT propagation matches scan eligibility strictly and refuses deleted or m
     kind: 'termbase_drift',
     entryId: 'tb-dnt',
     source: 'WuWa',
+    rawTarget: '保留不译',
     expectedTarget: 'WuWa',
     entryKind: 'do_not_translate',
   });
@@ -524,6 +549,43 @@ test('DNT propagation matches scan eligibility strictly and refuses deleted or m
   assert.equal(doc.getSnapshot().draft.target, target);
   assert.equal(doc.getSnapshot().history.length, historyBeforeStale);
   doc.dispose();
+});
+
+test('normalizeTargetKey preserves Roman numerals and enclosed alphanumerics so Guard Ⅰ/Ⅱ/Ⅲ never fold together', () => {
+  const k1 = normalizeTargetKey('Guard Ⅰ');
+  const k2 = normalizeTargetKey('Guard Ⅱ');
+  const k3 = normalizeTargetKey('Guard Ⅲ');
+  assert.notEqual(k1, k2);
+  assert.notEqual(k2, k3);
+  assert.notEqual(k1, k3);
+  assert.notEqual(normalizeTargetKey('Stage ①'), normalizeTargetKey('Stage ②'));
+  assert.notEqual(normalizeTargetKey('Stage ❶'), normalizeTargetKey('Stage ❷'));
+
+  const draft = makeDraft(
+    [
+      '《守卫》已就位。',
+      '《守卫》开始巡逻。',
+    ].join('\n\n'),
+    [
+      '"Guard Ⅰ" is in position.',
+      '"Guard Ⅱ" begins patrolling.',
+    ].join('\n\n'),
+    'en',
+  );
+
+  // Guard Ⅰ and Guard Ⅱ are detected as 2 distinct variants (not collapsed into one).
+  const scan = scanConsistencyLqa(draft);
+  assert.equal(scan.inconsistencies.length, 1);
+  assert.deepEqual(scan.inconsistencies[0].variants.map(v => v.display).sort(), ['Guard Ⅰ', 'Guard Ⅱ']);
+
+  // Absent Guard Ⅲ must NOT match Guard Ⅰ/Ⅱ's variant key and must be refused by propagation.
+  const stalePlan = planConsistencyPropagation(draft, {
+    kind: 'source_rendering_inconsistency',
+    source: '守卫',
+    chosenTarget: 'Guard Ⅲ',
+  });
+  assert.deepEqual(stalePlan.patches, []);
+  assert.deepEqual(stalePlan.appliedSegments, []);
 });
 
 test('overlapping occurrences like 秧秧 in 秧秧秧来了。 are treated as ambiguous and safely skipped', () => {
@@ -540,7 +602,7 @@ test('overlapping occurrences like 秧秧 in 秧秧秧来了。 are treated as a
 
   const tbPlan = planConsistencyPropagation(
     makeDraft(tbSource, tbTarget, 'zh'),
-    { kind: 'termbase_drift', entryId: 'tb-yy', source: 'Yangyang', expectedTarget: '杨杨', entryKind: 'preferred_term' },
+    { kind: 'termbase_drift', entryId: 'tb-yy', source: 'Yangyang', rawTarget: '杨杨', expectedTarget: '杨杨', entryKind: 'preferred_term' },
     { termbaseEntries: tb },
   );
   assert.deepEqual(tbPlan.appliedSegments, [0]);
@@ -555,6 +617,7 @@ test('overlapping occurrences like 秧秧 in 秧秧秧来了。 are treated as a
     kind: 'termbase_drift',
     entryId: 'tb-yy',
     source: 'Yangyang',
+    rawTarget: '杨杨',
     expectedTarget: '杨杨',
     entryKind: 'preferred_term',
   });
