@@ -101,8 +101,10 @@ test('f. the v1-v7 and standalone v7 schemas accept every valid case; the v6 sch
   }
   for (const c of cases.invalid.filter(small)) {
     const x = JSON.parse(contentOf(c));
-    const schemaAccepts = (c.schema ?? 'invalid') !== 'invalid';
-    assert.equal(validateJsonSchema(fullSchema, x).valid, schemaAccepts, `${c.file}: full schema (reader-only checks are not expressible)`);
+    // `full-only`: the content is valid in a lower format (the escaped-label duplicate is a v5 file), never as v7.
+    const schemaAccepts = c.schema !== 'full-only' && (c.schema ?? 'invalid') !== 'invalid';
+    const fullAccepts = schemaAccepts || c.schema === 'full-only';
+    assert.equal(validateJsonSchema(fullSchema, x).valid, fullAccepts, `${c.file}: full schema (reader-only checks are not expressible)`);
     assert.equal(validateJsonSchema(v7Schema, x).valid, schemaAccepts, `${c.file}: v7 schema`);
   }
   for (const [key, value] of Object.entries(v7Schema.$defs)) assert.deepEqual(value, fullSchema.$defs[key], key);
@@ -162,6 +164,16 @@ test('i. duplicate keys in a v7 text are rejected before JSON.parse can hide one
   assert.equal({}.polluted, undefined);
   assert.throws(() => parseWorkfile(content.replace('{"format"', '{"__proto__":{},"__proto__":{},"format"')),
     { code: 'workfile_forbidden_field' });
+  // A duplicate ordinary key before a dangerous one: the dangerous key wins whatever the order.
+  assert.throws(() => parseWorkfile(content.replace('{"format"', '{"x":1,"x":2,"__proto__":{},"format"')),
+    { code: 'workfile_forbidden_field' });
+  assert.throws(() => parseWorkfile(content.replace('{"format"', '{"x":1,"x":2,"format"')),
+    { code: 'workfile_invalid_content' });
+  // An escaped label is not a literal match, but the text scan still sees the duplicate format key: the last label would win.
+  const v5 = readFileSync(new URL('contracts/manuscript-v5/valid-v5-segments-ambiguous.json', root), 'utf8');
+  for (const label of ['wuwaterm-manuscript-v\\u0036', 'wuwaterm-manuscript-v\\u0037']) {
+    assert.throws(() => parseWorkfile(`{"format":"${label}",${v5.slice(1)}`), { code: 'workfile_invalid_content' }, label);
+  }
 });
 
 test('j. a v7 payload over 44 MiB fails closed: the writer drops no profile, the envelope or the protection to fit', () => {
@@ -169,4 +181,9 @@ test('j. a v7 payload over 44 MiB fails closed: the writer drops no profile, the
   const oversized = { ...parsed, source: 'a'.repeat(MAX_V7_WORKFILE_BYTES) };
   assert.throws(() => serializeWorkfile(oversized), { code: 'workfile_too_large' });
   assert.equal(canonicalManuscript(oversized), null);
+  // Only `undefined` or `[]` may degrade to a lower format; any other value is rejected instead of dropped.
+  for (const bad of [null, { name: 'A' }, 'Alice', 1, true]) {
+    assert.throws(() => serializeWorkfile({ ...parsed, entity_profiles: bad }), { code: 'workfile_invalid_content' }, JSON.stringify(bad));
+  }
+  assert.equal(JSON.parse(serializeWorkfile({ ...parsed, entity_profiles: [] })).format, 'wuwaterm-manuscript-v5');
 });

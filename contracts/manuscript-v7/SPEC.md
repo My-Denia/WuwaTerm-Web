@@ -104,7 +104,7 @@ The key never has a leading or trailing blank. Test vectors:
 | `ALICE　SMITH` (U+3000 between the words) | `alice smith` |
 | `Straße` | `straße` |
 | `STRASSE` | `strasse` |
-| `Ａlice` (fullwidth A) | `ａlice` |
+| `Ａlice` (fullwidth A) | `Ａlice` |
 | `Σ` (Greek capital sigma) | `Σ` |
 | `声骸` | `声骸` |
 
@@ -125,8 +125,25 @@ pairs are deliberately distinct names (`Straße` and `STRASSE` are two entries);
 ends agree on that, which is what makes a file's verdict portable.
 
 A file with two profiles of the same key is rejected (see Error codes). A producer
-deduplicates before writing; the anchor runtime keeps the first entry of a key and
-drops later ones.
+deduplicates before writing.
+
+### The file key and the anchor projection key
+
+The key above is the **file identity key**. It decides whether a saved file is valid and
+whether two saved cards are the same name. The translation anchor
+(`document_anchor.entity_profiles`, projected by `lib/document-anchor.ts` and bounded by
+Core `_bounded_profiles`) has a separate **projection key**: Web uses `toLowerCase()` and
+Core uses `casefold()`, so the two runtimes can disagree on non-ASCII case pairs. For
+`Straße` and `STRASSE`, Core's projection keeps the first entry and drops the second,
+while Web's keeps both. That projection is a prompt bound, not a file rule.
+
+The two keys are deliberately different, and the projection never writes back:
+
+- Import restores `entity_profiles` from the file unchanged. A client must not replace
+  the saved list with the anchor's projected or deduplicated list.
+- When the projection collides, keep the first entry in list order for the prompt
+  payload and leave every original card in the file and the session list untouched.
+- Only a person editing the profile cards changes the saved list.
 
 ## Reading
 
@@ -137,7 +154,9 @@ A reader follows v6 "Reading", with these differences:
 2. Step 3: the top level has exactly the 17 keys (otherwise
    `workfile_unsupported_format`).
 3. The duplicate-key scan and the dangerous-name check of v6 step 3 cover a text that
-   names the v7 label too.
+   names the v7 label too. A label or key spelled with a JSON `\u` escape is covered as
+   well: any `\u` in the text triggers the same bounded scan, and a dangerous key wins
+   over a duplicate seen earlier in the text.
 4. Then `format_envelope` and `paragraph_protection` are checked as in v6, and
    `entity_profiles` as above: a malformed entry, a duplicate name key or a total over
    180 scalars is `workfile_invalid_content`; more than 6 entries is
@@ -157,7 +176,8 @@ drop a v7 field to fit:
    `format_envelope` is `null` and `paragraph_protection` is `[]`.
 2. Otherwise it writes exactly what v6 "Writing" says, so a manuscript without
    profiles keeps its v6, v5 or lower bytes: every existing v1–v6 fixture keeps its
-   canonical form byte for byte.
+   canonical form byte for byte. `entity_profiles` may be absent or `[]` to take this
+   path; any other non-array value is rejected, never dropped.
 3. Every field is rebuilt from a whitelist on write, in the key order above, so no
    runtime field reaches the file.
 
@@ -218,8 +238,9 @@ synthetic or public game terms.
   `invalid-v7-unknown-key.json`, `invalid-v7-name-61.json`,
   `invalid-v7-rendering-61.json`, `invalid-v7-address-25.json`,
   `invalid-v7-nul.json`, `invalid-v7-lone-surrogate.json`,
-  `invalid-v7-format-v6.json` (the v6 label with 17 keys) and
-  `invalid-v7-unknown-top-level.json` (an 18th key): each rejected with the code in
-  `cases.json`.
+  `invalid-v7-format-v6.json` (the v6 label with 17 keys),
+  `invalid-v7-unknown-top-level.json` (an 18th key) and
+  `invalid-escaped-v7-format-duplicate.json` (a `\u0037`-escaped v7 label before a real v5
+  one): each rejected with the code in `cases.json`.
 - `invalid-v7-padded-to-44mib-plus-one.json` (indexed with `pad_to_bytes`): one byte
   over the cap, `workfile_too_large`.

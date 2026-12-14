@@ -182,6 +182,13 @@
       "legacy_error": "workfile_unsupported_format"
     },
     {
+      "file": "invalid-escaped-v7-format-duplicate.json",
+      "error": "workfile_invalid_content",
+      "schema": "full-only",
+      "legacy_error": "workfile_unsupported_format",
+      "note": "An escaped v7 label before the real v5 one: the parsed value is v5, the text has a duplicate format key."
+    },
+    {
       "file": "invalid-v7-unknown-top-level.json",
       "pad_to_bytes": 46137345,
       "error": "workfile_too_large",

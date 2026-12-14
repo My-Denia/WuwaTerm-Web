@@ -9,6 +9,7 @@ import {
   WORKFILE_FORMAT_V4,
   WORKFILE_FORMAT_V5,
   WORKFILE_FORMAT_V6,
+  WORKFILE_FORMAT_V7,
   compareReports,
   leaveGuardActive,
   manuscriptSaveView,
@@ -196,6 +197,12 @@ export async function importFile(host: WorkbenchHost, file?: ImportFileLike): Pr
         return { status: 'error' };
       }
       throw cause;
+    }
+    // The container reads and writes v7, but the workbench does not consume entity profiles yet. Replacing the document now
+    // would silently drop the skeleton, the protection, the profiles and the semantic state, so reject before any state change;
+    // the manuscript already open stays exactly as it was.
+    if (value.format === WORKFILE_FORMAT_V7) {
+      throw Object.assign(new Error('v7 manuscripts are not consumed by the workbench yet'), { code: 'workfile_unsupported_format' });
     }
     const nextDraft: Draft = { source: value.source, target: value.target, direction: value.direction, alignments: value.alignments };
     const nextChoices = value.choices;

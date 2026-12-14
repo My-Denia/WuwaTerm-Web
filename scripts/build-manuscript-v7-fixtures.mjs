@@ -97,6 +97,8 @@ export function buildFixtures() {
     ...JSON.parse(v7File({ entity_profiles: [profile('Alice')] })),
     future_field: 1,
   }));
+  // The v7 label spelled `\u0037` after a real v5 label: JSON.parse keeps the last one, so only a scan of the text sees the duplicate.
+  files.set('invalid-escaped-v7-format-duplicate.json', `{"format":"wuwaterm-manuscript-v\\u0037",${baseContent.slice(1)}`);
 
   const legacy = content => (Buffer.byteLength(content, 'utf8') > 1_048_576 ? 'workfile_too_large' : 'workfile_unsupported_format');
   /** @param {string} file @param {string} [note] */
@@ -105,7 +107,7 @@ export function buildFixtures() {
   const invalid = (file, schema, note) => ({
     file,
     error: 'workfile_invalid_content',
-    ...(schema === 'reader-only' ? { schema } : {}),
+    ...(schema === 'invalid' ? {} : { schema }),
     legacy_error: legacy(files.get(file)),
     ...(note ? { note } : {}),
   });
@@ -156,6 +158,7 @@ export function buildFixtures() {
       invalid('invalid-v7-lone-surrogate.json', 'reader-only'),
       { ...invalid('invalid-v7-format-v6.json', 'invalid'), error: 'workfile_unsupported_format' },
       { ...invalid('invalid-v7-unknown-top-level.json', 'invalid'), error: 'workfile_unsupported_format' },
+      invalid('invalid-escaped-v7-format-duplicate.json', 'full-only', 'An escaped v7 label before the real v5 one: the parsed value is v5, the text has a duplicate format key.'),
     ],
   };
 
