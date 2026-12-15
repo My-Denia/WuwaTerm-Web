@@ -100,7 +100,7 @@ export function startBatch(host: WorkbenchHost, kind: RunKind, items: { key: str
   host.rt.runAbort = null;
   host.rt.inflight = null;
   const nextRun = runReducer(host.getState().run, { type: 'start', kind, items }) as RunState;
-  host.setState({ run: nextRun });
+  host.setState({ run: nextRun, contextTrimmed: false });
   syncWaitTimer(host);
   pumpRun(host);
 }
@@ -205,6 +205,7 @@ export async function sendSemantic(host: WorkbenchHost, item: RunItem, signal: A
     failRun(host, { type: 'failed', key: item.key, code: 'bodyTooLarge', classification: { action: 'segment_failed' }, now: host.clock.now() });
     return;
   }
+  if (fitted.contextTrimmed) host.setState({ contextTrimmed: true });
   try {
     const { response, value } = await host.post('/api/semantic-reviews', fitted.body, { signal, allowInvalidJson: true });
     const body = value && typeof value === 'object' ? value as Record<string, unknown> : null;

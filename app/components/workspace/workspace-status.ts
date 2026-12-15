@@ -7,10 +7,11 @@ export function formatWorkspaceStatus(options: {
   lang: UiLanguage;
   saveView: string;
   notice: NoticeState;
+  contextTrimmed?: boolean;
   error: ErrorState | null;
   sourceLength: number;
 }) {
-  const { lang, saveView, notice, error, sourceLength } = options;
+  const { lang, saveView, notice, contextTrimmed = false, error, sourceLength } = options;
   const m = msg(lang);
   const sm = semanticMsg(lang);
 
@@ -34,6 +35,7 @@ export function formatWorkspaceStatus(options: {
     : notice.startsWith('sem:') ? (sm.notices[notice.slice(4)] ?? '')
     : notice.startsWith('t:') ? translationNotice(notice.slice(2))
     : ((m.notices as Record<string, string>)[notice] ?? '');
+  const statusText = [noticeText, contextTrimmed ? m.notices.contextTrimmed : ''].filter(Boolean).join(' ');
 
   const errorTextValue = !error ? ''
     : error.saveConflict ? m.review.saveConflictBody
@@ -50,5 +52,5 @@ export function formatWorkspaceStatus(options: {
     textLength: sourceLength,
   }) : [];
 
-  return { saveStateText, noticeText, errorTextValue, errorDetails };
+  return { saveStateText, noticeText: statusText, errorTextValue, errorDetails };
 }

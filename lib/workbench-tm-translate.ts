@@ -929,6 +929,7 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
     host.failRun({ type: 'failed', key: item.key, code: 'bodyTooLarge', classification: { action: 'stop' }, now: host.clock.now() });
     return;
   }
+  if (fitted.contextTrimmed) host.setState({ contextTrimmed: true });
   try {
     const { response, value } = await host.post('/api/translations', fitted.body, { signal, allowInvalidJson: true });
     const body = value && typeof value === 'object' ? value as Record<string, unknown> : null;
@@ -1204,7 +1205,7 @@ export async function startIncrementalTmTranslateRun(
     && host.rt.tmPrepareGeneration === prepGen
     && host.rt.documentEpoch === epoch
     && host.getState().draft === startDraft;
-  host.setState({ tmPreparing: true });
+  host.setState({ tmPreparing: true, contextTrimmed: false });
 
   try {
     if (host.getState().capabilities === null && host.rt.capabilitiesPromise) {
@@ -1712,7 +1713,7 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
   const { contextOn, retrievalOn, userMemoryContextOn, longDocLedgerOn, promptRefsOn } = translationRequestFlags(state.capabilities, state.includePromptReferences);
   const abort = new AbortController();
   host.rt.pairAbort = abort;
-  host.setState({ pairTranslating: view.pair.index, tmReceipt: null });
+  host.setState({ pairTranslating: view.pair.index, tmReceipt: null, contextTrimmed: false });
   try {
     const userMemory = userMemoryContextOn
       ? await buildUserMemoryContext(host, {
@@ -1770,6 +1771,7 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
       ...(promptRefsOn ? { include_prompt_references: true } : {}),
     });
     if (!fitted.fits) return;
+    if (fitted.contextTrimmed) host.setState({ contextTrimmed: true });
 
     const { response, value } = await host.post('/api/translations', fitted.body, { signal: abort.signal, allowInvalidJson: true });
     const body = value && typeof value === 'object' ? value as Record<string, unknown> : null;

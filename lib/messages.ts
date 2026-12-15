@@ -945,6 +945,7 @@ const zh = {
     manuscriptSkeletonKernelUnavailable: '本地文本引擎暂时不可用，已安全打开双语译稿并保留原格式骨架；原格式导出暂不可用，保存稿件不会丢失骨架，请稍后重试或刷新页面后重新打开。',
     savedCompatibleCopyV6: '已另存保留原格式骨架与保护段、不含人物档案的 v6 兼容副本；当前稿件的保存状态不变。',
     savedCompatibleCopy: '已另存不含原格式骨架、保护段与人物档案的兼容副本（旧版客户端可打开）；当前稿件的保存状态不变。',
+    contextTrimmed: '请求超过 32 KiB 上限，已按优先级裁剪上下文参考（先例 → 上一段 → 记忆 → 文档锚点 → 个人词表）；原文与译文未截断。',
   },
   segmentFilter: {
     title: '段落筛选与批量确认',
@@ -2286,6 +2287,7 @@ const en: typeof zh = {
     manuscriptSkeletonKernelUnavailable: 'The local text engine is temporarily unavailable. Your bilingual translation was opened and the original-format skeleton is preserved for saving, but original-format export is temporarily disabled; retry or reload and reopen the file.',
     savedCompatibleCopyV6: 'Saved a v6 compatible copy keeping the original-format skeleton and protected paragraphs without character profiles; the current manuscript save state is unchanged.',
     savedCompatibleCopy: 'Saved a compatible copy without the original-format skeleton, protected paragraphs, or character profiles (older clients can open it); the current manuscript save state is unchanged.',
+    contextTrimmed: 'The request exceeded 32 KiB, so context references were trimmed in priority order (precedents → previous segment → memory → document anchor → personal glossary); the source and translation texts were not truncated.',
   },
   segmentFilter: {
     title: 'Segment filter & batch confirm',

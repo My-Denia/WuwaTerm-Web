@@ -235,6 +235,8 @@ export type WorkbenchSnapshot = {
   translating: boolean;
   sourceDirtyForTranslation: boolean;
   notice: NoticeState;
+  /** The latest translation or semantic-review request had context trimmed to fit the 32 KiB body limit. */
+  contextTrimmed: boolean;
   error: ErrorState;
   pairTranslating: number | null;
   importedCanonical: string | null;

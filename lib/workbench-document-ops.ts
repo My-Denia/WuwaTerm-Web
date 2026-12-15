@@ -79,6 +79,7 @@ export function editDraft(host: WorkbenchHost, next: Draft, message: NoticeState
     untouchedMachineTargetSegments: nextUntouchedMachine,
     alignmentInvalidations: [],
     notice: message,
+    contextTrimmed: false,
     tmReceipt: null,
   });
 }
@@ -178,6 +179,7 @@ export function editText(
     alignmentInvalidations: appendInvalidations(baseInvalidations, remap.invalidated),
     sourceDirtyForTranslation,
     notice: message,
+    contextTrimmed: false,
     tmReceipt: null,
   });
 }
@@ -904,7 +906,7 @@ export async function translateInReviewDocument(host: WorkbenchHost, options: { 
   const mine = host.rt.docGeneration;
   const abort = new AbortController();
   host.rt.docAbort = abort;
-  host.setState({ translating: true, notice: null, inFlight: true, tmReceipt: null });
+  host.setState({ translating: true, notice: null, contextTrimmed: false, inFlight: true, tmReceipt: null });
   const startedAt = host.clock.now();
 
   const auto = host.getState().workspaceMode === 'quick' && host.getState().autoDirection;
@@ -944,7 +946,13 @@ export async function translateInReviewDocument(host: WorkbenchHost, options: { 
       ...context,
       ...(promptRefsOn ? { include_prompt_references: true } : {}),
     };
-    const body = userMemoryContextOn ? fitRequestBody(rawBody).body : rawBody;
+    const fitted = fitRequestBody(rawBody);
+    if (!fitted.fits) {
+      host.setState({ translating: false, inFlight: false, error: { reason: 'site_request_too_large' } });
+      return;
+    }
+    if (fitted.contextTrimmed) host.setState({ contextTrimmed: true });
+    const body = fitted.body;
     const { response, value } = await host.post('/api/translations', body, { signal: abort.signal });
     if (host.rt.disposed || abort.signal.aborted || host.rt.docGeneration !== mine) return;
     if (!response.ok || !value || typeof value !== 'object' || typeof (value as { text?: unknown }).text !== 'string') {

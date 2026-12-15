@@ -907,9 +907,74 @@ test('BFF proxy strips user-memory-context fields for old Core and forwards + ac
     items: [{ ...newPromptRefs.items[0], entity_id: '\u0085' }],
   }), false);
 
-  // 5. fitRequestBody trims memory_references -> user_glossary_references -> document_anchor when over maxBytes.
+  // 5. fitRequestBody trims before, then memory_references -> document_anchor -> user_glossary_references when over maxBytes.
   const fit = fitRequestBody({ text: 'hello', to: 'en', context: fullContext }, 180);
   assert.equal(fit.contextTrimmed, true);
+  assert.equal(fit.body.context?.before, undefined);
   assert.equal(fit.body.context?.memory_references, undefined);
+  assert.equal(fit.body.context?.document_anchor, undefined);
   assert.equal(fit.body.context?.user_glossary_references, undefined);
+});
+
+test('WorkbenchController trims memory_references before the explicit user glossary and surfaces contextTrimmed', async () => {
+  const posted = [];
+  const sourceTerms = Array.from({ length: 16 }, (_, i) => String.fromCodePoint(0x5000 + i).repeat(120));
+  const sourceText = sourceTerms.join(' ');
+  const termbase = sourceTerms.map((term, i) => ({
+    id: `号${String(i).padStart(2, '0')}${'识'.repeat(61)}`,
+    source: term,
+    target: '译'.repeat(160),
+    direction: 'en',
+    kind: 'preferred_term',
+    note: '注'.repeat(160),
+    updated_at: STAMP_NEW,
+  }));
+  const sourceChars = Array.from(sourceText);
+  const similarTm = [0, Math.floor((sourceChars.length - 400) / 2), sourceChars.length - 400].map((start, i) => tmEntry({
+    source_text: sourceChars.slice(start, start + 400).join(''),
+    target_text: String.fromCodePoint(0x6000 + i).repeat(400),
+    use_count: 3 - i,
+  }));
+
+  const ctrl = createWorkbenchController({
+    initialCapabilities: [CAPABILITY_TRANSLATION_CONTEXT, CAPABILITY_USER_MEMORY_CONTEXT],
+    initialMode: 'quick',
+    getTmEntries: () => similarTm,
+    getTermbaseEntries: () => termbase,
+    post: async (_path, body) => {
+      posted.push(body);
+      const reply = { kind: 'llm', text: 'Translated.', direction: 'en', dictionary_miss: false, request_id: 'req-trim' };
+      return { response: json(reply), value: reply };
+    },
+  });
+  try {
+    ctrl.setSendUserMemoryReferences(true);
+    ctrl.edit({ source: sourceText, target: '', direction: 'en', alignments: null });
+    assert.equal(ctrl.getSnapshot().contextTrimmed, false);
+    await ctrl.translateInReview();
+    assert.equal(posted.length, 1);
+    const body = posted[0];
+    assert.equal(body.text, sourceText);
+    assert.equal(body.context.user_glossary_references.length, 16);
+    assert.equal(body.context.memory_references, undefined);
+    assert.equal(ctrl.getSnapshot().contextTrimmed, true);
+  } finally {
+    ctrl.dispose();
+  }
+
+  const small = createWorkbenchController({
+    initialCapabilities: [CAPABILITY_TRANSLATION_CONTEXT, CAPABILITY_USER_MEMORY_CONTEXT],
+    initialMode: 'quick',
+    post: async (_path, body) => {
+      const reply = { kind: 'llm', text: 'Translated.', direction: 'en', dictionary_miss: false, request_id: 'req-small' };
+      return { response: json(reply), value: reply };
+    },
+  });
+  try {
+    small.edit({ source: '你好', target: '', direction: 'en', alignments: null });
+    await small.translateInReview();
+    assert.equal(small.getSnapshot().contextTrimmed, false);
+  } finally {
+    small.dispose();
+  }
 });
