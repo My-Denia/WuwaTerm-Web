@@ -9,6 +9,7 @@ import {
   officialTargetForDirection,
   planConsistencyPropagation,
   scanConsistencyLqa,
+  sourceTermOccursIn,
 } from '../lib/consistency-lqa.ts';
 import { addParagraphProtection } from '../lib/workbench-protection.ts';
 import { freshSemantic } from '../lib/semantic-state.js';
@@ -325,5 +326,97 @@ test('preview binds 12 safe patches to the draft, maps protection and review spa
   assert.deepEqual(secondUnit.apply(new Set([1]), index).reviewIndices, [1]);
   const oversized = makeDraft(Array(513).fill('秧秧：你好。').join('\n\n'), Array(513).fill('Yanyang: Hello.').join('\n\n'));
   assert.equal((await scanConsistencyLqa(oversized, { termbaseEntries: entries })).truncated, true);
+  doc.dispose();
+});
+
+test('official collision preview and planning only select segments whose source contains the term', async () => {
+  const officialTerms = [{ zh: '共鸣者', en: 'Resonator' }];
+  const index = buildOfficialTermIndex(officialTerms);
+  const entry = makeTermbaseEntry({ id: 'tb-res', source: '共鸣者', target: 'ResonatorX', direction: 'en' });
+  const request = {
+    kind: 'termbase_drift', entryId: 'tb-res', source: '共鸣者',
+    rawTarget: 'ResonatorX', expectedTarget: 'ResonatorX', entryKind: 'community_term',
+  };
+  const sourceParas = Array.from({ length: 25 }, (_, i) => `无关段落${i}：普通文本。`);
+  sourceParas[7] = '共鸣者：这里是唯一提及。';
+  const source = sourceParas.join('\n\n');
+  const target = Array.from({ length: 25 }, (_, i) => `Unrelated line ${i}.`).join('\n\n');
+  const draft = makeDraft(source, target, 'en');
+
+  const doc = createWorkbenchController({ disableLocalStructureWorker: true });
+  doc.setTermbaseEntries([entry]);
+  const load = (next, protection = []) => doc.replaceWithWorkfile({
+    draft: next, choices: [], reports: [], semantic: freshSemantic(next), importedBody: null, paragraphProtection: protection,
+  });
+  load(draft, addParagraphProtection([], target, [3], 'manual'));
+
+  // Only segment 7 really contains 共鸣者; the unrelated protected segment 3 must not be listed.
+  const preview = await doc.previewConsistencyFix(request, index);
+  assert.equal(preview.collision.en, 'Resonator');
+  assert.deepEqual(preview.plan.patches, []);
+  assert.deepEqual(preview.plan.skippedSegments, [{ segmentIndex: 7, reason: 'official_collision' }]);
+
+  // The kernel sees only that segment, so it can no longer mark all 25 as official collisions.
+  const plan = await planConsistencyPropagation(draft, request, { termbaseEntries: [entry], officialTerms });
+  assert.deepEqual(plan.patches, []);
+  assert.deepEqual(plan.skippedSegments, [{ segmentIndex: 7, reason: 'official_collision' }]);
+
+  // A protected segment that does contain the term keeps the kernel's `protected` reason.
+  load(draft, addParagraphProtection([], target, [3, 7], 'manual'));
+  const protectedPreview = await doc.previewConsistencyFix(request, index);
+  assert.deepEqual(protectedPreview.plan.skippedSegments, [{ segmentIndex: 7, reason: 'protected' }]);
+  const protectedPlan = await planConsistencyPropagation(draft, request, {
+    termbaseEntries: [entry], officialTerms, paragraphProtection: addParagraphProtection([], target, [7], 'manual'),
+  });
+  assert.deepEqual(protectedPlan.skippedSegments, [{ segmentIndex: 7, reason: 'protected' }]);
+
+  // Zero occurrences: the collision is still reported, with no patches and no unrelated skips.
+  const zeroSource = Array.from({ length: 25 }, (_, i) => `无关段落${i}：普通文本。`).join('\n\n');
+  const zeroDraft = makeDraft(zeroSource, target, 'en');
+  load(zeroDraft);
+  const zeroPreview = await doc.previewConsistencyFix(request, index);
+  assert.equal(zeroPreview.collision.zh, '共鸣者');
+  assert.deepEqual(zeroPreview.plan.patches, []);
+  assert.deepEqual(zeroPreview.plan.skippedSegments, []);
+  const zeroPlan = await planConsistencyPropagation(zeroDraft, request, { termbaseEntries: [entry], officialTerms });
+  assert.deepEqual(zeroPlan.patches, []);
+  assert.deepEqual(zeroPlan.skippedSegments, []);
+  doc.dispose();
+});
+
+test('ASCII source terms respect kernel word boundaries in collision previews and plans', async () => {
+  assert.equal(sourceTermOccursIn('category note', 'cat'), false);
+  assert.equal(sourceTermOccursIn('The CAT sat.', 'cat'), true);
+  assert.equal(sourceTermOccursIn('共鸣者：唯一。', '共鸣者'), true);
+  // Kernel source-hit rule: raw literal text, ASCII case folding only, raw boundaries.
+  assert.equal(sourceTermOccursIn('cat①', 'cat'), true);
+  assert.equal(sourceTermOccursIn('CAFÉ', 'café'), false);
+  assert.equal(sourceTermOccursIn('New  York', 'New York'), false);
+  assert.equal(sourceTermOccursIn('ｃａｔ', 'cat'), false);
+
+  const officialTerms = [{ zh: 'cat', en: '猫' }];
+  const index = buildOfficialTermIndex(officialTerms);
+  const entry = makeTermbaseEntry({ id: 'tb-cat', source: 'cat', target: '猫', direction: 'en' });
+  const request = {
+    kind: 'termbase_drift', entryId: 'tb-cat', source: 'cat',
+    rawTarget: '猫', expectedTarget: '猫', entryKind: 'community_term',
+  };
+  const sourceParas = Array.from({ length: 20 }, (_, i) => `category note ${i}.`);
+  sourceParas[4] = 'The cat sat here.';
+  const source = sourceParas.join('\n\n');
+  const target = Array.from({ length: 20 }, (_, i) => `译文 ${i}。`).join('\n\n');
+  const draft = makeDraft(source, target, 'en');
+
+  const doc = createWorkbenchController({ disableLocalStructureWorker: true });
+  doc.setTermbaseEntries([entry]);
+  doc.replaceWithWorkfile({ draft, choices: [], reports: [], semantic: freshSemantic(draft), importedBody: null });
+  const preview = await doc.previewConsistencyFix(request, index);
+  assert.equal(preview.collision.en, '猫');
+  assert.deepEqual(preview.plan.patches, []);
+  assert.deepEqual(preview.plan.skippedSegments, [{ segmentIndex: 4, reason: 'official_collision' }]);
+
+  const plan = await planConsistencyPropagation(draft, request, { termbaseEntries: [entry], officialTerms });
+  assert.deepEqual(plan.patches, []);
+  assert.deepEqual(plan.skippedSegments, [{ segmentIndex: 4, reason: 'official_collision' }]);
   doc.dispose();
 });

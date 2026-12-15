@@ -80,6 +80,51 @@ function collisionKey(surface: string): string {
   return normalizeSourceKey(surface.normalize('NFKC'));
 }
 
+// Mirrors the `consistency-lqa-v1` kernel's word-character class (normalize.rs): ASCII
+// alphanumerics plus `-`, `'`, `’`, `_` and the Latin ranges, so an ASCII source term like
+// `cat` never matches inside `category` while CJK terms stay plain substrings.
+function isKernelWordCode(code: number): boolean {
+  return (code >= 0x30 && code <= 0x39)
+    || (code >= 0x41 && code <= 0x5a)
+    || (code >= 0x61 && code <= 0x7a)
+    || code === 0x27 || code === 0x2d || code === 0x5f || code === 0x2019
+    || (code >= 0xc0 && code <= 0xd6)
+    || (code >= 0xd8 && code <= 0xf6)
+    || (code >= 0xf8 && code <= 0x24f)
+    || (code >= 0x1e00 && code <= 0x1eff);
+}
+
+/** ASCII-only case folding, exactly the kernel's `ascii_case_insensitive` automaton. */
+function asciiFold(text: string): string {
+  return text.replace(/[A-Z]/gu, c => c.toLowerCase());
+}
+
+/**
+ * Whether `termSource` actually occurs in `segmentSource`, matching the kernel's
+ * `consistency-lqa-v1` source hit rule (scan.rs): the trimmed term matched literally against
+ * the raw text, ASCII case-insensitively only (so `CAFÉ` misses `café`, `New  York` misses
+ * `New York` and `ｃａｔ` misses `cat`), with word boundaries around word characters (so
+ * `cat` misses `category` but matches `cat①`). Collision keys keep their own NFKC rule.
+ */
+export function sourceTermOccursIn(segmentSource: string, termSource: string): boolean {
+  const needle = termSource.trim();
+  if (!needle) return false;
+  const folded = asciiFold(needle);
+  const haystack = asciiFold(segmentSource);
+  const startsWord = isKernelWordCode(needle.charCodeAt(0));
+  const endsWord = isKernelWordCode(needle.charCodeAt(needle.length - 1));
+  for (let from = 0; from + needle.length <= haystack.length; from += 1) {
+    const start = haystack.indexOf(folded, from);
+    if (start < 0) return false;
+    const end = start + needle.length;
+    const before = start > 0 ? segmentSource.charCodeAt(start - 1) : -1;
+    const after = end < segmentSource.length ? segmentSource.charCodeAt(end) : -1;
+    if (!((startsWord && isKernelWordCode(before)) || (endsWord && isKernelWordCode(after)))) return true;
+    from = start;
+  }
+  return false;
+}
+
 function isOfficialTermIndex(value: OfficialTermIndex | readonly KnownOfficialTerm[]): value is OfficialTermIndex {
   return !Array.isArray(value) && typeof value === 'object' && value !== null && 'byDirection' in value;
 }
@@ -732,6 +777,30 @@ export async function scanConsistencySegments(
   };
 }
 
+/**
+ * Segment indices covered by paragraph protection (plus any explicit `protectedSegments`),
+ * mapped by target-span overlap exactly as scans and plans do. An explicit alignment can
+ * cover several paragraphs, or just part of one.
+ */
+export function protectedSegmentIndexSet(
+  draft: Draft,
+  segments: readonly ConsistencySegment[],
+  options: ConsistencyScanOptions = {},
+  targetParagraphs?: readonly TmSegment[] | null,
+): Set<number> {
+  const protectedSegments = new Set(options.protectedSegments);
+  if (!options.paragraphProtection?.length) return protectedSegments;
+  const paragraphs = targetParagraphs ?? segmentParagraphs(draft.target);
+  const locked = protectedParagraphIndicesOf(options.paragraphProtection, paragraphs);
+  const protectedParagraphs = paragraphs.filter(p => locked.has(p.index));
+  let cursor = 0;
+  for (const seg of segments) {
+    while (cursor < protectedParagraphs.length && protectedParagraphs[cursor].end <= seg.targetStart) cursor++;
+    if (cursor < protectedParagraphs.length && protectedParagraphs[cursor].start < seg.targetEnd) protectedSegments.add(seg.index);
+  }
+  return protectedSegments;
+}
+
 // An explicit alignment can cover several paragraphs, or just part of one.
 function withProtection(
   draft: Draft,
@@ -740,16 +809,27 @@ function withProtection(
   targetParagraphs?: readonly TmSegment[] | null,
 ) {
   if (!options.paragraphProtection?.length) return options;
-  const paragraphs = targetParagraphs ?? segmentParagraphs(draft.target);
-  const locked = protectedParagraphIndicesOf(options.paragraphProtection, paragraphs);
-  const protectedParagraphs = paragraphs.filter(p => locked.has(p.index));
-  const protectedSegments = new Set(options.protectedSegments);
-  let cursor = 0;
-  for (const seg of segments) {
-    while (cursor < protectedParagraphs.length && protectedParagraphs[cursor].end <= seg.targetStart) cursor++;
-    if (cursor < protectedParagraphs.length && protectedParagraphs[cursor].start < seg.targetEnd) protectedSegments.add(seg.index);
-  }
-  return { ...options, protectedSegments };
+  return { ...options, protectedSegments: protectedSegmentIndexSet(draft, segments, options, targetParagraphs) };
+}
+
+/**
+ * Skip list shown when a personal term collides with an official one: only segments whose
+ * source really contains the term, keeping the kernel's reason order (protected before
+ * official_collision). Unrelated segments never appear.
+ */
+export function officialCollisionSkips(
+  draft: Draft,
+  extraction: ConsistencyExtraction,
+  termSource: string,
+  options: ConsistencyScanOptions = {},
+): ConsistencySkippedSegment[] {
+  const protectedSegments = protectedSegmentIndexSet(draft, extraction.segments, options, extraction.targetParagraphs);
+  return extraction.segments
+    .filter(seg => sourceTermOccursIn(seg.source, termSource))
+    .map(seg => ({
+      segmentIndex: seg.index,
+      reason: protectedSegments.has(seg.index) ? 'protected' as const : 'official_collision' as const,
+    }));
 }
 
 /** Runs the full 0-LLM cross-segment consistency LQA scan directly on a workbench `Draft`. */
@@ -840,16 +920,12 @@ export async function planConsistencyPropagationFromExtraction(
         selectedSnapIndices.push(snapIdx);
       }
     }
-  } else if (request.kind === 'source_rendering_inconsistency') {
-    const sourceNeedle = normalizeSourceKey(source);
-    for (let i = 0; i < segments.length; i += 1) {
-      if (normalizeSourceKey(segments[i]!.source).includes(sourceNeedle)) {
-        selectedSnapIndices.push(i);
-      }
-    }
   } else {
+    // No explicit selection: only segments whose source really contains the term may reach
+    // the kernel. The kernel classifies every submitted segment (official collision before
+    // source matching), so unrelated segments would otherwise be reported as collisions.
     for (let i = 0; i < segments.length; i += 1) {
-      selectedSnapIndices.push(i);
+      if (sourceTermOccursIn(segments[i]!.source, source)) selectedSnapIndices.push(i);
     }
   }
 

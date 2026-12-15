@@ -1,6 +1,8 @@
 import { expect, test } from '@playwright/test';
 import { expectEditorValue, fillEditor, setEditorSelection } from '../helpers/editor.mjs';
 import { fillPair, openWorkbench } from '../helpers/semantic-routes.mjs';
+import { serializeWorkfile } from '../../lib/manuscript.js';
+import { addParagraphProtection } from '../../lib/workbench-protection.ts';
 
 for (const [name, width, height] of [['desktop', 1440, 900], ['mobile', 390, 844]]) {
   test(`selection to term preview, selective apply and undo · ${name}`, async ({ page }) => {
@@ -79,3 +81,45 @@ for (const [name, width, height] of [['desktop', 1440, 900], ['mobile', 390, 844
     expect(errors).toEqual([]);
   });
 }
+
+test('official collision preview distinguishes a protected hit from no hit', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await openWorkbench(page, { capabilities: ['localized-terms-v1', 'localized-terms-candidates-v1'] });
+  await page.route('**/api/terms/localized?*', route => route.fulfill({ json: {
+    query: '秧秧', source_lang: 'zh', request_id: 'synthetic-exact',
+    matches: [{ zh: '秧秧', en: 'Yangyang', ja: null, ko: null, category: 'resonator', match_kind: 'exact' }],
+  } }));
+  await fillEditor(page, '#review-source', '初始。');
+  await fillEditor(page, '#review-target', 'Initial.');
+  // The only paragraph containing 秧秧 is protected, so the collision preview must show 0 official
+  // hits plus 1 protected hit instead of looking exactly like a document with no hits at all.
+  const source = '秧秧：第1句。\n\n无关段落。';
+  const target = 'Yanyang: Line 1.\n\nUnrelated.';
+  const workfile = serializeWorkfile({
+    source, target, direction: 'en', alignments: null, choices: [], history: [],
+    semantic_decisions: [], semantic_texts: [], semantic_history: [],
+    segments: [], segment_choice_history: [], progress: { current: null, completed: [] },
+    review_features: [], format_envelope: null,
+    paragraph_protection: addParagraphProtection([], target, [0], 'manual'),
+  });
+  await page.getByLabel('选择稿件文件').setInputFiles({ name: 'protected.json', mimeType: 'application/json', buffer: Buffer.from(workfile) });
+  const dialog = page.getByRole('dialog', { name: '用导入的稿件替换当前稿件？' });
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole('button', { name: '导入并替换', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expectEditorValue(page, '#review-source', source);
+  await page.locator('#inspector-tab-terms').click();
+  await page.getByTestId('term-mode-localized').click();
+  await page.getByTestId('term-lang-zh').click();
+  await page.locator('#term-query').fill('秧秧');
+  await page.locator('#term-query').press('Enter');
+  await expect(page.getByTestId('localized-conclusion')).toHaveAttribute('data-outcome', 'exact');
+  await page.getByTestId('use-term-pair').click();
+  await page.getByRole('button', { name: '保存并预览全稿' }).click();
+  const preview = page.getByTestId('term-preview');
+  const collision = preview.locator('[data-skip-reason="official_collision"]');
+  await expect(collision).toContainText('官方同源词 × 0');
+  await expect(collision).toContainText('已保护 × 1');
+  await expect(collision).toContainText('官方词「秧秧 → Yangyang」');
+  await expect(preview.getByRole('button', { name: /应用所选/ })).toBeDisabled();
+});

@@ -4,7 +4,7 @@ import {
   applyConsistencyPatchesToDraft,
   extractConsistencySegmentsWithParagraphs,
   findOfficialTermCollision,
-  normalizeSourceKey,
+  officialCollisionSkips,
   planConsistencyPropagationFromExtraction,
   type ConsistencyPropagationRequest,
   type ConsistencyPropagationResult,
@@ -588,14 +588,12 @@ export async function previewConsistencyFix(
   }
   const extraction = extractConsistencySegmentsWithParagraphs(draft);
   const segments = new Map(extraction.segments.map(seg => [seg.index, seg]));
-  // Official terms suppress drift findings. Count matching source segments here without
-  // submitting a personal replacement for them, even if it equals the official rendering.
-  const sourceKey = normalizeSourceKey(request.source.normalize('NFKC'));
+  // Official terms suppress drift findings. List only segments whose source really contains
+  // the term here without submitting a personal replacement for them, even if it equals the
+  // official rendering; unrelated segments must never be reported as collisions.
   const plan = collision ? {
     patches: [], appliedSegments: [], truncated: false,
-    skippedSegments: [...segments.values()]
-      .filter(seg => normalizeSourceKey(seg.source.normalize('NFKC')).includes(sourceKey))
-      .map(seg => ({ segmentIndex: seg.index, reason: 'official_collision' as const })),
+    skippedSegments: officialCollisionSkips(draft, extraction, request.source, { paragraphProtection }),
   } : await planConsistencyPropagationFromExtraction(draft, extraction, request, {
     termbaseEntries: entries, officialTerms, paragraphProtection,
   });

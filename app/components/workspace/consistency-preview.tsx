@@ -79,6 +79,12 @@ export function ConsistencyPreview({ doc, snapshot, lang, request, official, sca
   for (const { reason } of preview?.plan.skippedSegments ?? []) counts.set(reason, (counts.get(reason) ?? 0) + 1);
   const notes = [...counts].map(([reason, n]) => `${c.reasons[reason]} × ${n}`);
   const collision = preview?.collision;
+  // The collision branch never patches, so say why each real hit was skipped: a protected hit must
+  // not look like zero hits. Unrelated segments are already filtered out of the plan.
+  const collisionNotes = [
+    `${c.reasons.official_collision} × ${counts.get('official_collision') ?? 0}`,
+    ...((counts.get('protected') ?? 0) > 0 ? [`${c.reasons.protected} × ${counts.get('protected')}`] : []),
+  ].join(' · ');
   const warning = !snapshot.draft.source.trim() || !snapshot.draft.target.trim() ? c.empty : stale ? c.stale : scanError || failed ? c.propagateFailed
     : scan?.truncated || preview?.plan.truncated ? c.scanTruncated
     : pending || !preview ? c.pending : '';
@@ -86,7 +92,7 @@ export function ConsistencyPreview({ doc, snapshot, lang, request, official, sca
   return <section className="layer-panel term-preview" data-testid="term-preview">
     <h3 ref={title} tabIndex={-1}>{fill(c.preview, { source: request.source, target })}</h3>
     {warning ? <p role="status">{warning}</p> : collision
-      ? <p role="status" data-skip-reason="official_collision">{c.reasons.official_collision} × {counts.get('official_collision') ?? 0} · <a href="#term-track-title">{fill(c.collision, { zh: collision.zh, en: collision.en })}</a></p>
+      ? <p role="status" data-skip-reason="official_collision">{collisionNotes} · <a href="#term-track-title">{fill(c.collision, { zh: collision.zh, en: collision.en })}</a></p>
       : <>
         <strong>{fill(c.selected, { n: selected.size, total: patches.length, skip: preview?.plan.skippedSegments.length ?? 0 })}</strong>
         <p className="track-note">{[...notes, c.ignoredNote].join(' · ')}</p>
