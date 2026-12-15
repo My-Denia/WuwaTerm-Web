@@ -3,6 +3,15 @@
 WuwaTerm 公共工作台：查词、术语锁定翻译、审校已有译文，以及保存和继续处理本地稿件。
 浏览器仅调用同源 BFF；术语与翻译的权威实现保留在 [Python 主仓](https://github.com/My-Denia/WuwaTerm)。
 
+> **Web 源码现由主仓维护。** 工作台位于
+> [My-Denia/WuwaTerm](https://github.com/My-Denia/WuwaTerm) 的
+> [`web/`](https://github.com/My-Denia/WuwaTerm/tree/main/web)，是工作台的唯一维护源。
+> 问题请在[主仓 issue](https://github.com/My-Denia/WuwaTerm/issues) 反馈。
+> Web 产品发行（`web-v*`）也已在主仓发布，见
+> [Web 产品发行](https://github.com/My-Denia/WuwaTerm/blob/main/docs/web-release.md)。
+> 本仓保留历史及迁移前发布的版本（包括 `v0.17.0`），固定版本的下载仍可用。
+> 公测站点 <https://wuwaterm.denia-official.chatgpt.site> 不变。
+
 公测入口：<https://wuwaterm.denia-official.chatgpt.site>。额度共享，尽力服务，没有 SLA。
 
 同一工作台也支持在自己的服务器上私有运行，需配置 Core API 和带认证的 HTTPS 反向代理。
@@ -29,8 +38,9 @@ Core 从根路径提供该目录，打开终端打印的一次性链接。Core �
 
 本次从主仓 `3c51ca3` 的 `site/` 导入，原始源码 blob 记录于 `migration/source.json`。
 旧历史保留在主仓。建仓不等于部署，现网站点资源绑定保持不变。
-主仓负责权威翻译、术语审校、HTTP API、词库构建校验与通用部署恢复；
+本仓保留历史与迁移前发布的版本。
+主仓负责权威翻译、术语审校、HTTP API、词库构建校验、通用部署恢复与 Web 工作台源码（`web/`）；
 [Telegram](https://github.com/My-Denia/WuwaTerm-Telegram) 和
 [Windows](https://github.com/My-Denia/WuwaTerm-Windows) 独立维护产品源码与交付，
-分别复用固定 Core 包和受保护 HTTP API。公开与自托管 Web 共用本仓工作台，Sites 是托管目标。
+分别复用固定 Core 包和受保护 HTTP API。公开与自托管 Web 由 `web/` 构建，Sites 是托管目标。
 源码、正式发布和生产采用分别记录。

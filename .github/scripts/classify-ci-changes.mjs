@@ -27,7 +27,7 @@ function classify(path) {
     enable(['contract', 'checks']);
   } else if (p.endsWith('.md') || p === 'LICENSE' || p.startsWith('licenses/')) {
     // Documentation only: no build, browser, self-host or contract job.
-  } else if (/^scripts\/(?:package-selfhost|start-selfhost|publish-selfhost).*\.mjs$/.test(p)) {
+  } else if (/^scripts\/(?:package-selfhost|start-selfhost).*\.mjs$/.test(p)) {
     enable(['selfhost', 'checks']);
   } else if (p === 'Dockerfile' || p === '.dockerignore') {
     enable(['selfhost']);
@@ -51,7 +51,6 @@ function classify(path) {
     enable(['public', 'checks', 'selfhost']);
   } else if (
     p === 'tests/helpers/private-standalone-smoke.mjs' ||
-    p === 'tests/selfhost-publication.test.mjs' ||
     p === 'tests/node-runtime.test.mjs' ||
     p === 'tests/private-auth.test.mjs'
   ) {

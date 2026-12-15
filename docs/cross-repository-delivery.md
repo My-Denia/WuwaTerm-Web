@@ -1,9 +1,12 @@
 # Cross-repository delivery
 
-The Web repository owns the browser, same-origin BFF, Node dependencies and
-hosting build. The backend repository owns authoritative matching, application
-logic, HTTP API, Bot, builder and VPS operations. Linked PRs implement changes
-that cross this boundary; the existing Linear WuwaTerm Project tracks the result.
+The Web workbench source is maintained in the main WuwaTerm repository under
+`web/`; the separate Web repository keeps its history and the releases
+published before the move. The main repository owns the browser, same-origin
+BFF, Node dependencies and hosting build, together with authoritative matching,
+application logic, HTTP API, Bot, builder and VPS operations. Linked PRs
+implement changes that cross this boundary; the existing Linear WuwaTerm
+Project tracks the result.
 
 ## Contract checks
 

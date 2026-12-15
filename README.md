@@ -5,6 +5,17 @@ review of existing translations, and resumable local manuscripts. The browser
 uses a same-origin proxy; authoritative terminology and translation logic remain
 in the [Python backend](https://github.com/My-Denia/WuwaTerm).
 
+> **The Web source now lives in the main repository.** The workbench is
+> maintained in [`web/`](https://github.com/My-Denia/WuwaTerm/tree/main/web)
+> of [My-Denia/WuwaTerm](https://github.com/My-Denia/WuwaTerm), the single
+> maintained source for the workbench. File issues in the
+> [main repository tracker](https://github.com/My-Denia/WuwaTerm/issues). Web
+> product releases (`web-v*`) are published there too; see
+> [Web product releases](https://github.com/My-Denia/WuwaTerm/blob/main/docs/web-release.md).
+> This repository keeps its history and the releases published before the
+> move, including `v0.17.0`, which remain downloadable for pinned consumers.
+> The public site at <https://wuwaterm.denia-official.chatgpt.site> is unchanged.
+
 Public beta: <https://wuwaterm.denia-official.chatgpt.site>. This is a shared,
 best-effort pool with no SLA or per-visitor fairness guarantee.
 
@@ -36,7 +47,8 @@ Document anchors follow the manuscript context setting independently.
 
 ## Development and verification
 
-Verification runs on CI. Push a branch and open a pull request (a draft is
+New Web work goes to the main repository. For the code kept here, verification
+runs on CI. Push a branch and open a pull request (a draft is
 enough): `Web CI` starts on every pull request and on pushes to `main`, and a
 push to another branch alone starts nothing. Its `web` job runs, with Node 24
 and npm 11.6.2:
@@ -68,10 +80,11 @@ To reproduce one failing test, run its file, for example
 matches that regular expression. The commands above are the reference for
 reproducing a red CI job.
 
-`npm audit --json` runs in the scheduled, manual, and Dependabot `audit` CI job.
-The `dependency-audit` workflow additionally gates the production tree
+`npm audit --json` runs in the manual `audit` CI job (`workflow_dispatch`). The
+`dependency-audit` workflow additionally gates the production tree
 (`npm audit --omit=dev --json`) on pull requests that touch a dependency file and
-once a week. Both commands can also be run locally when updating dependencies.
+on pushes to `main`. Both commands can also be run locally when updating
+dependencies.
 `npm run dev` starts local development. Tests use synthetic upstream responses
 and local D1 storage;
 they do not consume production quota. Details and limits of the evidence are in
@@ -122,57 +135,24 @@ See [cross-repository delivery](docs/cross-repository-delivery.md).
 Work remains coordinated through the existing WuwaTerm Project and its
 [unified GitHub entry](https://github.com/users/My-Denia/projects/1). Do not
 create a parallel authoritative backlog. The Core repository owns authoritative
-translation, terminology review, HTTP API, dictionary construction/validation
-and common deployment/recovery tools. [Telegram](https://github.com/My-Denia/WuwaTerm-Telegram)
+translation, terminology review, HTTP API, dictionary construction/validation,
+common deployment/recovery tools and the Web workbench source under `web/`.
+[Telegram](https://github.com/My-Denia/WuwaTerm-Telegram)
 and [Windows](https://github.com/My-Denia/WuwaTerm-Windows) own their product
 source and delivery, reusing the pinned Core package and protected HTTP API
-respectively. Public and self-hosted Web use this same workbench; Sites is its
+respectively. Public and self-hosted Web are built from `web/`; Sites is its
 hosting target. Repository and release status is recorded separately from
 production adoption.
 
 ## Publishing a self-host release
 
-The **Self-host release candidate** workflow builds one Linux x64 variant per
-run as described in the self-hosting guide. Keep the root and non-root candidate
-run IDs, attempt numbers and artifact IDs. Before publication, replay both
-downloaded candidates against the intended stable Core release and API, and
-verify their standalone startup. An Actions artifact is not a release.
+Self-host release candidates and publication are maintained in the main
+repository. [Web product releases](https://github.com/My-Denia/WuwaTerm/blob/main/docs/web-release.md)
+documents the `web-v*` candidate/publication flow and its assets.
 
-Run **Self-host release publication** from `main` in `validate` mode. Provide
-the same full source SHA and package-version tag for both candidates, the two
-run/attempt/artifact triples, and the non-root prefix (for example `/private`).
-The read-only job verifies the main ancestry, source CI, candidate runs and
-downloads, archive and manifest checksums, embedded build information, and any
-existing tag or release assets. A different prefix or source requires matching
-new candidates and their replay.
-
-After the validation and Core replay succeed, set `SOURCE_SHA` to the validated
-full source SHA. Create the tag at that commit if it does not already exist,
-and push it to the repository:
-
-```sh
-git tag v0.1.0 "$SOURCE_SHA"
-git push origin refs/tags/v0.1.0
-```
-
-Run the publication workflow again with the same inputs in `publish` mode. It
-repeats the checks, requires the existing tag to resolve to the source, uploads
-the original archives and manifests to a draft, verifies the assets, and
-publishes the draft. A matching rerun keeps the existing assets; a conflicting
-tag, release, or asset stops the run for maintainer inspection. If `main`
-advances while a run is in progress, start the workflow again on the new main.
-The release description identifies the verified tag and source. The unmodified
-candidate manifests and `BUILD-INFO.json` still describe the tag as proposed,
-because that was its status when the bundles were built.
-
-Release assets use `manifest-root.json` and `SHA256SUMS-root` for the root
-bundle, and `manifest-prefix.json` and `SHA256SUMS-prefix` for the prefix bundle.
-The checksums refer to those manifest names; the manifest and archive bytes are
-unchanged from the candidate. Download each variant's three assets from the same
-release, verify with `sha256sum -c SHA256SUMS-root` or
-`sha256sum -c SHA256SUMS-prefix`, and then follow the self-hosting guide. After
-publication, independently download the release assets anonymously, verify the
-tag and hashes, and repeat the Node-only startup checks.
+Releases already published here, including `v0.17.0`, stay available for
+download. They are not rebuilt or republished from this repository, so pinned
+consumers keep working.
 
 ## Source and hosting
 
@@ -180,7 +160,9 @@ This repository starts from the tracked `site/` tree at backend commit
 `3c51ca340f0e5c1dc0c0cf4e32ff6703af9ba841`. Every original file blob is recorded
 in [migration/source.json](migration/source.json); earlier history remains in
 the backend repository. Extraction adapts the test paths and adds repository
-CI and documentation. It does not establish a new production deployment.
+CI and documentation. It does not establish a new production deployment. The
+Web source is now maintained in the main repository under `web/`; this
+repository keeps the history and the releases published before the move.
 
 The existing `.openai/hosting.json` resource binding is preserved. Publishing,
 credential changes and production migrations are separate operations. Never
