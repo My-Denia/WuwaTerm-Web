@@ -4,6 +4,8 @@ This is the public Web workbench repository. Python core, HTTP API, dictionary
 builder, and common deployment/recovery tools belong to My-Denia/WuwaTerm; the
 Telegram bot belongs to My-Denia/WuwaTerm-Telegram; and the Windows desktop
 client belongs to My-Denia/WuwaTerm-Windows.
+The Web source now lives in My-Denia/WuwaTerm under `web/`; this repository
+keeps history and the releases published before the move.
 Keep the existing Linear WuwaTerm Project as the shared task authority.
 
 Use conventional work-based branches and prefer signed commits. Changes go through
@@ -51,9 +53,9 @@ artifact: `build:selfhost`, the isolation check,
 `node tests/helpers/private-standalone-smoke.mjs /private`, then the
 root `typecheck` regression gate. `browser` runs `WUWATERM_BROWSER_BUILT=1`
 `npx playwright test --shard=i/3` against the downloaded artifact.
-Registry advisory checks (`npm audit --json`) run in the scheduled, manual, and
-Dependabot `audit` CI job; the `Dependency audit` workflow gates the production
-tree on pull requests that change a dependency file.
+Registry advisory checks (`npm audit --json`) run in the manual `audit` CI job;
+the `Dependency audit` workflow gates the production tree on pull requests that
+change a dependency file and on pushes to `main`.
 The `contract` job also installs the pinned backend and runs real API-to-BFF and
 label checks. Keep strict response filtering and record both repository SHAs.
 

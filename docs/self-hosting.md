@@ -197,65 +197,12 @@ The command produces `.next-selfhost/standalone/`, including the browser assets
 and `public/`. The regular `npm run build` remains the public Sites build and
 has separate output.
 
-Maintainers can run **Self-host release candidate** from `main` in GitHub
-Actions. Supply the full current `main` SHA, a `v` tag matching the package
-version, and the desired prefix. The workflow requires a successful main-push
-Web CI run for that exact SHA, builds an isolated source export, checks and
-starts the extracted archive, and uploads the archive, manifest (`manifest.json`)
-and checksums (`SHA256SUMS`) as an Actions artifact. The manifest records the
-source commit and tree, build
-Node version, platform, prefix and CI run. The export excludes the Sites hosting
-binding and environment files. The workflow creates no Git tag or
-GitHub Release; an Actions artifact is a candidate and may expire.
-
-### Publish a self-host release
-
-Publication promotes candidates; it never rebuilds. Run **Self-host release candidate**
-twice for the same `main` commit and tag, once for the root build and once for the prefix
-build:
-
-```sh
-sha=$(git rev-parse origin/main)
-gh workflow run selfhost-release-build.yml --ref main \
-  -f source_sha="$sha" -f tag=v0.17.0 -f base_path=
-gh workflow run selfhost-release-build.yml --ref main \
-  -f source_sha="$sha" -f tag=v0.17.0 -f base_path=/private
-```
-
-Dispatch both while `main` is still at that commit: the provenance job requires
-`source_sha` to equal the run's own `main` SHA and a successful main-push Web CI run for
-it. `tag` must be `v` plus the `version` in `package.json` (`v0.17.0` for this release).
-When both runs finish, note each run id, run attempt and artifact id:
-
-```sh
-gh api repos/My-Denia/WuwaTerm-Web/actions/runs/<run-id>/artifacts \
-  --jq '.artifacts[] | "\(.id) \(.name) \(.expired)"'
-```
-
-Then run **Self-host release publication** in `validate` mode. It downloads both
-artifacts, re-checks the manifest, archive digest, checksums and source identity, and
-creates nothing; it also reports whether the tag already points at the source:
-
-```sh
-gh workflow run selfhost-release-publish.yml --ref main \
-  -f mode=validate -f source_sha="$sha" -f tag=v0.17.0 \
-  -f root_run_id=<root run id> -f root_attempt=<root attempt> \
-  -f root_artifact_id=<root artifact id> \
-  -f prefix_run_id=<prefix run id> -f prefix_attempt=<prefix attempt> \
-  -f prefix_artifact_id=<prefix artifact id> -f prefix_path=/private
-```
-
-Create the tag at that exact commit, as for earlier releases:
-
-```sh
-git tag v0.17.0 "$sha"
-git push origin v0.17.0
-```
-
-Run the same dispatch again with `mode=publish` and identical values. Publication creates
-the GitHub Release with the six verified assets (`manifest-root.json`, `SHA256SUMS-root`,
-`manifest-prefix.json`, `SHA256SUMS-prefix` and both archives). A run interrupted after
-the draft exists resumes against that draft; a published release is never overwritten.
+Self-host release candidates and publication are maintained in the main
+repository now. See
+[Web product releases](https://github.com/My-Denia/WuwaTerm/blob/main/docs/web-release.md)
+for the `web-v*` candidate and publication flow. Releases published from this
+repository, such as `v0.17.0`, remain available for download and are not
+rebuilt here.
 
 Create a private environment file outside the repository with permissions that
 allow only the service account to read it. Replace every placeholder; use the

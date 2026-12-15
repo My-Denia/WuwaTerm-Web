@@ -3,8 +3,6 @@ on:
   push:
     branches: [main]
   pull_request:
-  schedule:
-    - cron: '0 6 * * 1'
   workflow_dispatch:
 permissions:
   contents: read
@@ -398,7 +396,7 @@ jobs:
           require selfhost "$SELFHOST_REQUIRED" "$SELFHOST_RESULT"
           require contract "$CONTRACT_REQUIRED" "$CONTRACT_RESULT"
   audit:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && startsWith(github.head_ref, 'dependabot/'))
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

@@ -51,7 +51,6 @@ function classify(path) {
     enable(['public', 'checks', 'selfhost']);
   } else if (
     p === 'tests/helpers/private-standalone-smoke.mjs' ||
-    p === 'tests/selfhost-publication.test.mjs' ||
     p === 'tests/node-runtime.test.mjs' ||
     p === 'tests/private-auth.test.mjs'
   ) {

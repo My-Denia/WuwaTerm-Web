@@ -22,7 +22,7 @@
  *       Print the same findings without failing on their severity. The
  *       dev-inclusive tree carries build and test tooling whose moderate
  *       advisories are not what this gate is for; they stay visible in the log
- *       and in the uploaded report instead of turning every week red.
+ *       and in the uploaded report instead of turning every run red.
  *
  * Exit status: 0 clean (or summary-only), 1 blocking advisories, 2 the report
  * cannot be trusted. 1 and 2 are both failures; 2 says the answer is unknown.
