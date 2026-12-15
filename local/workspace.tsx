@@ -103,7 +103,11 @@ export function LocalWorkspace() {
       });
       if (!response.ok) throw new Error();
       if (cancelling) {
-        const { cancelled } = await response.json();
+        const payload: unknown = await response.json();
+        if (typeof payload !== 'object' || payload === null || Array.isArray(payload) || !('cancelled' in payload)) {
+          throw new Error();
+        }
+        const { cancelled } = payload;
         if (typeof cancelled !== 'boolean') throw new Error();
         setCancel(cancelled ? 'accepted' : 'declined');
       } else {
