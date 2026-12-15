@@ -32,9 +32,15 @@ export async function localFetch(path, init) {
   const [send, parse] = route;
   const parsed = parse ? await parse(request) : { ok: true };
   if (!parsed.ok) return parsed.response;
-  const fetchImpl = (target, options) => sessionFetch(target, {
-    ...options, signal: AbortSignal.any([request.signal, options.signal]),
-  });
+  const fetchImpl = (target, options) => {
+    // Other requests can be waiting on the same probe. Its timeout belongs
+    // to the shared adapter, while cancellation belongs to this caller.
+    const path = new URL(target, location.origin).pathname;
+    const shared = path === '/v1/capabilities' || path === '/v1/dictionary';
+    return sessionFetch(target, {
+      ...options, signal: shared ? options.signal : AbortSignal.any([request.signal, options.signal]),
+    });
+  };
   const response = await send({ ...parsed, environment, fetchImpl, forceRefresh: url.searchParams.get('refresh') === '1' });
   request.signal.throwIfAborted();
   return response;

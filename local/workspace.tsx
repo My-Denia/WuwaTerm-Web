@@ -155,7 +155,7 @@ export function LocalWorkspace() {
               void submit('llm-config', { base_url, model: String(data.get('model')).trim(), ...(api_key ? { api_key } : {}) }, 'saved');
             }}>
               <label>{t('服务地址', 'Base URL')}<input name="base_url" type="url" required defaultValue={llm.base_url} /></label>
-              <label>{t('模型名称', 'Model')}<input name="model" required defaultValue={llm.model} /></label>
+              <label>{t('模型名称', 'Model')}<input name="model" required pattern=".*\S.*" defaultValue={llm.model} /></label>
               <label>API key<input name="api_key" type="password" autoComplete="new-password" required={!llm.api_key_configured} placeholder={llm.api_key_configured ? t('原地址留空保留，换地址需重填', 'Re-enter for a new URL') : ''} /></label>
               <button className="primary-button" disabled={busy}>{t('保存', 'Save')}</button>
               <button className="secondary-button" type="button" disabled={busy} onClick={() => submit('llm-config', { model: '', base_url: '', api_key: '', provider_preset: '' }, 'cleared')}>{t('清空设置', 'Clear settings')}</button>
