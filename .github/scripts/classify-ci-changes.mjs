@@ -27,7 +27,7 @@ function classify(path) {
     enable(['contract', 'checks']);
   } else if (p.endsWith('.md') || p === 'LICENSE' || p.startsWith('licenses/')) {
     // Documentation only: no build, browser, self-host or contract job.
-  } else if (/^scripts\/(?:package-selfhost|start-selfhost|publish-selfhost).*\.mjs$/.test(p)) {
+  } else if (/^scripts\/(?:package-selfhost|start-selfhost).*\.mjs$/.test(p)) {
     enable(['selfhost', 'checks']);
   } else if (p === 'Dockerfile' || p === '.dockerignore') {
     enable(['selfhost']);

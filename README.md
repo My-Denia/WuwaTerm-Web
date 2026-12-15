@@ -135,11 +135,12 @@ See [cross-repository delivery](docs/cross-repository-delivery.md).
 Work remains coordinated through the existing WuwaTerm Project and its
 [unified GitHub entry](https://github.com/users/My-Denia/projects/1). Do not
 create a parallel authoritative backlog. The Core repository owns authoritative
-translation, terminology review, HTTP API, dictionary construction/validation
-and common deployment/recovery tools. [Telegram](https://github.com/My-Denia/WuwaTerm-Telegram)
+translation, terminology review, HTTP API, dictionary construction/validation,
+common deployment/recovery tools and the Web workbench source under `web/`.
+[Telegram](https://github.com/My-Denia/WuwaTerm-Telegram)
 and [Windows](https://github.com/My-Denia/WuwaTerm-Windows) own their product
 source and delivery, reusing the pinned Core package and protected HTTP API
-respectively. Public and self-hosted Web use this same workbench; Sites is its
+respectively. Public and self-hosted Web are built from `web/`; Sites is its
 hosting target. Repository and release status is recorded separately from
 production adoption.
 

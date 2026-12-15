@@ -38,9 +38,9 @@ Core 从根路径提供该目录，打开终端打印的一次性链接。Core �
 
 本次从主仓 `3c51ca3` 的 `site/` 导入，原始源码 blob 记录于 `migration/source.json`。
 旧历史保留在主仓。建仓不等于部署，现网站点资源绑定保持不变。
-Web 源码现由主仓 `web/` 维护，本仓保留历史与迁移前发布的版本。
-主仓负责权威翻译、术语审校、HTTP API、词库构建校验与通用部署恢复；
+本仓保留历史与迁移前发布的版本。
+主仓负责权威翻译、术语审校、HTTP API、词库构建校验、通用部署恢复与 Web 工作台源码（`web/`）；
 [Telegram](https://github.com/My-Denia/WuwaTerm-Telegram) 和
 [Windows](https://github.com/My-Denia/WuwaTerm-Windows) 独立维护产品源码与交付，
-分别复用固定 Core 包和受保护 HTTP API。公开与自托管 Web 共用本仓工作台，Sites 是托管目标。
+分别复用固定 Core 包和受保护 HTTP API。公开与自托管 Web 由 `web/` 构建，Sites 是托管目标。
 源码、正式发布和生产采用分别记录。
