@@ -74,8 +74,9 @@ export function LocalWorkspace() {
     }
     window.addEventListener('local-session-expired', expire);
     window.addEventListener('focus', refresh);
-    void refresh();
+    const initialRead = window.setTimeout(refresh, 0);
     return () => {
+      window.clearTimeout(initialRead);
       read.current?.abort();
       window.removeEventListener('local-session-expired', expire);
       window.removeEventListener('focus', refresh);
