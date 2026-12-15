@@ -388,6 +388,11 @@ test('ASCII source terms respect kernel word boundaries in collision previews an
   assert.equal(sourceTermOccursIn('category note', 'cat'), false);
   assert.equal(sourceTermOccursIn('The CAT sat.', 'cat'), true);
   assert.equal(sourceTermOccursIn('共鸣者：唯一。', '共鸣者'), true);
+  // Kernel source-hit rule: raw literal text, ASCII case folding only, raw boundaries.
+  assert.equal(sourceTermOccursIn('cat①', 'cat'), true);
+  assert.equal(sourceTermOccursIn('CAFÉ', 'café'), false);
+  assert.equal(sourceTermOccursIn('New  York', 'New York'), false);
+  assert.equal(sourceTermOccursIn('ｃａｔ', 'cat'), false);
 
   const officialTerms = [{ zh: 'cat', en: '猫' }];
   const index = buildOfficialTermIndex(officialTerms);

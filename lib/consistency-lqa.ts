@@ -94,25 +94,31 @@ function isKernelWordCode(code: number): boolean {
     || (code >= 0x1e00 && code <= 0x1eff);
 }
 
+/** ASCII-only case folding, exactly the kernel's `ascii_case_insensitive` automaton. */
+function asciiFold(text: string): string {
+  return text.replace(/[A-Z]/gu, c => c.toLowerCase());
+}
+
 /**
  * Whether `termSource` actually occurs in `segmentSource`, matching the kernel's
- * `consistency-lqa-v1` source gate: NFKC-normalized, whitespace-collapsed, casefolded text,
- * with word boundaries around word characters (so `cat` misses `category`) and plain
- * substring matching for CJK terms. Empty terms never match.
+ * `consistency-lqa-v1` source hit rule (scan.rs): the trimmed term matched literally against
+ * the raw text, ASCII case-insensitively only (so `CAFÉ` misses `café`, `New  York` misses
+ * `New York` and `ｃａｔ` misses `cat`), with word boundaries around word characters (so
+ * `cat` misses `category` but matches `cat①`). Collision keys keep their own NFKC rule.
  */
 export function sourceTermOccursIn(segmentSource: string, termSource: string): boolean {
-  const needle = normalizeSourceKey(termSource.normalize('NFKC'));
+  const needle = termSource.trim();
   if (!needle) return false;
-  const haystack = normalizeSourceKey(segmentSource.normalize('NFKC'));
-  if (!haystack) return false;
+  const folded = asciiFold(needle);
+  const haystack = asciiFold(segmentSource);
   const startsWord = isKernelWordCode(needle.charCodeAt(0));
   const endsWord = isKernelWordCode(needle.charCodeAt(needle.length - 1));
   for (let from = 0; from + needle.length <= haystack.length; from += 1) {
-    const start = haystack.indexOf(needle, from);
+    const start = haystack.indexOf(folded, from);
     if (start < 0) return false;
     const end = start + needle.length;
-    const before = start > 0 ? haystack.charCodeAt(start - 1) : -1;
-    const after = end < haystack.length ? haystack.charCodeAt(end) : -1;
+    const before = start > 0 ? segmentSource.charCodeAt(start - 1) : -1;
+    const after = end < segmentSource.length ? segmentSource.charCodeAt(end) : -1;
     if (!((startsWord && isKernelWordCode(before)) || (endsWord && isKernelWordCode(after)))) return true;
     from = start;
   }
