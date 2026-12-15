@@ -117,6 +117,72 @@ test('protection remaps across inserts, splits and deletes without re-anchoring 
   assert.equal(paragraphProtectionNeeded({ formatEnvelope: formatEnvelopeOf(srtParsed.envelope), paragraphProtection: [] }), true);
 });
 
+test('protection matching resolves unreachable, moved, duplicate and out-of-range entries by exact hash rules', () => {
+  const target = ['同。', '独一。', '同。', '末。'].join('\n\n');
+  assert.deepEqual([...protectedParagraphIndices([entry(0, '同。')], target)], [0]);
+  assert.deepEqual([...protectedParagraphIndices([entry(0, '独一。')], target)], [1], 'unique hash relocates');
+  assert.deepEqual([...protectedParagraphIndices([entry(3, '同。')], target)], [3], 'duplicate hash keeps the in-range index');
+  assert.deepEqual([...protectedParagraphIndices([entry(9, '同。')], target)], [], 'duplicate hash out of range is dropped');
+  assert.deepEqual([...protectedParagraphIndices([entry(9, '独一。')], target)], [1], 'unique hash relocates even from out of range');
+  assert.deepEqual([...protectedParagraphIndices([entry(1, 'missing')], target)], [1], 'missing hash keeps the in-range index');
+  assert.deepEqual(
+    [...protectedParagraphIndices([entry(0, '同。'), entry(3, '同。'), entry(9, '同。'), entry(1, 'missing')], target)]
+      .sort((a, b) => a - b),
+    [0, 1, 3],
+  );
+
+  const restored = restoreParagraphProtection(
+    [entry(3, '同。', 'confirmed', { source: '同源。', direction: 'en' }), entry(9, '同。'), entry(9, '独一。')],
+    target,
+  );
+  assert.deepEqual(restored.map(e => [e.target_index, e.origin, e.target_hash]), [
+    [1, 'manual', sha256Hex('独一。')],
+    [3, 'manual', sha256Hex('末。')],
+  ]);
+  assert.equal(restored[1].source_hash, null);
+  assert.equal(restored[1].direction, null);
+  const moved = restoreParagraphProtection(
+    [entry(0, '独一。', 'confirmed', { source: '独一源。', direction: 'en' })],
+    target,
+  );
+  assert.equal(moved[0].target_index, 1);
+  assert.equal(moved[0].origin, 'confirmed');
+  assert.equal(moved[0].source_hash, sha256Hex('独一源。'));
+  assert.equal(moved[0].direction, 'zh-en');
+});
+
+test('protection remap keeps duplicate paragraphs distinct through inserts, deletes and unrelated edits', () => {
+  const before = ['甲。', '同。', '乙。', '同。', '丙。'].join('\n\n');
+  const held = [
+    ...addParagraphProtection([], before, [1], 'confirmed', { source: '同源。', direction: 'en' }),
+    ...addParagraphProtection([], before, [3], 'manual'),
+  ];
+  assert.deepEqual(
+    paragraphProtectionForSave(held, before).map(e => [e.target_index, e.origin, e.target_hash]),
+    [[1, 'confirmed', sha256Hex('同。')], [3, 'manual', sha256Hex('同。')]],
+  );
+
+  const inserted = remapParagraphProtection(before, ['新。', ...before.split('\n\n')].join('\n\n'), held);
+  assert.deepEqual(inserted.map(e => [e.target_index, e.origin, e.target_hash]), [
+    [2, 'confirmed', sha256Hex('同。')],
+    [4, 'manual', sha256Hex('同。')],
+  ]);
+  assert.equal(inserted[0].source_hash, sha256Hex('同源。'));
+  assert.equal(inserted[0].direction, 'zh-en');
+
+  const deleted = remapParagraphProtection(before, ['同。', '乙。', '同。', '丙。'].join('\n\n'), held);
+  assert.deepEqual(deleted.map(e => [e.target_index, e.origin]), [[0, 'confirmed'], [2, 'manual']]);
+  assert.deepEqual(deleted.map(e => e.target_hash), [sha256Hex('同。'), sha256Hex('同。')]);
+
+  const edited = remapParagraphProtection(before, ['甲改。', '同。', '乙。', '同。', '丙。'].join('\n\n'), held);
+  assert.deepEqual(edited.map(e => [e.target_index, e.origin]), [[1, 'confirmed'], [3, 'manual']]);
+  assert.equal(edited[0].target_hash, held[0].target_hash);
+  assert.equal(edited[1].target_hash, held[1].target_hash);
+
+  const split = remapParagraphProtection(before, ['甲。', '同前。', '同后。', '乙。', '同。', '丙。'].join('\n\n'), held);
+  assert.deepEqual(split.map(e => [e.target_index, e.origin]), [[1, 'manual'], [2, 'manual'], [4, 'manual']]);
+});
+
 test('protected paragraphs are never overwritten by automatic propagation, even when the target is machine-untouched', () => {
   const source = 'X\n\nA\n\nY\n\nX\n\nA\n\nY';
   const target = 'x\n\na-old\n\ny\n\nx\n\na-saved\n\ny';

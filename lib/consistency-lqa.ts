@@ -16,8 +16,8 @@ import {
   cleanControlText,
   scalarCount,
 } from './text-surface-helpers.ts';
-import { protectedParagraphIndices } from './workbench-protection.ts';
-import { segmentParagraphs } from './tm-segment.ts';
+import { protectedParagraphIndicesOf } from './workbench-protection.ts';
+import { segmentParagraphs, type TmSegment } from './tm-segment.ts';
 import type {
   AnchorHarvest,
   LqaSkipReason,
@@ -367,13 +367,20 @@ export type ConsistencyPropagationResult = {
 
 // ---- Segment extraction ----
 
+export type ConsistencyExtraction = {
+  segments: ConsistencySegment[];
+  /** Target paragraphs already segmented for the paragraph-aligned path, reused for protection mapping and previews. */
+  targetParagraphs: readonly TmSegment[] | null;
+};
+
 /**
  * Extracts translated `(source, target)` segments with exact document-level Unicode scalar spans.
  * Preserves 1-to-1 paragraph granularity when paragraphs align (even under the 2,000-char API
- * chunk ceiling) and honors explicit alignments when present.
+ * chunk ceiling) and honors explicit alignments when present. Also returns the target paragraphs
+ * of that common path so protection and preview code need not segment the target again.
  */
-export function extractConsistencySegments(draft: Draft): ConsistencySegment[] {
-  if (!draft.source.trim() || !draft.target.trim()) return [];
+export function extractConsistencySegmentsWithParagraphs(draft: Draft): ConsistencyExtraction {
+  if (!draft.source.trim() || !draft.target.trim()) return { segments: [], targetParagraphs: null };
 
   if (!draft.alignments || draft.alignments.length === 0) {
     const sParas = segmentParagraphs(draft.source);
@@ -394,7 +401,7 @@ export function extractConsistencySegments(draft: Draft): ConsistencySegment[] {
           targetEnd: tp.coreEnd,
         });
       }
-      return out;
+      return { segments: out, targetParagraphs: tParas };
     }
   } else if (
     validAlignments(draft.alignments, draft.source, draft.target)
@@ -415,7 +422,7 @@ export function extractConsistencySegments(draft: Draft): ConsistencySegment[] {
         targetEnd: align.target.end,
       });
     }
-    return out;
+    return { segments: out, targetParagraphs: null };
   }
 
   const { items } = segmentInputs(draft);
@@ -433,7 +440,11 @@ export function extractConsistencySegments(draft: Draft): ConsistencySegment[] {
       targetEnd: item.range.target_end,
     });
   }
-  return out;
+  return { segments: out, targetParagraphs: null };
+}
+
+export function extractConsistencySegments(draft: Draft): ConsistencySegment[] {
+  return extractConsistencySegmentsWithParagraphs(draft).segments;
 }
 
 // ---- Snapshot adapter & jump span helpers ----
@@ -722,15 +733,21 @@ export async function scanConsistencySegments(
 }
 
 // An explicit alignment can cover several paragraphs, or just part of one.
-function withProtection(draft: Draft, segments: readonly ConsistencySegment[], options: ConsistencyScanOptions) {
+function withProtection(
+  draft: Draft,
+  segments: readonly ConsistencySegment[],
+  options: ConsistencyScanOptions,
+  targetParagraphs?: readonly TmSegment[] | null,
+) {
   if (!options.paragraphProtection?.length) return options;
-  const locked = protectedParagraphIndices(options.paragraphProtection, draft.target);
-  const paragraphs = segmentParagraphs(draft.target).filter(p => locked.has(p.index));
+  const paragraphs = targetParagraphs ?? segmentParagraphs(draft.target);
+  const locked = protectedParagraphIndicesOf(options.paragraphProtection, paragraphs);
+  const protectedParagraphs = paragraphs.filter(p => locked.has(p.index));
   const protectedSegments = new Set(options.protectedSegments);
   let cursor = 0;
   for (const seg of segments) {
-    while (cursor < paragraphs.length && paragraphs[cursor].end <= seg.targetStart) cursor++;
-    if (cursor < paragraphs.length && paragraphs[cursor].start < seg.targetEnd) protectedSegments.add(seg.index);
+    while (cursor < protectedParagraphs.length && protectedParagraphs[cursor].end <= seg.targetStart) cursor++;
+    if (cursor < protectedParagraphs.length && protectedParagraphs[cursor].start < seg.targetEnd) protectedSegments.add(seg.index);
   }
   return { ...options, protectedSegments };
 }
@@ -740,8 +757,12 @@ export function scanConsistencyLqa(
   draft: Draft,
   options: ConsistencyScanOptions = {},
 ): Promise<ConsistencyScanResult> {
-  const segments = extractConsistencySegments(draft);
-  return scanConsistencySegments(segments, draft.direction, withProtection(draft, segments, options));
+  const extraction = extractConsistencySegmentsWithParagraphs(draft);
+  return scanConsistencySegments(
+    extraction.segments,
+    draft.direction,
+    withProtection(draft, extraction.segments, options, extraction.targetParagraphs),
+  );
 }
 
 // ---- Safe Deterministic Propagation ----
@@ -756,12 +777,26 @@ export async function planConsistencyPropagation(
   request: ConsistencyPropagationRequest,
   options: ConsistencyScanOptions = {},
 ): Promise<ConsistencyPropagationPlan> {
-  const segments = extractConsistencySegments(draft);
+  return planConsistencyPropagationFromExtraction(draft, extractConsistencySegmentsWithParagraphs(draft), request, options);
+}
+
+/** `planConsistencyPropagation` over an extraction already computed for the same immutable draft. */
+export async function planConsistencyPropagationFromExtraction(
+  draft: Draft,
+  extraction: ConsistencyExtraction,
+  request: ConsistencyPropagationRequest,
+  options: ConsistencyScanOptions = {},
+): Promise<ConsistencyPropagationPlan> {
+  const segments = extraction.segments;
   if (segments.length === 0) {
     return { patches: [], appliedSegments: [], skippedSegments: [] };
   }
 
-  const { snapshot, sentEntries } = buildLqaSnapshot(segments, draft.direction, withProtection(draft, segments, options));
+  const { snapshot, sentEntries } = buildLqaSnapshot(
+    segments,
+    draft.direction,
+    withProtection(draft, segments, options, extraction.targetParagraphs),
+  );
   let source = '';
   let replacement = '';
 
