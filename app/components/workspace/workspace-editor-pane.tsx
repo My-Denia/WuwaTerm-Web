@@ -146,7 +146,7 @@ export function WorkspaceEditorPane({
   const { userMemoryContextOn } = translationRequestFlags(snapshot.capabilities, snapshot.includePromptReferences);
   const {
     draft, choices, reports, history, documentCheckpoint,
-    phase, translating, sourceDirtyForTranslation, notice, error,
+    phase, translating, sourceDirtyForTranslation, error,
     autoDirection, lastTranslation, redoCount, structuredFormat, lastAutoPropagate,
   } = snapshot;
   const canUndoAutoPropagate = lastAutoPropagate !== null
@@ -573,7 +573,7 @@ export function WorkspaceEditorPane({
         </div>
       </div>
     )}
-    {notice && <p className="notice-state" role="status">{noticeText}</p>}
+    {noticeText && <p className="notice-state" role="status">{noticeText}</p>}
     {!quick && alignments !== null && alignments.length === 0 && <div className="alignment-recovery" role="region" aria-label={m.review.alignmentRecoveryAria}>
       <p>{m.review.alignmentEmptyPrompt}</p>
       <div className="actions">

@@ -235,6 +235,8 @@ export type WorkbenchSnapshot = {
   translating: boolean;
   sourceDirtyForTranslation: boolean;
   notice: NoticeState;
+  /** The latest translation or semantic-review request had context trimmed to fit the 32 KiB body limit. */
+  contextTrimmed: boolean;
   error: ErrorState;
   pairTranslating: number | null;
   importedCanonical: string | null;
@@ -375,6 +377,8 @@ export type CommitInput = {
   notice?: string | null;
   remember?: boolean;
   invalidated?: readonly InvalidatedAlignment[];
+  /** Draft changes clear contextTrimmed; a machine translation commit passes the request's flag to keep it. */
+  contextTrimmed?: boolean;
   extraPatch?: (nextSemantic: SemanticState, serial: number | null) => Partial<WorkbenchSnapshot>;
 };
 

@@ -288,6 +288,7 @@ export class WorkbenchController {
       translating: false,
       sourceDirtyForTranslation: false,
       notice: null,
+      contextTrimmed: false,
       error: null,
       pairTranslating: null,
       importedCanonical: null,
@@ -530,6 +531,7 @@ export class WorkbenchController {
       phase: 'idle',
       translating: false,
       error: null,
+      contextTrimmed: false,
       generation: this.rt.docGeneration,
       inFlight: false,
       semantic: nextSemantic,
@@ -636,6 +638,7 @@ export class WorkbenchController {
     notice: code,
     remember: push = true,
     invalidated,
+    contextTrimmed: keepContextTrimmed,
     extraPatch,
   }: CommitInput): number | null {
     const before = this.state;
@@ -649,6 +652,7 @@ export class WorkbenchController {
     let nextDraft = before.draft;
     let nextSemantic = before.semantic;
     let sourceDirtyForTranslation = before.sourceDirtyForTranslation;
+    let contextTrimmed = before.contextTrimmed;
     let phase = before.phase;
     let translating = before.translating;
     let error = before.error;
@@ -672,7 +676,9 @@ export class WorkbenchController {
       nextSemantic = mapSemanticEdit(nextSemantic, before.draft, next, splices) as SemanticState;
       nextDraft = next;
       sourceDirtyForTranslation = false;
+      contextTrimmed = false;
     }
+    if (keepContextTrimmed !== undefined) contextTrimmed = keepContextTrimmed;
     if (update) {
       nextSemantic = update(nextSemantic);
     }
@@ -708,6 +714,7 @@ export class WorkbenchController {
       ...autoRemappedProtection,
       ...(invalidated && invalidated.length ? { alignmentInvalidations: appendInvalidations(before.alignmentInvalidations, invalidated) } : {}),
       sourceDirtyForTranslation,
+      contextTrimmed,
       phase,
       translating,
       error,

@@ -105,7 +105,7 @@ export function DocumentWorkspace() {
   const snapshot = useSyncExternalStore(doc.subscribe, doc.getSnapshot, doc.getSnapshot);
   const {
     draft, choices, imported, reports, semantic, basis, capabilities,
-    phase, translating, notice, error, importedCanonical, downloadedCanonical,
+    phase, translating, notice, contextTrimmed, error, importedCanonical, downloadedCanonical,
     run, pairTranslating, generation, inFlight, workspaceMode, autoDirection,
     formatEnvelope, paragraphProtection, entityProfiles,
   } = snapshot;
@@ -471,7 +471,7 @@ export function DocumentWorkspace() {
     ? fill(m.translation.charCount, { n: sourceLength.toLocaleString(locale) })
     : fill(m.review.charCounts, { s: sourceLength.toLocaleString(locale), t: targetLength.toLocaleString(locale) });
   const { saveStateText, noticeText, errorTextValue, errorDetails } = formatWorkspaceStatus({
-    lang, saveView, notice, error, sourceLength,
+    lang, saveView, notice, contextTrimmed, error, sourceLength,
   });
 
   useEffect(() => {
