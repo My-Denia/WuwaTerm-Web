@@ -377,6 +377,8 @@ export type CommitInput = {
   notice?: string | null;
   remember?: boolean;
   invalidated?: readonly InvalidatedAlignment[];
+  /** Draft changes clear contextTrimmed; a machine translation commit passes the request's flag to keep it. */
+  contextTrimmed?: boolean;
   extraPatch?: (nextSemantic: SemanticState, serial: number | null) => Partial<WorkbenchSnapshot>;
 };
 

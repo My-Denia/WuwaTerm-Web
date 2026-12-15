@@ -1104,6 +1104,7 @@ export async function sendTranslate(host: WorkbenchHost, item: RunItem, signal: 
       ...(fillRemap ? { invalidated: fillRemap.invalidated } : {}),
       remember: Boolean(staged),
       notice: lostAlignments ?? (done ? 'sem:translateRunDone' : null),
+      contextTrimmed: host.getState().contextTrimmed,
       extraPatch: () => {
         const liveState = host.getState();
         const stagedRefs = staged?.segmentPromptReferences
@@ -1839,6 +1840,7 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
         invalidated: remap.invalidated,
         splices: { target: targetSplice },
         notice: alignmentNotice(latest.alignments, remap) ?? 'sem:retranslated',
+        contextTrimmed: host.getState().contextTrimmed,
         extraPatch: () => ({
           untouchedMachineTargetSegments: nextUntouchedMachine,
           ...(pairRecord ? {
@@ -1890,6 +1892,7 @@ export async function translatePair(host: WorkbenchHost, viewOrIndex: PairView |
       invalidated: remap.invalidated,
       splices: { target: targetSplice },
       notice: alignmentNotice(latest.alignments, remap) ?? 'sem:translated',
+      contextTrimmed: host.getState().contextTrimmed,
       extraPatch: () => ({
         untouchedMachineTargetSegments: nextUntouchedMachine,
         ...(pairRecord ? {

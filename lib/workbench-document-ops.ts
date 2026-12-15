@@ -434,6 +434,7 @@ function commitTargetSplice(host: WorkbenchHost, nextTarget: string, spliceStart
     alignmentInvalidations: appendInvalidations(state.alignmentInvalidations, remap.invalidated),
     sourceDirtyForTranslation: false,
     notice: message,
+    contextTrimmed: false,
   });
 }
 
@@ -493,6 +494,7 @@ function applyStep(host: WorkbenchHost, patch: Partial<WorkbenchSnapshot>, step:
     generation: host.rt.docGeneration,
     inFlight: false,
     semantic: step.semantic,
+    contextTrimmed: false,
     tmReceipt: null,
   });
 }

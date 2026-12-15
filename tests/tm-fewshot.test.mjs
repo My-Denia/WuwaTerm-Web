@@ -936,14 +936,16 @@ test('WorkbenchController trims memory_references before the explicit user gloss
     use_count: 3 - i,
   }));
 
+  let currentTm = similarTm;
+  let currentTermbase = termbase;
   const ctrl = createWorkbenchController({
     initialCapabilities: [CAPABILITY_TRANSLATION_CONTEXT, CAPABILITY_USER_MEMORY_CONTEXT],
     initialMode: 'quick',
-    getTmEntries: () => similarTm,
-    getTermbaseEntries: () => termbase,
+    getTmEntries: () => currentTm,
+    getTermbaseEntries: () => currentTermbase,
     post: async (_path, body) => {
       posted.push(body);
-      const reply = { kind: 'llm', text: 'Translated.', direction: 'en', dictionary_miss: false, request_id: 'req-trim' };
+      const reply = { kind: 'llm', text: 'Translated.', direction: 'en', dictionary_miss: false, request_id: `req-${posted.length}` };
       return { response: json(reply), value: reply };
     },
   });
@@ -951,6 +953,8 @@ test('WorkbenchController trims memory_references before the explicit user gloss
     ctrl.setSendUserMemoryReferences(true);
     ctrl.edit({ source: sourceText, target: '', direction: 'en', alignments: null });
     assert.equal(ctrl.getSnapshot().contextTrimmed, false);
+
+    // A trimmed request sets the status; undoing the translated draft clears it.
     await ctrl.translateInReview();
     assert.equal(posted.length, 1);
     const body = posted[0];
@@ -958,23 +962,24 @@ test('WorkbenchController trims memory_references before the explicit user gloss
     assert.equal(body.context.user_glossary_references.length, 16);
     assert.equal(body.context.memory_references, undefined);
     assert.equal(ctrl.getSnapshot().contextTrimmed, true);
+    ctrl.undo();
+    assert.equal(ctrl.getSnapshot().draft.target, '');
+    assert.equal(ctrl.getSnapshot().notice, 'undoLocal');
+    assert.equal(ctrl.getSnapshot().contextTrimmed, false);
+
+    // A later trimmed request sets it again, and a subsequent small request clears it.
+    await ctrl.translateInReview();
+    assert.equal(posted.length, 2);
+    assert.equal(posted[1].context.user_glossary_references.length, 16);
+    assert.equal(ctrl.getSnapshot().contextTrimmed, true);
+    currentTm = [];
+    currentTermbase = [];
+    await ctrl.translateInReview();
+    assert.equal(posted.length, 3);
+    assert.equal(posted[2].context?.user_glossary_references, undefined);
+    assert.equal(posted[2].context?.memory_references, undefined);
+    assert.equal(ctrl.getSnapshot().contextTrimmed, false);
   } finally {
     ctrl.dispose();
-  }
-
-  const small = createWorkbenchController({
-    initialCapabilities: [CAPABILITY_TRANSLATION_CONTEXT, CAPABILITY_USER_MEMORY_CONTEXT],
-    initialMode: 'quick',
-    post: async (_path, body) => {
-      const reply = { kind: 'llm', text: 'Translated.', direction: 'en', dictionary_miss: false, request_id: 'req-small' };
-      return { response: json(reply), value: reply };
-    },
-  });
-  try {
-    small.edit({ source: '你好', target: '', direction: 'en', alignments: null });
-    await small.translateInReview();
-    assert.equal(small.getSnapshot().contextTrimmed, false);
-  } finally {
-    small.dispose();
   }
 });
