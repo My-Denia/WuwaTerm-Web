@@ -36,6 +36,7 @@ import {
   exportFormatsFromSession,
   exportProofsheetFromSession,
   formatsDocumentKey,
+  lqaSnapshotKey,
   planLqaSession,
   reconfigureFormatsSession,
   releaseFormatsSession,
@@ -665,6 +666,18 @@ test('kernel session cache keeps one LQA and one formats handle, frees on switch
   assert.equal(releaseFormatsSession(sessions), false);
   const reopened = acquireFormatsDocument(sessions, kernel, { raw: '1\n00:00:01,000 --> 00:00:02,000\n哦\n', kind: 'srt', filename: 'a.srt' });
   assert.equal(reopened.ok, true);
+});
+
+test('lqaSnapshotKey reuses the digest for the same immutable snapshot object', async () => {
+  const snapshot = {
+    direction: 'en',
+    segments: [{ source: '心：来了。', target: 'Heart: Here.' }],
+  };
+  const first = lqaSnapshotKey(snapshot);
+  const second = lqaSnapshotKey(snapshot);
+  assert.equal(first, second);
+  assert.equal(await first, await second);
+  assert.equal(await lqaSnapshotKey({ ...snapshot }), await first);
 });
 
 test('structure kernel worker reuses one LQA session and one formats document across requests and misses stale keys', async () => {

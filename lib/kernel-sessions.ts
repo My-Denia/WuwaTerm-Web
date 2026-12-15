@@ -91,12 +91,27 @@ function stableStringify(value: unknown): string {
   return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item)}`).join(',')}}`;
 }
 
+const lqaSnapshotKeys = new WeakMap<LqaSnapshot, Promise<string>>();
+
 /**
  * Content key of an LQA snapshot. The canonical JSON is order-independent, so
  * the same snapshot built twice hashes the same; the digest is what crosses the
  * Worker boundary instead of the 512-segment / 2,000-term snapshot itself.
+ * Snapshots are immutable, so one object keeps its computed key across the
+ * scan→plan and fallback calls instead of canonicalizing and hashing again.
  */
-export async function lqaSnapshotKey(snapshot: LqaSnapshot): Promise<string> {
+export function lqaSnapshotKey(snapshot: LqaSnapshot): Promise<string> {
+  const cached = lqaSnapshotKeys.get(snapshot);
+  if (cached) return cached;
+  const key = computeLqaSnapshotKey(snapshot);
+  lqaSnapshotKeys.set(snapshot, key);
+  key.catch(() => {
+    if (lqaSnapshotKeys.get(snapshot) === key) lqaSnapshotKeys.delete(snapshot);
+  });
+  return key;
+}
+
+async function computeLqaSnapshotKey(snapshot: LqaSnapshot): Promise<string> {
   const text = stableStringify(snapshot);
   const subtle = globalThis.crypto?.subtle;
   if (!subtle) {
@@ -273,8 +288,9 @@ export async function planLqaWithSnapshot(
   kernel: WuwaTermTextKernel,
   snapshot: LqaSnapshot,
   selection: LqaPlanSelection,
+  knownKey?: string,
 ): Promise<ReviewResult<LqaPlanWithoutExpectedTarget>> {
-  const key = await lqaSnapshotKey(snapshot);
+  const key = knownKey ?? await lqaSnapshotKey(snapshot);
   const handle = acquireLqaSession(sessions, kernel, key, snapshot);
   const request: LqaPlanSelection & { omit_expected_target: true } = { ...selection, omit_expected_target: true };
   return handle.plan(request);

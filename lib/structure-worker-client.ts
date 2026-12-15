@@ -122,7 +122,7 @@ export type StructureKernelClient = {
     request: LqaSnapshot,
     options?: { includeAnchorsOnConflict?: boolean; signal?: AbortSignal },
   ): Promise<TextKernelOutcome<TextKernelLqaScanResult>>;
-  lqaPlan(request: LqaPlanRequest, signal?: AbortSignal): Promise<TextKernelOutcome<ReviewResult<LqaPlanWithoutExpectedTarget>>>;
+  lqaPlan(request: LqaPlanRequest, signal?: AbortSignal, snapshotKey?: string): Promise<TextKernelOutcome<ReviewResult<LqaPlanWithoutExpectedTarget>>>;
   /** Plans on the session named by `sessionKey`; `handle_miss` when it is gone. */
   lqaPlanSelection(selection: LqaPlanSelectionRequest, sessionKey: string, signal?: AbortSignal): Promise<TextKernelOutcome<ReviewResult<LqaPlanWithoutExpectedTarget>>>;
   anchorExtract(request: { segments: AnchorSegment[] }, signal?: AbortSignal): Promise<TextKernelOutcome<ReviewResult<AnchorHarvest[]>>>;
@@ -384,14 +384,20 @@ export function createStructureKernelClient(options: StructureKernelClientOption
         return { ok: true as const, result };
       });
     },
-    lqaPlan(request: LqaPlanRequest, signal?: AbortSignal) {
+    lqaPlan(request: LqaPlanRequest, signal?: AbortSignal, snapshotKey?: string) {
       const selection: LqaPlanSelectionRequest = {
         source: request.source,
         replacement: request.replacement,
         segment_indices: request.segment_indices,
       };
       return send<ReviewResult<LqaPlanWithoutExpectedTarget>>(
-        base => ({ ...base, op: 'lqa_plan', request: selection, snapshot: request.snapshot }),
+        base => ({
+          ...base,
+          op: 'lqa_plan',
+          request: selection,
+          snapshot: request.snapshot,
+          ...(snapshotKey === undefined ? {} : { snapshotKey }),
+        }),
         signal,
       );
     },
@@ -859,8 +865,8 @@ export async function wasmLqaPlan(
     if (!(error instanceof HandleMissError)) throw error;
   }
   return runSharedOp(
-    client => client.lqaPlan(request, signal),
-    kernel => planLqaWithSnapshot(directSessions, kernel, request.snapshot, selection),
+    client => client.lqaPlan(request, signal, sessionKey),
+    kernel => planLqaWithSnapshot(directSessions, kernel, request.snapshot, selection, sessionKey),
     signal,
   );
 }

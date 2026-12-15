@@ -2,10 +2,10 @@
 // and Layer 1 structure checks for WorkbenchController. Zero React imports.
 import {
   applyConsistencyPatchesToDraft,
-  extractConsistencySegments,
+  extractConsistencySegmentsWithParagraphs,
   findOfficialTermCollision,
   normalizeSourceKey,
-  planConsistencyPropagation,
+  planConsistencyPropagationFromExtraction,
   type ConsistencyPropagationRequest,
   type ConsistencyPropagationResult,
   type OfficialTermIndex,
@@ -586,7 +586,8 @@ export async function previewConsistencyFix(
     });
     if (!slots.valid || slots.slot_count !== structuredFormat.slotCount) throw new Error('structured_export_alignment_mismatch');
   }
-  const segments = new Map(extractConsistencySegments(draft).map(seg => [seg.index, seg]));
+  const extraction = extractConsistencySegmentsWithParagraphs(draft);
+  const segments = new Map(extraction.segments.map(seg => [seg.index, seg]));
   // Official terms suppress drift findings. Count matching source segments here without
   // submitting a personal replacement for them, even if it equals the official rendering.
   const sourceKey = normalizeSourceKey(request.source.normalize('NFKC'));
@@ -595,7 +596,7 @@ export async function previewConsistencyFix(
     skippedSegments: [...segments.values()]
       .filter(seg => normalizeSourceKey(seg.source.normalize('NFKC')).includes(sourceKey))
       .map(seg => ({ segmentIndex: seg.index, reason: 'official_collision' as const })),
-  } : await planConsistencyPropagation(draft, request, {
+  } : await planConsistencyPropagationFromExtraction(draft, extraction, request, {
     termbaseEntries: entries, officialTerms, paragraphProtection,
   });
   const current = (official: OfficialTermIndex) => {
@@ -618,7 +619,7 @@ export async function previewConsistencyFix(
     // The controller's default single splice would mark unchecked paragraphs between edits as manual.
     const touched = new Set<number>();
     if (paragraphProtectionNeeded(state)) {
-      const paragraphs = segmentParagraphs(draft.target);
+      const paragraphs = extraction.targetParagraphs ?? segmentParagraphs(draft.target);
       let cursor = 0;
       for (const patch of patches) {
         while (cursor < paragraphs.length && paragraphs[cursor].end <= patch.docSpan.start) cursor++;

@@ -18,6 +18,7 @@ import {
   sourceSegmentIndexForTargetOffset,
 } from '../lib/tm-segment.ts';
 import { scalarOffset } from '../lib/workbench-model.ts';
+import { core, paragraphRanges } from '../lib/segmentation.ts';
 
 test('segmentParagraphs handles empty, whitespace-only, single-paragraph, and CRLF multi-paragraph texts', () => {
   assert.deepEqual(segmentParagraphs(''), []);
@@ -29,6 +30,30 @@ test('segmentParagraphs handles empty, whitespace-only, single-paragraph, and CR
 
   const multi = segmentParagraphs('第一段。\r\n\r\n第二段。\n\n第三段。');
   assert.deepEqual(multi.map(s => s.text), ['第一段。', '第二段。', '第三段。']);
+});
+
+test('segmentParagraphs keeps exact scalar offsets for non-BMP characters, CRLF and surrounding whitespace', () => {
+  const text = '  😀甲𠀀。\r\n\r\n  乙😀\r\n \r\n丙𠀀。  ';
+  assert.deepEqual(segmentParagraphs(text), [
+    { index: 0, start: 0, end: 12, coreStart: 2, coreEnd: 6, text: '😀甲𠀀。' },
+    { index: 1, start: 12, end: 19, coreStart: 12, coreEnd: 14, text: '乙😀' },
+    { index: 2, start: 19, end: 24, coreStart: 19, coreEnd: 22, text: '丙𠀀。' },
+  ]);
+
+  // The scalar-array reference (paragraphRanges + core) must agree scalar for scalar,
+  // including lone surrogates, astral characters, CRLF and non-ASCII whitespace.
+  const samples = [
+    '', '   ', '😀', '𠀀\r\n\r\n燥😀', 'a\u3000\u3000b\n\n\t𠀀\u2028c\r\n \r\nd',
+    '\ud800\n\n😀\udc00', '\r\n\r\n甲', '甲\r\n\r\n',
+  ];
+  for (const sample of samples) {
+    const chars = Array.from(sample);
+    const expected = paragraphRanges(chars).map(([start, end], index) => {
+      const [coreStart, coreEnd] = core(chars, start, end);
+      return { index, start, end, coreStart, coreEnd, text: chars.slice(coreStart, coreEnd).join('') };
+    });
+    assert.deepEqual(segmentParagraphs(sample), expected, JSON.stringify(sample));
+  }
 });
 
 test('resolveActiveSegment tracks source/target offsets, defaults to segment 0, and supplies prevSource/nextSource', () => {

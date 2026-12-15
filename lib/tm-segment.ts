@@ -4,7 +4,7 @@
 // `lib/manuscript.js` so TM paragraph boundaries and explicit alignments stay consistent across the workbench.
 // All offsets are Unicode scalar indices (`Array.from`).
 import { remapForSplice, remapForTargetFill, validAlignments, type InvalidatedAlignment } from './manuscript.js';
-import { core, paragraphRanges } from './segmentation.ts';
+import { core, textParagraphs } from './segmentation.ts';
 import { scalarOffset, type Alignment, type ScalarOffset, type Span, type Splice } from './workbench-model.ts';
 
 export type TmSegment = {
@@ -72,19 +72,7 @@ const MAX_AUTO_ALIGNMENTS = 64;
 
 /** Splits `text` into deterministic paragraph segments using `lib/segmentation.ts` rules. */
 export function segmentParagraphs(text: string): TmSegment[] {
-  if (!text) return [];
-  const chars = Array.from(text);
-  return paragraphRanges(chars).map(([start, end], index): TmSegment => {
-    const [coreStart, coreEnd] = core(chars, start, end);
-    return {
-      index,
-      start,
-      end,
-      coreStart,
-      coreEnd,
-      text: chars.slice(coreStart, coreEnd).join(''),
-    };
-  });
+  return textParagraphs(text).map((paragraph, index): TmSegment => ({ index, ...paragraph }));
 }
 
 function countNewlines(chars: readonly string[], start: number, end: number): number {

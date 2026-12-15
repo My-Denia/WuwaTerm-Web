@@ -99,7 +99,7 @@ export type TextKernelWorkerRequest =
   | (TextKernelWorkerBaseRequest & { op: 'rfc4180_parse_rows'; request: Rfc4180ParseRowsRequest })
   | (TextKernelWorkerBaseRequest & { op: 'rfc4180_format_rows'; request: Rfc4180FormatRowsRequest })
   | (TextKernelWorkerBaseRequest & { op: 'lqa_scan'; request: LqaSnapshot; includeAnchorsOnConflict?: boolean })
-  | (TextKernelWorkerBaseRequest & { op: 'lqa_plan'; request: LqaPlanSelectionRequest; snapshot?: LqaSnapshot; sessionKey?: string })
+  | (TextKernelWorkerBaseRequest & { op: 'lqa_plan'; request: LqaPlanSelectionRequest; snapshot?: LqaSnapshot; snapshotKey?: string; sessionKey?: string })
   | (TextKernelWorkerBaseRequest & { op: 'anchor_extract'; request: { segments: AnchorSegment[] } });
 
 /** Legacy alias preserved for callers importing the structure-check request type. */
@@ -341,7 +341,7 @@ async function dispatchKernelRequest(kernel: WuwaTermTextKernel, req: TextKernel
       throw new KernelFailure('handle_miss', 'LQA session is not cached');
     }
     if (planReq.snapshot) {
-      return planLqaWithSnapshot(sessions, kernel, planReq.snapshot, planReq.request);
+      return planLqaWithSnapshot(sessions, kernel, planReq.snapshot, planReq.request, planReq.snapshotKey);
     }
     throw new KernelFailure('handle_miss', 'LQA plan has neither a snapshot nor a session');
   }

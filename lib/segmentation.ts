@@ -39,6 +39,11 @@ WS_CODES.push(0x2028, 0x2029, 0x202f, 0x205f, 0x3000);
 export const WHITESPACE: readonly number[] = Object.freeze(WS_CODES);
 
 const WS = new Set(WS_CODES.map(c => String.fromCodePoint(c)));
+// Every paragraph whitespace code point is at most U+3000, so a byte table answers
+// the UTF-16 string scanner without allocating a scalar array or hashing strings.
+const WS_TABLE = new Uint8Array(0x3001);
+for (const code of WS_CODES) WS_TABLE[code] = 1;
+const isParagraphWs = (code: number): boolean => code <= 0x3000 && WS_TABLE[code] === 1;
 const PUNCT = new Set(Array.from(BOUNDARY_PUNCTUATION));
 const NATURAL = new Set([...WS, ...PUNCT]);
 // Python str.isspace() = WS plus U+001C-U+001F and U+0085 (checked against 3.12).
@@ -158,6 +163,103 @@ export function paragraphRanges(t: readonly string[]): [ScalarOffset, ScalarOffs
   const [cs, ce] = core(t, 0, length);
   if (cs === ce) return [];
   return pairsOf([0, ...cuts, length]);
+}
+
+export type TextParagraph = {
+  start: ScalarOffset;
+  end: ScalarOffset;
+  coreStart: ScalarOffset;
+  coreEnd: ScalarOffset;
+  text: string;
+};
+
+/**
+ * The exact `paragraphRanges` + `core` result for a text string, read by stepping
+ * Unicode scalars over the UTF-16 string instead of materializing `Array.from`.
+ * Every whitespace code point is BMP, so whitespace runs advance one code unit and
+ * one scalar at a time; surrogate pairs advance one scalar over two code units.
+ */
+export function textParagraphs(text: string): TextParagraph[] {
+  const length = text.length;
+  if (length === 0) return [];
+  type Bound = { scalar: number; utf16: number };
+  const cuts: Bound[] = [];
+  let scalar = 0;
+  let i = 0;
+  let hasNonWs = false;
+  while (i < length) {
+    const code = text.charCodeAt(i);
+    if (!isParagraphWs(code)) {
+      hasNonWs = true;
+      if (code >= 0xd800 && code <= 0xdbff && i + 1 < length) {
+        const low = text.charCodeAt(i + 1);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          i += 2;
+          scalar += 1;
+          continue;
+        }
+      }
+      i += 1;
+      scalar += 1;
+      continue;
+    }
+    // Whitespace run: every WS code is BMP and not a surrogate, so one code unit is one scalar.
+    const runStart = scalar;
+    let newlines = 0;
+    let j = i;
+    let jScalar = scalar;
+    while (j < length) {
+      const current = text.charCodeAt(j);
+      if (!isParagraphWs(current)) break;
+      if (current === 0x0a) newlines += 1;
+      j += 1;
+      jScalar += 1;
+    }
+    if (newlines >= 2 && runStart > 0 && j < length) cuts.push({ scalar: jScalar, utf16: j });
+    i = j;
+    scalar = jScalar;
+  }
+  if (!hasNonWs) return [];
+  const bounds: Bound[] = [{ scalar: 0, utf16: 0 }, ...cuts, { scalar, utf16: length }];
+  const paragraphs: TextParagraph[] = [];
+  for (let k = 0; k + 1 < bounds.length; k += 1) {
+    const from = bounds[k]!;
+    const to = bounds[k + 1]!;
+    let coreUtf16Start = from.utf16;
+    let coreScalarStart = from.scalar;
+    while (coreUtf16Start < to.utf16) {
+      const code = text.charCodeAt(coreUtf16Start);
+      if (!isParagraphWs(code)) break;
+      coreUtf16Start += 1;
+      coreScalarStart += 1;
+    }
+    if (coreUtf16Start === to.utf16) {
+      paragraphs.push({
+        start: scalarOffset(from.scalar),
+        end: scalarOffset(to.scalar),
+        coreStart: scalarOffset(from.scalar),
+        coreEnd: scalarOffset(from.scalar),
+        text: '',
+      });
+      continue;
+    }
+    let coreUtf16End = to.utf16;
+    let coreScalarEnd = to.scalar;
+    while (coreUtf16End > coreUtf16Start) {
+      const code = text.charCodeAt(coreUtf16End - 1);
+      if (!isParagraphWs(code)) break;
+      coreUtf16End -= 1;
+      coreScalarEnd -= 1;
+    }
+    paragraphs.push({
+      start: scalarOffset(from.scalar),
+      end: scalarOffset(to.scalar),
+      coreStart: scalarOffset(coreScalarStart),
+      coreEnd: scalarOffset(coreScalarEnd),
+      text: text.slice(coreUtf16Start, coreUtf16End),
+    });
+  }
+  return paragraphs;
 }
 
 function sentencePieces(t: readonly string[], start: number, end: number): [ScalarOffset, ScalarOffset][] {
